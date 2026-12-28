@@ -23,9 +23,9 @@ test "Native fields edit the AI prompt, filter instruments, edit chords, rename 
         prepare_screen(mut ui,st,AppKit.now())?
         let prompt = field_target(ui,"composer")
         mount_field(mut ui,st,prompt)
-        type_into(ui,"Aggiungi un arpeggio più lento 🎹")
+        type_into(ui,"Add a slower café piano arpeggio 🎹")
         sync_text(mut ui,mut st)
-        assert st.ai.prompt == "Aggiungi un arpeggio più lento 🎹"
+        assert st.ai.prompt == "Add a slower café piano arpeggio 🎹"
         shot(mut ui,st,"Composer")?
         let send = target_at(ui,xy(ui.layout.composer.right()-98.0,ui.layout.composer.cy()))
         assert send.action == "submit"
@@ -48,9 +48,9 @@ test "Native fields edit the AI prompt, filter instruments, edit chords, rename 
                 assert chord_words(ui.panel.text).len() == 4
                 shot(mut ui,st,"ChordField")?
             } else if kind == "rename" {
-                type_into(ui,"L’estate")
+                type_into(ui,"Summer’s End")
                 sync_text(mut ui,mut st)
-                assert ui.panel.text == "L’estate"
+                assert ui.panel.text == "Summer’s End"
             } else {
                 assert ui.field.native.is_kind(c"NSSecureTextField")
                 type_into(ui,"dummy-value-for-offline-test")

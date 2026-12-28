@@ -40,10 +40,10 @@
       "part bass 1| 0:D2:3@108 3:D2:1@58 6:A2:1.5@88 10:C3:2@96 13:D3:1@76 14:A2:2@90 2| 0:D2:2.5@104 3:A1:2@74 7:D2:1.5@94 10:F2:2@86 13:G2:1@72 14:E2:2@92 3| 0:F2:3@108 3:F2:1@56 6:C3:1.5@90 10:E3:2@94 13:C3:1@70 14:A2:1@82 15:F#2:1@68 4| 0:G2:2.5@110 3:D2:2@80 7:G2:1.5@96 10:B2:1@78 11:D3:1.5@90 14:A2:1@84 15:C#2:1@72",
       "level bass 70"
     ],
-    "prompt" : "Aggiungi un basso elettrico sincopato che segua gli accordi.",
+    "prompt" : "Add a syncopated electric bass line that follows the chords.",
     "tokens" : 4385,
     "transcribeTail" : 0.20529749202728276,
-    "transcript" : "Aggiungi un basso elettrico sincopato che segua gli accordi."
+    "transcript" : "Add a syncopated electric bass line that follows the chords."
   },
   {
     "cached" : 0,
@@ -65,10 +65,10 @@
       "track house house",
       "record rhythm"
     ],
-    "prompt" : "Ora voglio aggiungere un pianoforte house. Ti canto io il ritmo.",
+    "prompt" : "Now I want to add a house piano. I'll sing you the rhythm.",
     "tokens" : 5061,
     "transcribeTail" : 0.2973034563064578,
-    "transcript" : "Ora voglio aggiungere un pianoforte house, ti canto io il ritmo."
+    "transcript" : "Now I want to add a house piano, I'll sing you the rhythm."
   },
   {
     "cached" : 0,
@@ -99,10 +99,10 @@
       "pan tamb 38",
       "reverb tamb 16"
     ],
-    "prompt" : "Aggiungi un tamburello con accenti in levare.",
+    "prompt" : "Add a tambourine with offbeat accents.",
     "tokens" : 6701,
     "transcribeTail" : 0.2141850328445436,
-    "transcript" : "Aggiungi un tamburello con accenti in levare."
+    "transcript" : "Add a tambourine with offbeat accents."
   },
   {
     "cached" : 0,
@@ -137,10 +137,10 @@
     "edits" : [
       "record vocal"
     ],
-    "prompt" : "Ora vorrei registrare la mia voce.",
+    "prompt" : "Now I'd like to record my voice.",
     "tokens" : 8234,
     "transcribeTail" : 0.14491643333435045,
-    "transcript" : "Ora vorrei registrare la mia voce."
+    "transcript" : "Now I'd like to record my voice."
   },
   {
     "cached" : 7536,

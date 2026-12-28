@@ -51,7 +51,7 @@ test "type zero MIDI resolves held and repeated keys and separates channels" {
 test "conductor, expressive performances, accents and port rollover survive SMF" {
     let catalog = test_catalog()
     let hits: Vec<u8> = [i.to_u8() for i in 0..128u64]
-    let song = Score { title: "Notte 🌘", meter: Meter { numerator: 7, denominator: 8 },
+    let song = Score { title: "Night 🌘", meter: Meter { numerator: 7, denominator: 8 },
         chords: ["E♭maj7", "Dm7"], humanize: 0.0, bpm: 132.0 }
     for i in 0..17u64 {
         let t = channel("p$i", catalog[0], i.to_i64())

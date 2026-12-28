@@ -1,9 +1,17 @@
 namespace orbita
 
+// The desktop uses the original filename and embeds it in both project and MIDI metadata.
+priv fn desktop_title(title: str) -> str {
+    std.text.replace(title,"Suspended Threshold","Soglia sospesa")
+}
+
 // Creation assigns independent UUIDs to notes and recordings. Validate them
 // during decoding, then compare every other field and the embedded dry PCM.
-priv fn compare_arrangements(a: Obj, b: Obj, title: str, catalog: [Instrument]) needs { Mac, Disk } fails { Problem } {
-    let source = open_project(a.child("$title.orbita"),catalog)?
+priv fn compare_arrangements(a: Obj, b: Obj, title: str, library: Library) needs { Mac, Disk } fails { Problem } {
+    let catalog = library.catalog.items
+    let original = desktop_title(title)
+    let source = open_project(a.child("$original.orbita"),catalog)?
+    if source.song.title != original { fail .Notice("Unexpected desktop title for $title.") }
     let result = open_project(b.child("$title.orbita"),catalog)?
     if source.imported || result.imported || source.recovery != result.recovery ||
         source.song.tracks.len() != result.song.tracks.len() { fail .Notice("Project data changed in $title.") }
@@ -22,13 +30,24 @@ priv fn compare_arrangements(a: Obj, b: Obj, title: str, catalog: [Instrument]) 
         }
         result.song.tracks[i] = move current
     }
+    if original != title {
+        let old_midi = a.child("$original.mid")
+        let new_midi = b.child("$title.mid")
+        regular_asset(old_midi)?
+        regular_asset(new_midi)?
+        if contents(old_midi).bytes() != export_sequence(source.song,library,true)? ||
+            contents(new_midi).bytes() != export_sequence(result.song,library,true)? {
+            fail .Notice("MIDI changed in $title.")
+        }
+        source.song.title = title.clone()
+    } else if !file_match(a,b,"$title.mid")? { fail .Notice("MIDI changed in $title.") }
     if source.song != result.song { fail .Notice("Project data changed in $title.") }
 }
 
 priv fn file_match(a: Obj, b: Obj, path: str) -> bool needs { Mac } fails { Problem } {
     let pool = Mac.pool()
     defer Mac.pop(pool)
-    let src = a.child(path)
+    let src = a.child(desktop_title(path))
     let dst = b.child(path)
     regular_asset(src)?
     regular_asset(dst)?
@@ -50,8 +69,7 @@ priv fn compare_examples(lab: Lab, reference: str, current: str) needs { Engine,
         let pool = Mac.pool()
         defer Mac.pop(pool)
         let title = titles[i]
-        compare_arrangements(a,b,title,lab.library.catalog.items)?
-        if !file_match(a,b,"$title.mid")? { fail .Notice("MIDI changed in $title.") }
+        compare_arrangements(a,b,title,lab.library)?
         let targets: Vec<str> = ["$title.wav"]
         if i < 3 {
             let folder = "$title Stems"
@@ -64,11 +82,11 @@ priv fn compare_examples(lab: Lab, reference: str, current: str) needs { Engine,
         for path in targets {
             count += 1
             if file_match(a,b,path)? { exact += 1; continue }
-            let db = difference(read_stereo(a.child(path))?,read_stereo(b.child(path))?)?
+            let db = difference(read_stereo(a.child(desktop_title(path)))?,read_stereo(b.child(path))?)?
             report("  $path   peak difference ${fixed_decimal(db,2)} dBFS")
             changed += 1
         }
-        report("$title   identical project data and MIDI   $exact/${targets.len()} byte-identical WAV files")
+        report("$title   matching project data and MIDI   $exact/${targets.len()} byte-identical WAV files")
     }
     if changed > 0 { fail .Notice("$changed of $count WAV files differ.") }
     report("All ${titles.len()} projects and MIDI files match. $count byte-identical WAV files.")

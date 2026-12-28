@@ -14,7 +14,9 @@ test "the 86 MIDI performances and all 24838 notes match the desktop library" {
             let pool = Mac.pool()
             defer Mac.pop(pool)
             let song = item.song
-            performances.update(export_sequence(song,library,true)?)
+            let reference = song.clone()
+            reference.title = desktop_title(song.title)
+            performances.update(export_sequence(reference,library,true)?)
             let written = export_sequence(song,library,false)?
             let other = midi_score(written,song.title,catalog)?
             assert other.meter == song.meter && other.chords == song.chords

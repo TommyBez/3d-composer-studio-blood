@@ -8,19 +8,19 @@ test "Foundation strings, bytes, dictionaries and retained references cross nati
         let pool = Mac.pool()
         let dictionary = dict()
         let data = [1u8, 0, 3, 5]
-        dictionary.set("a", ns("È la 4ª battuta – 🎼"))
+        dictionary.set("a", ns("It’s bar four – 🎼"))
         dictionary.set("b", data_ref(data))
         let list = objects([number(47), decimal(1.25)])
         dictionary.set("c", list)
         object.replace(dictionary)
         Mac.pop(pool)
-        assert object.item("a").text() == "È la 4ª battuta – 🎼"
+        assert object.item("a").text() == "It’s bar four – 🎼"
         assert object.item("b").bytes() == data
         assert object.item("c").at(1).double(c"doubleValue") == 1.25
         assert object.item("c").at(0).word(c"unsignedIntegerValue") == 47
         assert object.item("c").at(2).nil()
         assert uuid().len() == 36
-        assert file_url("/tmp").child("brano 01.orbita").path().ends_with("/brano 01.orbita")
+        assert file_url("/tmp").child("song 01.orbita").path().ends_with("/song 01.orbita")
         object.clear()
         assert object.nil()
     }

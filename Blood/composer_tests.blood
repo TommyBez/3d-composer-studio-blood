@@ -25,7 +25,7 @@ test "composer isolates free text, compresses identical bars and includes the se
     let numeric = ctx.parts.get("keys")?
     assert numeric == "part keys 1| 4:60:2@94 2=1"
     assert std.text.join(ctx.live, "\n").contains("2|4:60@94")
-    let body = composer_message(q, "keys", "Aggiungi \"vibrato\"\n🎵", "Make music")
+    let body = composer_message(q, "keys", "Add \"vibrato\"\n🎵", "Make music")
     let root = std.json.Cursor.new(body)
     assert root.field("model")?.as_str()? == "anthropic/claude-sonnet-5.6"
     let blocks = root.field("system")?.decode<Vec<Block>>()?

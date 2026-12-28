@@ -1,6 +1,6 @@
 project	tracks	meter	bpm	lufs	peak	correlation	seam
 Night Drive	8	4/4	118	-16.75	-1.68	0.862	0.0152
-Soglia sospesa	3	3/4	97	-27.02	-15.25	0.759	0.0034
+Suspended Threshold	3	3/4	97	-27.02	-15.25	0.759	0.0034
 Seven Small Steps	3	7/8	116	-24.21	-10.85	0.918	0.0003
 Sunday Letters	2	4/4	88	-28.47	-14.35	0.676	0.0054
 Disco	7	4/4	122	-16.31	-1.68	0.937	0.0081

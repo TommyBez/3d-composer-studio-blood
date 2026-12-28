@@ -55,7 +55,7 @@ test "composer studio creates two bars, edits the same organ, streams a syntheti
             let b = new_book(Score {}, Obj {}, Obj {}, false)
             defer close_book(mut b)
             simulated_edits(local, ["bpm 122", "chords Dm7 G7", "track keys piano", "part keys 0:*:1@92 2:*:1@84"])
-            compose(mut c, b, library.rules, "Crea due battute a 122 BPM, Dm7 e G7 al pianoforte.", "offline", [])?
+            compose(mut c, b, library.rules, "Create two bars at 122 BPM with Dm7 and G7 on piano.", "offline", [])?
             let first = dequeue(c.inbox)
             let start = accept_reply(mut c, mut b, first, library.catalog.items)?
             assert start.applied && start.actions.len() == 1 && start.actions[0].kind == "play"
@@ -112,7 +112,7 @@ test "composer studio creates two bars, edits the same organ, streams a syntheti
                 let body = std.text.from_utf8_slice(req.get(c"HTTPBody").bytes()) ?? ""
                 let context = posted_context(body)?
                 assert !body.contains("offline")
-                if i == 0 { assert context.contains("Empty score.") && context.contains("Crea due battute") }
+                if i == 0 { assert context.contains("Empty score.") && context.contains("Create two bars") }
                 if i == 1 { assert context.contains("track keys piano ") && context.contains("Last subject keys.") }
                 if i == 2 {
                     assert context.contains("track keys organ ") && context.contains("rotary=65 phaser=22")

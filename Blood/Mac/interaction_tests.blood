@@ -91,7 +91,7 @@ test "Mac events drive composition, playback, contextual edits, project files an
         assert st.book.song.tracks.is_empty()
         simulate_key(mut ui,mut st,40,"k",CMD)?
         assert typing(ui) && ui.field.kind == "composer"
-        type_into(ui,"Crea due battute a 122 BPM, Dm7 e G7 al pianoforte.")
+        type_into(ui,"Create two bars at 122 BPM with Dm7 and G7 on piano.")
         simulated_edits(local,["bpm 122","chords Dm7 G7","track keys piano","part keys 0:*:1@92 2:*:1@84"])
         simulate_key(mut ui,mut st,36,"\r",0)?
         assert !typing(ui) && st.book.song.bpm == 122.0 && st.book.song.tracks.len() == 1
@@ -105,7 +105,7 @@ test "Mac events drive composition, playback, contextual edits, project files an
         assert !active(st) && st.book.position == 0.0
         press_target(mut ui,mut st,"composer",0)?
         assert typing(ui)
-        type_into(ui,"Passa a un organo, rotary al 65% e phaser al 22%.")
+        type_into(ui,"Switch to an organ with rotary at 65% and phaser at 22%.")
         simulated_edits(local,["track keys organ","rotary keys 65","phaser keys 22"])
         sync_text(mut ui,mut st)
         prepare_screen(mut ui,st,AppKit.now())?
@@ -257,9 +257,9 @@ test "Mac events edit piano notes, curves, harmony, mixer, recording, projection
         assert !st.book.song.tracks[0].mute && st.book.song.tracks[0].solo
         press_target(mut ui,mut st,"inspector",0)?
         press_target(mut ui,mut st,"trackName",0)?
-        type_into(ui,"Piano elettrico")
+        type_into(ui,"Electric piano")
         simulate_key(mut ui,mut st,36,"\r",0)?
-        assert st.book.song.tracks[0].name == "Piano elettrico"
+        assert st.book.song.tracks[0].name == "Electric piano"
         simulate_key(mut ui,mut st,2,"d",CMD | SHIFT)?
         assert st.book.song.tracks.len() == 2
         simulate_key(mut ui,mut st,20,"3",0)?

@@ -8,12 +8,12 @@
     {
       "id": "harmony",
       "state": "bpm 100 meter 4/4 chords Am F C G\nEmpty score.",
-      "request": "Accordi un po’ disco, 122 bpm. Re minore settima per due battute, poi Fa maggiore settima, poi Sol maggiore. Suonali solo con un synth."
+      "request": "Give the chords a disco feel at 122 bpm. D minor seventh for two bars, then F major seventh, then G major. Play them on a synth only."
     },
     {
       "id": "mix",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.",
-      "request": "Abbassa il livello del basso di undici punti e spostalo al centro. Togli solo il synth per un attimo."
+      "request": "Lower the bass level by eleven points and pan it to the center. Mute just the synth for a moment."
     },
     {
       "id": "record",
@@ -28,17 +28,17 @@
     {
       "id": "rhythm",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.",
-      "request": "Aggiungi una drum machine, cassa sui quattro quarti, clap sul due e sul quattro, charleston aperto solo sui levare. Nient'altro."
+      "request": "Add a drum machine with a four-on-the-floor kick, claps on two and four and open hi-hats only on the offbeats. Nothing else."
     },
     {
       "id": "spot",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.",
-      "request": "Cambia solo la terza battuta del basso: metti due Fa2 di una semiminima esattamente sul primo e terzo movimento."
+      "request": "Change only the third bar of the bass line. Place two F2 quarter notes exactly on beats one and three."
     },
     {
       "id": "song",
       "state": "bpm 100 meter 4/4 chords Am F C G\nEmpty score.",
-      "request": "Scrivi otto battute originali in 3/4, 97 bpm. Un tema sospeso con vibrafono, contrabbasso e clarinetto. Tema al clarinetto dalla terza battuta, in settima riprende variato. Sviluppa le parti con dinamiche, pause e armonie estese. Senza batteria."
+      "request": "Write eight original bars in 3/4 at 97 bpm. Give the theme a floating feel with vibraphone, double bass and clarinet. Introduce the clarinet theme in bar three and bring it back with a variation in bar seven. Develop the parts with dynamics, rests and extended harmonies. No drums."
     },
     {
       "id": "add",
@@ -48,7 +48,7 @@
     {
       "id": "shift",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.\ntrack v vocal preset=natural",
-      "request": "Trasforma il cantato registrato in una voce più femminile, lascia stare il resto."
+      "request": "Give the recorded singing a more feminine sound and leave everything else alone."
     }
   ],
   "advanced": [
@@ -60,7 +60,7 @@
     {
       "id": "exact",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.\ntrack c live level=74 pan=50\npart c 0:36:1@100 2:42:1@51 4:38:1@95 6:42:1@62 8:36:1@100 10:42:1@57 12:38:1@93 14:42:1@67\nLast subject c.",
-      "request": "Solo nella seconda e nella quarta battuta sostituisci i colpi di rullante sul quattro con un flam, due colpi della stessa nota distanti esattamente un trentaduesimo, il primo appena prima del quarto movimento ed a velocità 34. Gli altri colpi e le loro dinamiche rimangono identici. Non cambiare altro."
+      "request": "Only in the second and fourth bars, replace the snare hits on beat four with a flam. Use two hits of the same note exactly a thirty-second note apart, the first just before beat four at velocity 34. Keep all other hits and their dynamics identical. Change nothing else."
     },
     {
       "id": "duet",
@@ -70,7 +70,7 @@
     {
       "id": "context",
       "state": "bpm 122 meter 4/4 chords Dm7 Dm7 Fmaj7 G\ntrack a synth level=63 reverb=12 pan=50\npart a 0:*:14@81\ntrack b electric level=81 pan=50\npart b 0:R:3@95 6:R:2@82 10:R:4@96\nSelected b. Last subject a.",
-      "request": "Tieni gli accordi e aggiungi un groove di batteria acustica per tutte le battute con le ghost notes nel rullante, varia il quarto giro con un fill sui tom e metti il charleston su tutti i levare tranne quello finale. Non cambiare le altre tracce."
+      "request": "Keep the chords and add an acoustic drum groove throughout, with ghost notes on the snare. Vary the fourth pass with a tom fill and put the hi-hat on every offbeat except the last. Leave all other tracks unchanged."
     }
   ]
 }

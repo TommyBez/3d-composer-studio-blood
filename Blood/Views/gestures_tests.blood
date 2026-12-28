@@ -92,8 +92,8 @@ test "Mix gestures use the same normalized parameters and history as composer ch
         assert st.book.song.tracks[1].solo && !st.book.song.tracks[0].solo
         change_channel(mut st.book,id,"trackDown","",0,st.library.catalog.items)?
         assert st.book.song.tracks[1].id == id && st.book.selected == id
-        change_channel(mut st.book,id,"trackName","Traccia nuova",0,st.library.catalog.items)?
-        assert st.book.song.tracks[1].name == "Traccia nuova"
+        change_channel(mut st.book,id,"trackName","New track",0,st.library.catalog.items)?
+        assert st.book.song.tracks[1].name == "New track"
         zoom_grid(mut ui,mut st.book,28.0)
         assert st.book.workspace.zoom == 16.0
         assert pressed(commands(),"v",SHIFT | ALT) == "handsFree"

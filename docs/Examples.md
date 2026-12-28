@@ -11,6 +11,6 @@ Follow the bass down the lower arc. Try muting the electric piano and bringing t
 **After Hours** · 122 BPM · D minor  
 This arrangement was built through eleven spoken requests in English and Italian. Synthetic syllables supplied the piano rhythm and melody. The last track uses synthetic vowels shifted up an octave.
 
-**Seven Small Steps** counts seven eighths per bar. **Soglia sospesa** is a study in three. **Sunday Letters** leaves space between a piano and a cello.
+**Seven Small Steps** counts seven eighths per bar. **Suspended Threshold** is a study in three. **Sunday Letters** leaves space between a piano and a cello.
 
 Each project has a stereo WAV and a performed MIDI file. MIDI carries the note tracks, timing and chord markers. Open the project for the instrument sounds, recorded voices and effects. The three main pieces also include a 60 fps video and stereo stems. To reconstruct a mix, line up all its stems at the start, including Shared FX, at unity gain with no extra processing. Use the WAV as a reference.

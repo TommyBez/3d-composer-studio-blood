@@ -28,7 +28,7 @@ test "project format preserves Unicode, negative bends and raw PCM, rejects inva
         let outer = Mac.pool()
         defer Mac.pop(outer)
         let catalog = test_catalog()
-        let song = Score { title: "L’estate 雪 🎼" }
+        let song = Score { title: "Summer’s End ♬ 🎼" }
         let keys = channel("p", catalog[0], 0)
         let n = placed(0.125, 62, 0.875, 100)
         n.expression = .Some([Point { cents: -129, pressure: 99 }, Point { cents: 99, pressure: 95 }])

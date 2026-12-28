@@ -47,7 +47,7 @@ test "requests preserve selection and cache points across 64 dense tracks" {
         let song = Score { bpm: 104.125, chords: Vec.filled(128,"Dm7/A") }
         for t in 0i64..64i64 {
             let channel = Track {
-                id: "t$t", sound: "piano", color: t % 8, name: "Archi/$t – \"🌊\"",
+                id: "t$t", sound: "piano", color: t % 8, name: "Strings/$t – \"🌊\"",
                 low: -2.25, high: 1.125, mute: t == 5, solo: t == 63
             }
             for n in 0i64..512i64 {
@@ -59,9 +59,9 @@ test "requests preserve selection and cache points across 64 dense tracks" {
         }
         let selection = [note.id.clone() for note in song.tracks[63].notes[..33]]
         let input = edit_request(song,"t63",selection,[])
-        let prompt = "Sposta solo le note selezionate di 1/8.\nPoi fai una pausa."
+        let prompt = "Move only the selected notes by 1/8.\nThen pause."
         let body = composer_message(input,"t61",prompt,library.rules)
         let hash = std.enc.hex_32(std.crypto.sha256(body))
-        assert hash == "1d848c277d950e9bf92d521a6dfc22a5dba9d6ee80a58821bc7159c08487999c"
+        assert hash == "92754129128b509adff42b0223d4c109d1606bb5fd205b57eb24cf161ebb3645"
     } }
 }

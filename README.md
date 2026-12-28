@@ -1,78 +1,78 @@
 # Orbita Blood
 
-Studio musicale 3D per Mac. Premi **Spazio** e le note di *Night Drive* si muovono a tempo con la musica. Fai clic su un oggetto per selezionare la parte, premi **S** per ascoltarla da sola o fai doppio clic per aprire il piano roll. Puoi cambiare note, timbro ed effetti mentre il brano suona.
+Orbita is a 3D music studio for Mac written in [Blood](https://blood-lang.org/). Press **Space** to watch the notes in *Night Drive* move in time with the music. Click an object to select a part, press **S** to hear it solo, or double-click to open the piano roll. You can edit notes, switch instruments and adjust effects while the song plays.
 
-![La scena 3D di Night Drive in Orbita Blood](docs/Stage.png)
+![Night Drive on the Orbita Blood stage](docs/Stage.png)
 
-Lo studio è scritto in [Blood](https://blood-lang.org/). Include il motore sonoro, il mixer, gli editor, la scena 3D e il compositore. Per iniziare apri [Orbita.app](dist/Orbita.app) dalla cartella `dist`. Se parti dai sorgenti, segui le [istruzioni di compilazione](#compilare-dai-sorgenti).
+Open [Orbita.app](dist/Orbita.app) in `dist` if you have a local build. From a fresh checkout, [build the app](#build-from-source) first.
 
-Serve un Mac Apple Silicon con macOS 15 o successivo. L'eseguibile contiene già il runtime Blood. Campioni e modelli locali sono inclusi nel pacchetto, firmato ad hoc per l'uso sul Mac. Al primo avvio si apre *Night Drive*. Agli avvii successivi Orbita recupera l'ultima sessione.
+Orbita requires an Apple Silicon Mac running macOS 15 or later. The ad hoc signed app includes the Blood runtime, samples and local models. It opens *Night Drive* on first launch and restores your last session on subsequent launches.
 
-## Comporre con l'IA
+## Compose with AI
 
-Premi **⌘N** per iniziare da una sessione vuota, poi **⌘K** per scrivere. Prova queste richieste una alla volta.
+Press **⌘N** to start with an empty score, then **⌘K** to type. Try these requests one at a time.
 
-> Crea due battute in 4/4 a 122 BPM, prima Dm7 e poi G7. Aggiungi soltanto un pianoforte a coda, con un accordo sul primo e sul terzo movimento di ciascuna battuta.
+> Create two bars in 4/4 at 122 BPM, first Dm7 and then G7. Use only a grand piano, with a chord on beats one and three of each bar.
 
 > Change this piano to an organ with a rotary speaker and a subtle phaser. Keep all notes exactly as written.
 
-Premi **V** e pronuncia «Porta il tempo a 132 battiti al minuto». Ogni modifica entra nella cronologia del progetto. **⌘Z** annulla l'ultima e **⇧⌘Z** la ripristina. Se parli mentre il sistema elabora una richiesta, la successiva resta in coda. Premi **Esc** per interrompere.
+Press **V** and say “Set the tempo to one hundred and thirty-two beats per minute.” Each change becomes a single step in the project history. Press **⌘Z** to undo or **⇧⌘Z** to redo. If you speak while Orbita is working on a request, it queues the next command. Press **Esc** to cancel.
 
-L'interfaccia è in inglese. Puoi comporre liberamente in italiano e inglese, usare uno dei 142 strumenti o partire da uno degli 86 esempi di *Examples & Starting Points*. Le note generate sono modificabili come quelle inserite a mano.
+The interface is in English. You can compose in English or Italian, choose from 142 instruments or start with one of 86 examples under *Examples & Starting Points*. Edit generated notes just as you would notes you entered by hand.
 
-**Connessione e dati.** La composizione e la trascrizione dei comandi vocali usano Vercel AI Gateway e consumano credito. Il compositore riceve il testo e il contesto musicale del progetto, inclusi nomi, note, selezione e mix. *Voice Command* e *Hands-Free Commands* inviano le frasi rilevate, con gli eventuali rumori di fondo, al servizio di trascrizione. Disattiva l'ascolto continuo prima di parlare in privato. *Record*, analisi del canto, editor, MIDI, riproduzione ed esportazioni funzionano sul Mac. L'audio delle registrazioni salvate nel progetto resta locale.
+**Privacy and cost.** Composition and command transcription use Vercel AI Gateway and consume credit. The composer receives your text and musical context, including names, notes, selection and mix. *Voice Command* and *Hands-Free Commands* send detected phrases, including background sounds, to the transcription service. Turn off continuous listening before private conversations. Recording, singing analysis, editing, MIDI, playback and export run on your Mac. Audio embedded in a project stays local.
 
-**Configurazione.** L'app cerca `AI_GATEWAY_API_KEY` nell'ambiente, poi nel file `.env.local` alla radice del progetto quando è in `dist`, infine nel Portachiavi. Se la sposti, apri *Orbita → Settings* e salva la chiave nel Portachiavi. La chiave resta fuori dal pacchetto. Il Portachiavi e il ripristino di Orbita Blood sono separati da quelli dell'app desktop originale. L'ultima sessione viene salvata in `~/Library/Application Support/Orbita Blood/Last Session.orbita`. Per conservare una versione usa **⌘S**.
+**Setup.** Orbita looks for `AI_GATEWAY_API_KEY` in the environment, then in the project root’s `.env.local` when running from `dist`, then in Keychain. If you move the app, open *Orbita → Settings* and save the key in Keychain. The key stays outside the bundle. Orbita Blood keeps its Keychain entry and recovery data separate from the original desktop app. It saves the last session in `~/Library/Application Support/Orbita Blood/Last Session.orbita`. Press **⌘S** to keep a separate copy.
 
-## Suonare, registrare ed esportare
+## Play, record and export
 
-| Azione | Tasti |
+| Action | Shortcut |
 | --- | --- |
-| Avvia o metti in pausa, ferma e torna all'inizio | Spazio, ⇧Spazio |
-| Mostra tracce, editor o controlli della parte | T, E, I |
-| Apri arrangiamento, piano roll o mixer | 1, 2, 3 |
-| Isola o silenzia una parte | S, M |
-| Aggiungi uno strumento, modifica accordi e lunghezza | ⌘T, ⌘J |
-| Apri un progetto, sfoglia gli esempi, importa audio | ⌘O, ⇧⌘O, ⌘I |
-| Scrivi, detta, attiva i comandi vocali continui | ⌘K, V, ⇧V |
-| Registra audio, canto o MIDI | R |
-| Nascondi i controlli, apri la proiezione | F, ⇧⌘P |
-| Salva, esporta, apri la guida | ⌘S, ⌘E, ⌘/ |
+| Play or pause, stop and rewind | Space, ⇧Space |
+| Show tracks, editor or part controls | T, E, I |
+| Open arrangement, piano roll or mixer | 1, 2, 3 |
+| Solo or mute a part | S, M |
+| Add an instrument, edit chords and song length | ⌘T, ⌘J |
+| Open a project, browse examples, import audio | ⌘O, ⇧⌘O, ⌘I |
+| Type, dictate, toggle continuous voice commands | ⌘K, V, ⇧V |
+| Record audio, singing or MIDI | R |
+| Hide controls, open projection | F, ⇧⌘P |
+| Save, export, open the guide | ⌘S, ⌘E, ⌘/ |
 
-![Piano roll e controlli dello strumento](docs/Piano.png)
+![Piano roll and instrument controls](docs/Piano.png)
 
-Se *Hands-Free Commands* era attivo prima di registrare, termina la registrazione con **R** per riprendere l’ascolto dei comandi. Anche la fine automatica della registrazione ripristina l’ascolto. Per disattivarlo, scegli *Finish*, metti in pausa o sposta la posizione di riproduzione durante la registrazione.
+If *Hands-Free Commands* was on before you started recording, press **R** to end the take and resume listening. Listening also resumes when recording ends automatically. To leave it off, choose *Finish*, pause or move the playhead during recording.
 
-Per cantare usa le cuffie. Premi **R**, scegli *Sing a melody*, *Sing a rhythm* o *Sing a bass line* e aspetta il conteggio. Puoi correggere le note nel piano roll. Per conservare anche la registrazione usa *Record → Add last take as audio* prima di registrare di nuovo o cambiare progetto. *Record vocals* conserva l'audio originale insieme ai parametri degli effetti. Per un file esistente usa *File → Import Audio* oppure *File → Extract MIDI from Audio*. Una voce isolata, con una nota per volta, dà i risultati più affidabili.
+Wear headphones when singing. Press **R**, choose *Sing a melody*, *Sing a rhythm* or *Sing a bass line*, and wait for the count-in. Correct the notes in the piano roll. To keep the recording too, choose *Record → Add last take as audio* before recording again or switching projects. *Record vocals* saves the original audio with its effect settings. For existing files, use *File → Import Audio* or *File → Extract MIDI from Audio*. An isolated voice singing one note at a time works best.
 
-Salva in formato `.orbita` per conservare note, suoni, effetti, registrazioni e curve. Per condividere il risultato puoi esportare WAV, tracce separate, MIDI o video MP4. Per ricostruire il mix in un'altra DAW importa tutti gli stem, incluso *Shared FX*, allineati allo stesso punto e con guadagno unitario.
+Save as `.orbita` to keep notes, sounds, effects, recordings and curves. Export a WAV mix, stems, MIDI or MP4 to share your work. To recreate the mix in another DAW, align all stems at the same starting point, include *Shared FX* and leave every fader at unity gain.
 
-In [dist/Examples](dist/Examples/Examples.md) trovi sei brani modificabili con WAV e MIDI, tre video e tre cartelle di stem. Apri [Backlit](dist/Examples/Backlit.orbita) con ⌘O per sentire la [voce registrata](Benchmarks/Fixtures/README.md) nella prima battuta e il suo arrangiamento a tre voci nella quinta. Puoi anche [guardare il video](dist/Examples/Backlit.mp4). [After Hours](dist/Examples/After%20Hours.orbita) mostra un arrangiamento ricostruito dalle risposte a undici comandi parlati e da esempi di canto sintetico.
+Run `make showcase` to generate [six editable songs](dist/Examples/Examples.md) with WAV and MIDI files, three videos and three sets of stems. Open [Backlit](dist/Examples/Backlit.orbita) with **⌘O** to hear the [recorded vocal](Benchmarks/Fixtures/README.md) in bar one and its three-part harmony in bar five. You can also [watch the video](dist/Examples/Backlit.mp4). [After Hours](dist/Examples/After%20Hours.orbita) reconstructs an arrangement from responses to eleven spoken commands and synthetic singing samples.
 
-## Compilare dai sorgenti
+## Build from source
 
-Servono Xcode e i suoi strumenti a riga di comando. Al primo avvio [Scripts/blood](Scripts/blood) scarica il compilatore 0.0.22 per Apple Silicon, ne verifica il digest SHA-256 e lo installa in `.build`. Puoi anche impostare `BLOOD` sul percorso assoluto di un compilatore della stessa versione. Una volta disponibile il compilatore, la build funziona offline e senza chiave IA.
+Install Xcode and its command line tools. On first use, [Scripts/blood](Scripts/blood) downloads Blood 0.0.22 for Apple Silicon, verifies its SHA-256 digest and installs it under `.build`. Alternatively, set `BLOOD` to the absolute path of a compiler of the same version. Once the compiler is available, you can build offline without an AI key.
 
 ```sh
 make app
 open dist/Orbita.app
 ```
 
-[main.blood](Blood/Mac/main.blood) avvia direttamente l'app. Il codice in [Blood](Blood) chiama le API di macOS per finestre, dispositivi, rete e formati multimediali. [Audio](Audio), [PCM](PCM), [Vocal](Vocal) e [Neural](Neural) contengono la sintesi, la lettura dei campioni, l'elaborazione vocale e l'inferenza locale. La build genera il programma per la GPU dai sorgenti [Lighting](Lighting). La [mappa del codice](docs/strumenti.md) spiega dove intervenire.
+[main.blood](Blood/Mac/main.blood) starts the app. [Blood](Blood) calls macOS APIs for windows, devices, networking and media formats. [Audio](Audio), [PCM](PCM), [Vocal](Vocal) and [Neural](Neural) handle synthesis, sample decoding, vocal processing and local inference. The build generates the GPU program from [Lighting](Lighting). See the [architecture guide](docs/architecture.md) for a tour of the code.
 
-| Comando | Risultato |
+| Command | What it does |
 | --- | --- |
-| `make engine` | Test Blood di sintesi, decodifica e voce, senza finestre o dispositivi |
-| `make test` | Suite Blood in modalità release, inclusi AppKit, Metal, audio silenziato e rete locale |
-| `make verify` | Suite, pacchetto firmato, controlli delle finestre e della scena, prove offline del compositore e delle esportazioni |
-| `make launch-check` | Apre per pochi secondi una copia identica dell'app con una sessione di prova isolata, verifica il recupero e la chiude |
-| `make verify-audio` | Confronta strumenti, mix ed esportazioni con le misure di riferimento e prova il motore in tempo reale |
-| `make compare-models` | Confronta Silero e SwiftF0 in Blood con le due reti eseguite da Core ML sullo stesso Mac |
-| `make showcase` | Genera i sei brani in `dist/Examples` e verifica il manifesto dei file. Conserva la versione precedente in `dist` |
-| `make lint` | Controlla il workspace e lo script di avvio del compilatore. Richiede anche ShellCheck |
+| `make engine` | Tests synthesis, decoding and vocals without windows or devices |
+| `make test` | Runs the Blood release suite with AppKit, Metal, muted audio and local networking |
+| `make verify` | Checks the release suite, signed bundle, windows, scene, offline composer and exports |
+| `make launch-check` | Opens an identical app copy in an isolated session, verifies recovery and quits |
+| `make verify-audio` | Checks instruments, mixes and exports against reference measurements and tests real-time playback |
+| `make compare-models` | Runs the Blood and Core ML implementations of Silero and SwiftF0 on the same Mac |
+| `make showcase` | Builds six songs in `dist/Examples`, verifies the manifest and keeps the previous version in `dist` |
+| `make lint` | Checks the workspace and compiler launcher. Requires ShellCheck |
 
-Per le prove grafiche e audio usa una sessione macOS con Metal e un'uscita audio. I comandi della tabella funzionano senza contattare il servizio IA.
+Graphics and audio tests need a macOS desktop session with Metal and an audio output. None of the commands in the table contacts the AI service.
 
-**Solo per il collaudo online a pagamento**, `make ai-check` invia al gateway due richieste scritte, una frase sintetica e il contesto di un brano di prova. Usa la chiave dell'ambiente o di `.env.local`.
+**Paid online test only.** `make ai-check` sends two typed requests, one synthetic spoken phrase and the context of a test song to the gateway. It uses the key from the environment or `.env.local`.
 
-Consulta i [risultati e i limiti delle verifiche](docs/verifica.md) e i [crediti dei componenti e dei suoni](Resources/Licenses/Attribution.txt).
+See [verification results and limitations](docs/verification.md) and [component and sample credits](Resources/Licenses/Attribution.txt).

@@ -39,7 +39,7 @@ priv fn composer_check(mut st: Studio, key: str, move speech: Vec<f32>) needs { 
     load_instruments(mut st)
     finish_request(mut st,key)?
     if !available(st.equipment) { fail .Notice("No audio output for the new score.") }
-    let prompt = "Crea due battute in 4/4 a 122 BPM, prima Dm7 e poi G7. Aggiungi soltanto un pianoforte a coda, con un accordo sul primo e sul terzo movimento di ciascuna battuta."
+    let prompt = "Create two bars in 4/4 at 122 BPM, first Dm7 and then G7. Use only a grand piano, with a chord on beats one and three of each bar."
     compose(mut st.ai,st.book,st.library.rules,prompt,key,[])?
     finish_request(mut st,key)?
     let first = st.book.song.clone()
