@@ -1,0 +1,22 @@
+namespace orbita
+
+test "reverse strokes clip pitch without changing dynamics" {
+    let points = expanded([NEUTRAL, Point { cents: 35, pressure: 126 }, NEUTRAL])
+    draw(mut points.view_of_mut(), false, 1.0, -300.0, 0.0, 300.0)
+    assert points.len() == 63
+    assert points[0].cents == 200
+    assert points[31].pressure == 126
+    assert points[62].cents == -200
+}
+
+test "composer gestures share the piano roll envelopes" {
+    let n = placed(0.0, 65, 1.0, 90)
+    articulate(mut n, "slide", 120.0)?
+    articulate(mut n, "swell", 120.0)?
+    let points = n.expression ?? []
+    assert points[0].cents == -112
+    assert points[24].pressure > 120
+    articulate(mut n, "flat", 120.0)?
+    assert n.expression.is_none()
+    assert (try articulate(mut n, "unknown", 120.0)).is_err()
+}

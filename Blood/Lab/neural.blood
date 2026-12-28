@@ -1,0 +1,112 @@
+namespace orbita
+
+priv fn reference_vowels() -> Vec<f32> needs { MacMath } {
+    let song = Score { title: "Test", bpm: 120.0, chords: ["Dm7","G13"] }
+    synthetic_part(song,[57,60,60,62,59,57,55,59],[0.0,1.5,2.0,2.75,4.0,5.0,5.75,7.0])
+}
+
+priv fn compare_vad(root: Obj) needs { Mac, MacMath, SoundFile, objc.BlockRuntime, std.Unsafe } fails { Problem } {
+    let weights = contents(root.child("Models/Silero.f32")).bytes()
+    let .Ok(model) = try neural.silero(weights) else { fail .Notice("Incomplete VAD.") }
+    for name in ["Silence","Noise",".build/ai-command.aiff","Vowels"] {
+        let signal = Vec.filled(512*140,0.0f32)
+        if name == "Noise" {
+            let state = 0x32134u32
+            for sample in mut signal {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+                sample = (state.to_f32()/4294967296.0-0.5)*0.15
+            }
+        } else if name != "Silence" {
+            let pcm = Vec.filled(12000,0.0f32)
+            if name == "Vowels" { pcm.append_move(reference_vowels()) }
+            else { pcm.append_move(mono_input(file_url(name))?) }
+            pcm.append_move(Vec.filled(48000,0.0f32))
+            signal = resample_voice(pcm)?
+        }
+        let reference = reference_detector(reference_models()?)?
+        defer close_reference(mut reference)
+        let memory = neural.state()
+        let count = signal.len()/512
+        let peak = 0.0f32
+        let wide = 0u64
+        let blood = 0.0f64
+        let system = 0.0f64
+        for i in 0..count {
+            let frame = signal[i*512..i*512+512]
+            let begin = Mac.now()
+            let actual = neural.probability(model,mut memory,frame) ?? -1.0
+            let mid = Mac.now()
+            let expected = reference_probability(mut reference,frame)?
+            let end = Mac.now()
+            blood += mid-begin
+            system += end-mid
+            if (actual>=0.55) != (expected>=0.55) || (actual>=0.32) != (expected>=0.32) { wide += 1 }
+            peak = peak.max((actual-expected).abs())
+        }
+        if wide != 0 || peak > 0.0001 { fail .Notice("Voice activity changed in $name.") }
+        report("$name   $count packets   max $peak   thresholds $wide   Blood ${blood*1000.0} ms system ${system*1000.0} ms")
+    }
+}
+
+priv fn compare_row(model: Tracker, net: neural.SwiftF0, signal: [f32], n: u64, name: str)
+    needs { Mac, MacMath, std.Unsafe } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let features = tensor([1,3,128,n])?
+    let input = analysis_features(model,signal,0,n)
+    let start = tensor_data(features,384*n)?
+    for i in 0..input.len() { start.write_at(i,input[i]) }
+    let reference = voice_model(reference_models()?,"SwiftF0")?
+    let t1 = Mac.now()
+    let .Ok(raw) = try neural.predict(net,input,n) else { fail .Notice("Missing F0 prediction.") }
+    let t2 = Mac.now()
+    let req = dict()
+    req.set("features", features)
+    let system = predict(reference,req)?
+    let t3 = Mac.now()
+    let values = feature(system,"scores")
+    let certainty = feature(system,"confidence")
+    let row = values.get(c"strides").at(1).as_int()
+    let col = values.get(c"strides").at(2).as_int()
+    let step = certainty.get(c"strides").get(c"lastObject").as_int()
+    let logits = tensor_data(values,95*n)?
+    let conf = tensor_data(certainty,n)?
+    let same = 0u64
+    let best = 0u64
+    let peak = 0.0f32
+    let error = 0.0f32
+    let gap = 0.0f32
+    let avg = 0.0f64
+    for i in 0..n {
+        let left = 0u64
+        let right = 0u64
+        for k in 0..95u64 {
+            let got = raw.scores[k*n+i]
+            let expected = logits.read_at(k*row+i*col)
+            if got > raw.scores[left*n+i] { left = k }
+            if expected > logits.read_at(right*row+i*col) { right = k }
+            if got == expected { same += 1 }
+            peak = peak.max(expected.abs())
+            error = error.max((got-expected).abs())
+            avg += (got-expected).abs().to_f64()
+        }
+        if left == right { best += 1 }
+        gap = gap.max((raw.confidence[i]-conf.read_at(i*step)).abs())
+    }
+    if best != n || error > 0.0002 || gap > 0.0001 { fail .Notice("Pitch or confidence changed in $name.") }
+    report("$name   $n   exact $same/${95*n} peaks $best/$n   logits $peak error $error mean ${avg/(95*n).to_f64()} confidence $gap   Blood ${(t2-t1)*1000.0} ms system ${(t3-t2)*1000.0} ms")
+}
+
+priv fn compare_f0(root: Obj) needs { Mac, MacMath, SoundFile, objc.BlockRuntime, std.Unsafe } fails { Problem } {
+    let model = tracker_at(root)?
+    let weights = contents(root.child("Models/SwiftF0.f32")).bytes()
+    let .Ok(net) = try neural.swift_f0(weights) else { fail .Notice("Incomplete F0.") }
+    let f = resample_voice(reference_vowels())?
+    for n in [1u64,9,16,95,250,512] { compare_row(model,net,f,n,"Vowels")? }
+    let speech = resample_voice(mono_input(file_url(".build/ai-command.aiff"))?)?
+    compare_row(model,net,speech,speech.len()/256,"Speech")?
+    let song = Score { title: "Test", bpm: 122.0, chords: ["Dm7","G7"] }
+    let (_,dry) = rehearsal_part(song,"vocal")
+    let v = resample_voice(dry)?
+    compare_row(model,net,v,std.num.min(v.len()/256,512u64),"Rehearsal")?
+}

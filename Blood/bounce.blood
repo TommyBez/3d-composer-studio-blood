@@ -1,0 +1,57 @@
+namespace orbita
+
+// All WAVs, movie soundtracks and stems share a sample clock. A seamless loop
+// is warmed up for one full pass. A linear export keeps the last effect tail.
+@repr(C) @derive(Copy)
+pub struct Timeline {
+    pub start: i64 = 0, pub end: i64 = 0, pub last_pass: i64 = -1
+    pub overlap: i64 = 0, pub fade: i64 = 0
+}
+
+pub fn timeline(frames: i64, loops: i64, latency: i64, seamless: bool) -> Timeline {
+    if frames < 1 || loops < 1 || loops > 64 || frames > 86400000 / loops || latency < 0 { return Timeline {} }
+    let start = latency + (if seamless { frames } else { 0 })
+    let end = start + frames * loops + (if seamless { 0 } else { 144000 })
+    if seamless { Timeline { start, end, overlap: std.num.min(1440, frames / 4) } }
+    else { Timeline { start, end, last_pass: (loops - 1) * frames, fade: 960 } }
+}
+
+@repr(C) @derive(Copy)
+pub struct Window { pub count: i64, pub skip: i64, pub stop_loop: bool }
+
+pub fn render_window(t: Timeline, at: i64, capacity: i64) -> Window {
+    let count = std.num.max(0, std.num.min(capacity, t.end - at))
+    if at < t.last_pass { count = std.num.min(count, t.last_pass - at) }
+    Window { count, skip: std.num.clamp(t.start - at, 0, count), stop_loop: at == t.last_pass }
+}
+
+// Rotate the final pass into the samples directly preceding the downbeat.
+// Only the overlap survives between blocks, even when exporting 64 channels.
+pub fn render_edge(t: Timeline, frame: i64, source: [f32], mut history: [f32], mut output: [f32]) -> bool {
+    let count = source.len().to_i64()
+    let skip = std.num.clamp(t.start - frame, 0, count)
+    if t.overlap < 0 || history.len() < t.overlap.to_u64() || output.len() != (count - skip).to_u64() { return false }
+    if t.overlap > 0 && skip > 0 {
+        let start = t.start - t.overlap
+        let first = std.num.max(0, start - frame)
+        for i in first..skip { history[(frame + i - start).to_u64()] = source[i.to_u64()] }
+    }
+    let edge = std.num.max(t.overlap, t.fade)
+    let begin = t.end - edge
+    for i in skip..count {
+        let sample = source[i.to_u64()]
+        let j = frame + i - begin
+        if j >= 0 && edge > 1 {
+            if j >= edge { return false }
+            if t.overlap > 0 {
+                let x = j.to_f32() / (edge - 1).to_f32()
+                let w = x * x * (3.0 - 2.0 * x)
+                sample = sample * (1.0 - w) + history[j.to_u64()] * w
+            } else {
+                sample *= (edge - 1 - j).to_f32() / (edge - 1).to_f32()
+            }
+        }
+        output[(i - skip).to_u64()] = sample
+    }
+    true
+}

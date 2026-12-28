@@ -1,0 +1,243 @@
+namespace orbita
+
+// AVAudioFile handles other Mac codecs and AVAudioConverter resamples
+// imports with a different sample rate. The studio works in dry mono PCM.
+priv extern service SoundFile {
+    // AVFAudio may throw an Objective-C exception on a codec error when
+    // the NSError** argument is null. Always supply storage for it.
+    @indirect fn start(fp: u64, engine: Obj, sel: u64, mut error: Obj) -> bool
+    @indirect fn open(fp: u64, obj: Obj, sel: u64, url: Obj, format: u64, interleaved: bool, mut error: Obj) -> Obj
+    @indirect fn read(fp: u64, obj: Obj, sel: u64, buffer: Obj, mut error: Obj) -> bool
+    @indirect fn format(fp: u64, obj: Obj, sel: u64, rate: f64, channels: u32) -> Obj
+    @indirect fn buffer(fp: u64, obj: Obj, sel: u64, format: Obj, length: u32) -> Obj
+    @indirect fn u32_value(fp: u64, obj: Obj, sel: u64) -> u32
+    @indirect fn single(fp: u64, obj: Obj, sel: u64, value: f32)
+    @indirect fn enable(fp: u64, engine: Obj, sel: u64, mode: u64, format: Obj, max_frames: u32, mut error: Obj) -> bool
+    @indirect fn offline(fp: u64, engine: Obj, sel: u64, count: u32, buffer: Obj, mut error: Obj) -> i64
+    @indirect fn convert(fp: u64, obj: Obj, sel: u64, out: Obj, mut error: Obj, block: objc.ObjcBlock<fn(u32, u64) -> Obj>) -> i64
+    @objc_block("repeatable")
+    fn supply(handler: (u32, u64) -> Obj) -> objc.ObjcBlock<fn(u32, u64) -> Obj>
+    fn load(@ptr mut out: [f32], source: u64, n: u64) -> u64 = "memcpy"
+    fn store(dest: u64, @ptr source: [f32], n: u64) -> u64 = "memcpy"
+}
+
+priv const NO_SOUND: str = "No readable audio in this file."
+priv const SIZE_SOUND: str = "Choose an audio file between 50 ms and 10 minutes long."
+
+priv fn uint32(obj: Obj, name: std.ffi.CStr) -> u64 needs { Mac, SoundFile } {
+    if obj.nil() { return 0 }
+    let s = sel(name)
+    SoundFile.u32_value(imp(obj, s), obj, s).to_u64()
+}
+
+priv fn sample_format(channels: u32) -> Obj needs { Mac, SoundFile } { sample_format_at(RATE,channels) }
+
+priv fn sample_format_at(rate: f64, channels: u32) -> Obj needs { Mac, SoundFile } {
+    let a = alloc(c"AVAudioFormat")
+    let s = sel(c"initStandardFormatWithSampleRate:channels:")
+    SoundFile.format(imp(a, s), a, s, rate, channels).auto()
+}
+
+priv fn audio_buffer(format: Obj, capacity: u64) -> Obj needs { Mac, SoundFile } {
+    if format.nil() || capacity == 0 || capacity > 4294967295 { return Obj {} }
+    let a = alloc(c"AVAudioPCMBuffer")
+    let s = sel(c"initWithPCMFormat:frameCapacity:")
+    SoundFile.buffer(imp(a, s), a, s, format, capacity.to_u32()).auto()
+}
+
+priv fn channel_ptr(buffer: Obj, index: u64) -> u64 needs { Mac, std.Unsafe } {
+    let addr = buffer.word(c"floatChannelData")
+    if addr == 0 { return 0 }
+    std.ffi.Ptr.from_raw<u64>(addr).read_at(index)
+}
+
+priv fn channel_samples(buffer: Obj, index: u64, limit: u64) -> Vec<f32>
+    needs { Mac, SoundFile, std.Unsafe } fails { Problem } {
+    let count = std.num.min(limit, uint32(buffer, c"frameLength"))
+    let ptr = channel_ptr(buffer, index)
+    if count == 0 || ptr == 0 { fail .Notice(NO_SOUND) }
+    let values = Vec.filled(count, 0.0f32)
+    let _ = SoundFile.load(mut values, ptr, count * 4)
+    values
+}
+
+priv fn read_audio(url: Obj) -> Obj needs { Mac, SoundFile } fails { Problem } {
+    let a = alloc(c"AVAudioFile")
+    let s = sel(c"initForReading:commonFormat:interleaved:error:")
+    let error = Obj {}
+    let file = SoundFile.open(imp(a, s), a, s, url, 1, false, mut error).auto()
+    if file.nil() { fail .Notice(NO_SOUND) }
+    let input = file.get(c"processingFormat")
+    let n = file.word(c"length")
+    let rate = input.double(c"sampleRate")
+    let channels = uint32(input, c"channelCount")
+    if rate <= 0.0 || !between(n.to_f64() / rate, 0.05, 600.0) ||
+        channels == 0 || channels > 8 || n > 112000000 || n * channels >= 112000000 {
+        fail .Notice(SIZE_SOUND)
+    }
+    let source = audio_buffer(input, n)
+    let read = sel(c"readIntoBuffer:error:")
+    if source.nil() || !SoundFile.read(imp(file, read), file, read, source, mut error) { fail .Notice(NO_SOUND) }
+    source
+}
+
+// Avoid keeping two copies of a large recording. Files above this threshold
+// can still be opened through the system's streaming decoder, subject to the
+// same duration and channel limits as smaller files.
+priv fn input_samples(url: Obj) -> Option<pcm.Sound> needs { Mac } fails { Problem } {
+    let ext = std.text.ascii_lower_str(url.get(c"pathExtension").text())
+    match ext {
+        "wav" | "wave" | "bwf" | "flac" | "aif" | "aiff" | "aifc" => {}
+        _ => return .None
+    }
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let attrs = file_manager().two(c"attributesOfItemAtPath:error:",url.get(c"path"),Obj {})
+    let max_size = 268435456u64
+    if attrs.item("NSFileType").text() != "NSFileTypeRegular" || attrs.item("NSFileSize").as_int() > max_size { return .None }
+    let data = contents(url)
+    if data.nil() || data.word(c"length") > max_size { return .None }
+    let result = try pcm.decode(data.bytes())
+    if result is .Err(.Unsupported) { return .None }
+    if result is .Err(.TooLong) { fail .Notice(SIZE_SOUND) }
+    let .Ok(sound) = move result else { fail .Notice(NO_SOUND) }
+    if sound.data.len()*20 < sound.rate*sound.channels { fail .Notice(SIZE_SOUND) }
+    .Some(move sound)
+}
+
+priv fn converted_buffer(sound: pcm.Sound) -> Obj needs { Mac, SoundFile, std.Unsafe } fails { Problem } {
+    let n = sound.data.len()/sound.channels
+    let format = sample_format_at(sound.rate.to_f64(),sound.channels.to_u32())
+    let buffer = audio_buffer(format,n)
+    if buffer.nil() { fail .Notice(NO_SOUND) }
+    buffer.set_int(c"setFrameLength:",n)
+    for channel in 0..sound.channels {
+        let ptr = channel_ptr(buffer,channel)
+        if ptr == 0 { fail .Notice(NO_SOUND) }
+        if sound.channels == 1 {
+            let _ = SoundFile.store(ptr,sound.data,n*4)
+        } else {
+            let plane = std.ffi.MutPtr.from_raw<f32>(ptr)
+            for i in 0..n { plane.write_at(i,sound.data[i*sound.channels+channel]) }
+        }
+    }
+    buffer
+}
+
+priv fn mono_input(url: Obj) -> Vec<f32>
+    needs { Mac, SoundFile, std.Unsafe, objc.BlockRuntime } fails { Problem } {
+    let scope = Mac.pool()
+    defer Mac.pop(scope)
+    let .Some(sound) = input_samples(url)? else { return convert_input(read_audio(url)?)? }
+    if sound.rate.to_f64() != RATE { return convert_input(converted_buffer(sound)?)? }
+    let samples = pcm.mono(move sound)
+    if !valid_pcm(samples,16.0) { fail .Notice("Invalid samples in the audio file.") }
+    move samples
+}
+
+priv fn convert_input(source: Obj) -> Vec<f32>
+    needs { Mac, SoundFile, std.Unsafe, objc.BlockRuntime } fails { Problem } {
+    let input = source.get(c"format")
+    let seconds = uint32(source, c"frameLength").to_f64() / input.double(c"sampleRate")
+    let out = sample_format(1)
+    let dest = audio_buffer(out, (seconds * RATE).ceil().to_u64() + 256)
+    let converter = alloc(c"AVAudioConverter").two(c"initFromFormat:toFormat:", input, out).auto()
+    if converter.nil() || dest.nil() { fail .Notice(NO_SOUND) }
+    converter.set_int(c"setSampleRateConverterQuality:", 127)
+    converter.set_flag(c"setDownmix:", true)
+    // The converter calls the supplier synchronously. Hand off the entire
+    // file once, then return end-of-stream on any additional request.
+    let packet = objects([source])
+    let block = SoundFile.supply() { _, flag =>
+        let item = packet.get(c"lastObject")
+        std.ffi.MutPtr.from_raw<i64>(flag).write(if item.nil() { 2i64 } else { 0i64 })
+        if !item.nil() { packet.send(c"removeLastObject") }
+        item
+    }
+    defer objc.block_release(move block)
+    let selector = sel(c"convertToBuffer:error:withInputFromBlock:")
+    let error = Obj {}
+    if SoundFile.convert(imp(converter, selector), converter, selector, dest, mut error, block) == 3 { fail .Notice(NO_SOUND) }
+    let samples = channel_samples(dest, 0, 28800000)?
+    if !valid_pcm(samples, 16.0) { fail .Notice("Invalid samples in the audio file.") }
+    samples
+}
+
+priv fn start_audio(engine: Obj) -> bool needs { Mac, SoundFile } {
+    let error = Obj {}
+    let s = sel(c"startAndReturnError:")
+    SoundFile.start(imp(engine,s),engine,s,mut error)
+}
+
+priv fn connect_audio(engine: Obj, source: Obj, sink: Obj, format: Obj) needs { Mac } {
+    let s = sel(c"connect:to:format:")
+    Mac.put3(imp(engine, s), engine, s, source, sink, format)
+}
+
+priv fn set_single(obj: Obj, name: std.ffi.CStr, value: f32) needs { Mac, SoundFile } {
+    let s = sel(name)
+    SoundFile.single(imp(obj, s), obj, s, value)
+}
+
+priv const STRETCH_ERROR: str = "This audio could not be stretched to the new tempo."
+
+// Manual rendering through the system time-pitch unit. Compensate its
+// reported latency before the clip is placed on the project timeline.
+priv fn stretch(source: [f32], ratio: f64) -> Vec<f32>
+    needs { Mac, SoundFile, std.Unsafe } fails { Problem } {
+    let n = (source.len().to_f64() / ratio).round()
+    if !between(n, 1.0, 115200000.0) { fail .Notice("This tempo would make the recording too long.") }
+    let scope = Mac.pool()
+    defer Mac.pop(scope)
+    let format = sample_format(1)
+    let engine = make(c"AVAudioEngine")
+    let player = make(c"AVAudioPlayerNode")
+    let speed = make(c"AVAudioUnitTimePitch")
+    if engine.nil() || speed.nil() || player.nil() || format.nil() { fail .Notice(STRETCH_ERROR) }
+    engine.put(c"attachNode:", player)
+    engine.put(c"attachNode:", speed)
+    connect_audio(engine, player, speed, format)
+    connect_audio(engine, speed, engine.get(c"mainMixerNode"), format)
+    set_single(speed, c"setRate:", ratio.to_f32())
+    set_single(speed, c"setOverlap:", 12.0)
+    let input = audio_buffer(format, source.len())
+    let block = audio_buffer(format, 4096)
+    input.set_int(c"setFrameLength:", source.len())
+    let pointer = channel_ptr(input, 0)
+    if pointer == 0 || block.nil() { fail .Notice("Cannot allocate the time stretcher.") }
+    let _ = SoundFile.store(pointer, source, source.len() * 4)
+    let enable = sel(c"enableManualRenderingMode:format:maximumFrameCount:error:")
+    let error = Obj {}
+    if !SoundFile.enable(imp(engine, enable), engine, enable, 0, format, 4096, mut error) { fail .Notice(STRETCH_ERROR) }
+    player.put2(c"scheduleBuffer:completionHandler:", input, Obj {})
+    if !start_audio(engine) { fail .Notice(STRETCH_ERROR) }
+    defer engine.send(c"stop")
+    player.send(c"play")
+    defer player.send(c"stop")
+    let skip = (speed.double(c"latency") * RATE).round().max(0.0).to_u64()
+    let goal = n.to_u64() + skip
+    let out = Vec.filled(n.to_u64(), 0.0f32)
+    let position = 0u64
+    let stalled = 0u64
+    let render = sel(c"renderOffline:toBuffer:error:")
+    while position < goal {
+        let count = std.num.min(goal - position, 4096u64)
+        let status = SoundFile.offline(imp(engine, render), engine, render, count.to_u32(), block, mut error)
+        let length = uint32(block, c"frameLength")
+        if status != 0 || length == 0 {
+            stalled += 1
+            if status < 0 || stalled > 4 { fail .Notice(STRETCH_ERROR) }
+            continue
+        }
+        let ptr = channel_ptr(block, 0)
+        if length > count || ptr == 0 { fail .Notice(STRETCH_ERROR) }
+        let start = std.num.max(skip, position)
+        let end = position + length
+        if start < end {
+            let _ = SoundFile.load(mut out[start - skip..end - skip], ptr + (start - position) * 4, (end - start) * 4)
+        }
+        position = end
+        stalled = 0
+    }
+    out
+}

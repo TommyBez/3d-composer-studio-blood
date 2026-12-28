@@ -1,0 +1,577 @@
+namespace audio
+
+// Percussion played by hand, one instrument per track. The pitch chooses the
+// stroke; a key the instrument does not have plays its main one.
+
+// The keys of every instrument in the instrument catalog, main stroke first.
+priv fn strokes(sound: Sound) -> [u32; 3] {
+    match sound {
+        .Congas => [63, 64, 62],
+        .Bongos => [60, 61, 255],
+        .Timbales => [65, 66, 255],
+        .Cowbell => [56, 255, 255],
+        .Claves => [75, 255, 255],
+        .Woodblock => [76, 77, 255],
+        .Guiro => [73, 74, 255],
+        .Cabasa => [69, 255, 255],
+        .Maracas => [82, 255, 255],
+        .Agogo => [67, 68, 255],
+        .Triangle => [81, 80, 255],
+        .Castanets => [85, 255, 255],
+        .Clap => [39, 255, 255],
+        .Snap => [31, 255, 255],
+        .Sleigh => [83, 255, 255],
+        .Cuica => [79, 78, 255],
+        .Surdo => [87, 86, 255],
+        .Cajon => [90, 91, 92],
+        .Djembe => [93, 94, 95],
+        .Darbuka => [96, 97, 98],
+        .Tabla => [99, 100, 101],
+        _ => [102, 103, 104],
+    }
+}
+
+priv fn hand_stroke(n: Note) -> (Strike, f32, f32, f32) needs { Math } {
+    let s = Strike.new(n, false)
+    let keys = strokes(n.sound)
+    let stroke = if n.midi == keys[1] { 1u64 } else if n.midi == keys[2] { 2u64 } else { 0u64 }
+    match n.sound {
+        .Congas => congas(mut s, stroke)
+        .Bongos => bongos(mut s, stroke)
+        .Timbales => timbales(mut s, stroke)
+        .Cowbell => cowbell(mut s, stroke)
+        .Claves => claves(mut s, stroke)
+        .Woodblock => woodblock(mut s, stroke)
+        .Guiro => guiro(mut s, stroke)
+        .Cabasa => cabasa(mut s, stroke)
+        .Maracas => maracas(mut s, stroke)
+        .Agogo => agogo(mut s, stroke)
+        .Triangle => triangle(mut s, stroke)
+        .Castanets => castanets(mut s, stroke)
+        .Clap => clap(mut s, stroke)
+        .Snap => snap(mut s, stroke)
+        .Sleigh => sleigh(mut s, stroke)
+        .Cuica => cuica(mut s, stroke)
+        .Surdo => surdo(mut s, stroke)
+        .Cajon => cajon(mut s, stroke)
+        .Djembe => djembe(mut s, stroke)
+        .Darbuka => darbuka(mut s, stroke)
+        .Tabla => tabla(mut s, stroke)
+        _ => taiko(mut s, stroke)
+    }
+    let level = hands_levels(n.sound)[stroke]
+    let (model, tail) = s.close()
+    (model, 0.0004, tail, level * n.v)
+}
+
+// Measured against the tambourine and the drums of the original kits.
+priv fn hands_levels(sound: Sound) -> [f32; 3] {
+    match sound {
+        .Congas => [0.302, 0.279, 0.528],
+        .Bongos => [0.454, 0.391, 0.0],
+        .Timbales => [0.364, 0.342, 0.0],
+        .Cowbell => [0.222, 0.0, 0.0],
+        .Claves => [0.243, 0.0, 0.0],
+        .Woodblock => [0.416, 0.392, 0.0],
+        .Guiro => [0.73, 0.476, 0.0],
+        .Cabasa => [0.45, 0.0, 0.0],
+        .Maracas => [0.586, 0.0, 0.0],
+        .Agogo => [0.16, 0.152, 0.0],
+        .Triangle => [0.128, 0.27, 0.0],
+        .Castanets => [0.604, 0.0, 0.0],
+        .Clap => [0.495, 0.0, 0.0],
+        .Snap => [0.491, 0.0, 0.0],
+        .Sleigh => [0.286, 0.0, 0.0],
+        .Cuica => [0.0834, 0.0919, 0.0],
+        .Surdo => [0.303, 0.536, 0.0],
+        .Cajon => [0.346, 0.467, 0.63],
+        .Djembe => [0.303, 0.376, 0.405],
+        .Darbuka => [0.269, 0.315, 0.619],
+        .Tabla => [0.223, 0.352, 0.282],
+        _ => [0.321, 0.355, 0.715],
+    }
+}
+
+priv fn congas(mut s: Strike, stroke: u64) needs { Math } {
+    // The barrel sustains the first two modes; the palm kills everything.
+    let hz: f32 = if stroke == 1 { 158.0 } else { 212.0 }
+    if stroke == 2 {
+        s.skin(hz * 1.04, 0.6, 0.026, 0.75)
+        s.hiss(Color.Band(1900.0, 0.8), 0.24, 0.0065)
+        s.hiss(Color.Band(900.0, 1.0), 0.12, 0.012)
+        s.drive = 1.4
+        s.pan = 0.1
+        return
+    }
+    s.skin(hz, 0.85, if stroke == 1 { 0.13 } else { 0.105 }, 0.3)
+    s.flex(0.035, 0.03)
+    s.mode(hz * 2.02, 0.12, 0.05, 0.0)
+    s.hiss(Color.Band(1350.0, 0.7), 0.11, 0.005)
+    s.pan = if stroke == 1 { -0.15 } else { 0.1 }
+}
+
+priv fn bongos(mut s: Strike, stroke: u64) needs { Math } {
+    let low = stroke == 1
+    let hz: f32 = if low { 296.0 } else { 404.0 }
+    s.skin(hz, 0.8, if low { 0.062 } else { 0.045 }, 0.42)
+    s.flex(0.03, 0.012)
+    s.hiss(Color.Band(3000.0, 0.9), 0.17, 0.0035)
+    s.pan = if low { -0.14 } else { 0.14 }
+}
+
+priv fn timbales(mut s: Strike, stroke: u64) needs { Math } {
+    let low = stroke == 1
+    let hz: f32 = if low { 208.0 } else { 287.0 }
+    // A stick on a thin skin over a shell of steel that keeps ringing.
+    s.skin(hz, 0.6, if low { 0.15 } else { 0.12 }, 0.6)
+    s.flex(0.03, 0.02)
+    let steel = if low { 0.86 } else { 1.0 }
+    for (hz, level, decay) in [
+        (1130.0f32, 0.14f32, 0.1f32),
+        (1910.0, 0.13, 0.085),
+        (2870.0, 0.1, 0.07),
+        (4260.0, 0.07, 0.05),
+    ] {
+        s.mode(hz * steel, level, decay, 0.0)
+    }
+    s.hiss(Color.Band(4300.0, 0.9), 0.24, 0.0032)
+    s.pan = if low { -0.14 } else { 0.14 }
+}
+
+priv fn cowbell(mut s: Strike, _: u64) needs { Math } {
+    // The mouth and the edge speak a fifth apart over a clank of steel.
+    s.modes(
+        0.45,
+        0.075,
+        [
+            (548.0, 0.9, 1.0),
+            (826.0, 1.0, 0.95),
+            (1487.0, 0.5, 0.55),
+            (2151.0, 0.55, 0.5),
+            (3108.0, 0.4, 0.4),
+            (4330.0, 0.28, 0.3),
+            (5940.0, 0.18, 0.2),
+        ],
+    )
+    s.hiss(Color.Band(2700.0, 0.8), 0.24, 0.003)
+}
+
+priv fn claves(mut s: Strike, _: u64) needs { Math } {
+    // One bar resting on a cupped hand: almost a single partial.
+    s.modes(
+        0.8,
+        0.021,
+        [(2460.0, 1.0, 1.0), (2487.0, 0.25, 0.8), (6650.0, 0.16, 0.25)],
+    )
+    s.hiss(Color.Band(3400.0, 1.0), 0.1, 0.0012)
+}
+
+priv fn woodblock(mut s: Strike, stroke: u64) needs { Math } {
+    let low = stroke == 1
+    let hz: f32 = if low { 742.0 } else { 1085.0 }
+    s.modes(
+        0.7,
+        if low { 0.021 } else { 0.016 },
+        [
+            (hz, 1.0, 1.0),
+            (hz * 1.47, 0.35, 0.7),
+            (hz * 2.42, 0.4, 0.45),
+            (hz * 3.95, 0.2, 0.3),
+        ],
+    )
+    s.hiss(Color.Band(hz * 2.6, 0.9), 0.14, 0.0018)
+    s.pan = if low { -0.12 } else { 0.12 }
+}
+
+priv fn guiro(mut s: Strike, stroke: u64) needs { Math } {
+    // The stick falls from tooth to tooth and the gourd answers each time.
+    let long = stroke == 1
+    let (length, teeth): (f32, f32) = if long { (0.17, 88.0) } else { (0.034, 145.0) }
+    let teeth = teeth * (0.8 + 0.4 * s.motion) * (0.85 + 0.2 * s.v)
+    let rise = if long { 0.05 } else { 0.012 }
+    for (color, level) in [
+        (Color.Band(2750.0, 6.0), 0.4f32),
+        (Color.Band(4600.0, 4.0), 0.3),
+        (Color.Band(1150.0, 5.0), 0.16),
+        (Color.High(6200.0, 0.8), 0.05),
+    ] {
+        s.hiss(color, level, length)
+        s.rise(rise)
+        s.grains(teeth, 0.12, 0.0016)
+        if long {
+            s.again(0.2, level * 0.9, 0.05)
+        }
+    }
+}
+
+priv fn cabasa(mut s: Strike, _: u64) needs { Math } {
+    // Steel beads turn on a corrugated cylinder: a short, dense crunch.
+    let beads = 1900.0 + 900.0 * s.motion
+    for (color, level) in [
+        (Color.High(7600.0, 0.8), 0.26f32),
+        (Color.Band(5200.0, 1.8), 0.16),
+        (Color.Band(9600.0, 2.2), 0.16),
+    ] {
+        s.hiss(color, level, 0.021)
+        s.rise(0.006)
+        s.grains(beads, 0.7, 0.0005)
+        s.again(0.032, level * 0.6, 0.017)
+        s.wide(0.18)
+    }
+}
+
+priv fn maracas(mut s: Strike, _: u64) needs { Math } {
+    // The seeds gather on the way and land together on the shell.
+    let late = 0.017f32
+    let seeds = 3300.0 + 1500.0 * s.motion
+    for (color, level) in [
+        (Color.Band(6100.0, 1.4), 0.3f32),
+        (Color.High(8800.0, 0.8), 0.17),
+        (Color.Band(3300.0, 2.0), 0.07),
+    ] {
+        s.hiss(color, level * 0.16, 0.02)
+        s.rise(0.0015)
+        s.again(late, level, 0.0115)
+        s.grains(seeds, 0.9, 0.0004)
+        s.wide(0.15)
+    }
+}
+
+priv fn agogo(mut s: Strike, stroke: u64) needs { Math } {
+    let low = stroke == 1
+    let hz: f32 = if low { 688.0 } else { 967.0 }
+    s.modes(
+        0.5,
+        if low { 0.16 } else { 0.13 },
+        [
+            (hz, 1.0, 1.0),
+            (hz * 1.004, 0.4, 1.1),
+            (hz * 2.37, 0.55, 0.7),
+            (hz * 3.86, 0.4, 0.45),
+            (hz * 5.71, 0.25, 0.3),
+        ],
+    )
+    s.hiss(Color.Band(4200.0, 1.0), 0.14, 0.002)
+    s.pan = if low { -0.12 } else { 0.12 }
+}
+
+priv fn triangle(mut s: Strike, stroke: u64) needs { Math } {
+    // A bent steel rod has no fundamental to speak of. Pairs of close modes,
+    // in and out of its plane, beat slowly.
+    let time = if stroke == 1 { 0.032 } else { 0.95 }
+    let rod: [(f32, f32, f32); 9] = [
+        (1410.0, 0.12, 0.9),
+        (2585.0, 0.2, 1.0),
+        (4030.0, 0.75, 1.0),
+        (5215.0, 1.0, 0.95),
+        (6480.0, 0.55, 0.8),
+        (8370.0, 0.7, 0.65),
+        (10260.0, 0.4, 0.5),
+        (12630.0, 0.35, 0.38),
+        (15480.0, 0.2, 0.28),
+    ]
+    for i in 0..rod.len() {
+        let (hz, level, decay) = rod[i]
+        let pan = 0.2 * (1 - 2 * (i.to_i32() & 1)).to_f32()
+        s.mode(hz, 0.2 * level, time * decay, pan)
+        s.mode(hz * 1.0011 + 1.3, 0.12 * level, time * decay * 0.8, -pan)
+    }
+    s.hiss(Color.High(7000.0, 0.8), 0.05, 0.0015)
+}
+
+priv fn castanets(mut s: Strike, _: u64) needs { Math } {
+    // The two shells close, open and close again on the thumb.
+    let bounce = 0.021 - 0.006 * s.v
+    let third = 0.12 + 0.3 * s.motion
+    for (color, level) in [
+        (Color.Band(1420.0, 7.0), 0.45f32),
+        (Color.Band(2780.0, 8.0), 0.4),
+        (Color.Band(4650.0, 5.0), 0.2),
+    ] {
+        s.hiss(color, level, 0.0022)
+        s.again(bounce, level * 0.65, 0.002)
+        s.again(bounce * 1.8, level * third, 0.002)
+    }
+    s.hiss(Color.High(5500.0, 0.8), 0.06, 0.001)
+    s.again(bounce, 0.04, 0.001)
+    s.drive = 1.6
+}
+
+priv fn clap(mut s: Strike, _: u64) needs { Math } {
+    // Three pairs of cupped hands, each with its own cavity, and the walls.
+    s.hiss(Color.Band(880.0, 1.9), 0.3, 0.007)
+    s.again(0.014, 0.2, 0.007)
+    s.wide(0.25)
+    s.hiss(Color.Band(1370.0, 1.8), 0.05, 0.006)
+    s.again(0.006, 0.3, 0.007)
+    s.again(0.021, 0.16, 0.009)
+    s.wide(0.35)
+    s.hiss(Color.Band(2450.0, 1.4), 0.17, 0.0035)
+    s.again(0.006, 0.13, 0.0035)
+    s.again(0.014, 0.12, 0.005)
+    s.wide(0.4)
+    s.hiss(Color.Band(1300.0, 0.5), 0.03, 0.075)
+    s.rise(0.009)
+    s.wide(0.9)
+}
+
+priv fn snap(mut s: Strike, _: u64) needs { Math } {
+    // The finger slides, then hits the palm: one pop of a small cavity.
+    s.modes(
+        0.35,
+        0.0055,
+        [(1720.0, 1.0, 1.0), (2590.0, 0.8, 0.9), (3850.0, 0.4, 0.7)],
+    )
+    s.hiss(Color.Band(2100.0, 2.6), 0.4, 0.0042)
+    s.hiss(Color.High(4500.0, 0.8), 0.08, 0.0025)
+    s.hiss(Color.Band(1900.0, 0.7), 0.028, 0.055)
+    s.rise(0.007)
+    s.wide(0.9)
+    s.drive = 1.6
+}
+
+priv fn sleigh(mut s: Strike, _: u64) needs { Math } {
+    // A strap of small bells: hundreds of taps on narrow, high resonances.
+    let taps = 170.0 + 90.0 * s.motion
+    for (hz, level) in [(3150.0f32, 0.22f32), (4720.0, 0.3), (6380.0, 0.3), (8900.0, 0.22)] {
+        s.hiss(Color.Band(hz, 42.0), level, 0.052)
+        s.rise(0.003)
+        s.grains(taps, 0.95, 0.0011)
+        s.again(0.075, level * 0.75, 0.075)
+        s.wide(0.7)
+    }
+}
+
+priv fn cuica(mut s: Strike, stroke: u64) needs { Math } {
+    // A wet cloth pulls a stick tied to the skin. It slips and grips like a
+    // bow, and the thumb on the head moves the pitch.
+    let muted = stroke == 1
+    let hz: f32 = if muted { 262.0 } else { 438.0 }
+    s.saw(hz)
+    s.slide(
+        if muted { -0.12 } else { -0.42 },
+        if muted { 0.03 } else { 0.06 },
+    )
+    let time = if muted { 0.05 } else { 0.13 }
+    s.hiss(Color.Band(hz * 1.25, 1.3), 0.4, time)
+    s.metal()
+    s.rise(0.012)
+    s.hiss(Color.Band(1500.0, 2.4), if muted { 0.06 } else { 0.3 }, time * 0.8)
+    s.metal()
+    s.rise(0.018)
+    s.hiss(Color.Band(2900.0, 2.0), if muted { 0.02 } else { 0.16 }, time * 0.7)
+    s.metal()
+    s.rise(0.02)
+    s.hiss(Color.Band(2300.0, 0.8), 0.018, time)
+    s.rise(0.01)
+}
+
+priv fn surdo(mut s: Strike, stroke: u64) needs { Math } {
+    if stroke == 1 {
+        s.skin(69.0, 0.9, 0.05, 0.4)
+        s.hiss(Color.Low(700.0, 0.7), 0.16, 0.012)
+    } else {
+        s.skin(62.0, 1.0, 0.27, 0.12)
+        s.flex(0.09, 0.035)
+        s.hiss(Color.Low(380.0, 0.7), 0.13, 0.011)
+        s.rise(0.0015)
+    }
+}
+
+priv fn cajon(mut s: Strike, stroke: u64) needs { Math } {
+    // Air in the box, the front panel, and the wires that lean on it.
+    match stroke {
+        0 => {
+            s.drum(79.0, 1.0, 0.085)
+            s.fall(0.22, 0.014)
+            s.modes(
+                0.24,
+                0.035,
+                [(168.0, 1.0, 1.0), (287.0, 0.7, 0.8), (446.0, 0.4, 0.6)],
+            )
+            s.hiss(Color.Low(900.0, 0.7), 0.12, 0.007)
+            s.hiss(Color.Band(3400.0, 0.6), 0.022, 0.04)
+        }
+        1 => {
+            s.modes(
+                0.5,
+                0.04,
+                [
+                    (186.0, 1.0, 1.2),
+                    (331.0, 0.9, 1.0),
+                    (518.0, 0.7, 0.8),
+                    (873.0, 0.5, 0.6),
+                ],
+            )
+            s.hiss(Color.Band(1700.0, 0.8), 0.18, 0.006)
+            s.hiss(Color.Band(3900.0, 0.6), 0.08, 0.045)
+        }
+        _ => {
+            s.modes(
+                0.3,
+                0.022,
+                [
+                    (352.0, 0.7, 1.2),
+                    (694.0, 1.0, 1.0),
+                    (1260.0, 0.8, 0.8),
+                    (2070.0, 0.6, 0.6),
+                ],
+            )
+            s.hiss(Color.Band(2900.0, 0.7), 0.32, 0.009)
+            s.hiss(Color.High(4300.0, 0.7), 0.15, 0.05)
+            s.again(0.011, 0.06, 0.045)
+        }
+    }
+}
+
+priv fn djembe(mut s: Strike, stroke: u64) needs { Math } {
+    match stroke {
+        // The goblet is a Helmholtz resonator, far below the skin.
+        0 => {
+            s.drum(74.0, 1.0, 0.11)
+            s.fall(0.14, 0.02)
+            s.modes(0.12, 0.05, [(243.0, 1.0, 1.0), (388.0, 0.6, 0.8)])
+            s.hiss(Color.Low(800.0, 0.7), 0.1, 0.008)
+        }
+        1 => {
+            s.skin(338.0, 0.8, 0.075, 0.45)
+            s.mode(77.0, 0.12, 0.06, 0.0)
+            s.hiss(Color.Band(1700.0, 0.8), 0.12, 0.005)
+        }
+        _ => {
+            s.modes(
+                0.4,
+                0.045,
+                [
+                    (705.0, 0.7, 1.0),
+                    (1010.0, 1.0, 1.0),
+                    (1395.0, 0.9, 0.9),
+                    (1840.0, 0.8, 0.8),
+                    (2560.0, 0.6, 0.6),
+                    (3420.0, 0.4, 0.5),
+                ],
+            )
+            s.hiss(Color.Band(3300.0, 0.7), 0.3, 0.008)
+        }
+    }
+}
+
+priv fn darbuka(mut s: Strike, stroke: u64) needs { Math } {
+    match stroke {
+        0 => {
+            s.drum(112.0, 1.0, 0.095)
+            s.fall(0.12, 0.016)
+            s.modes(
+                0.16,
+                0.05,
+                [(371.0, 1.0, 1.0), (588.0, 0.7, 0.8), (846.0, 0.5, 0.6)],
+            )
+            s.hiss(Color.Band(1300.0, 0.8), 0.09, 0.005)
+        }
+        1 => {
+            // A finger on the metal rim: the skin rings high and clean.
+            s.modes(
+                0.42,
+                0.07,
+                [
+                    (586.0, 0.6, 1.0),
+                    (934.0, 1.0, 1.0),
+                    (1251.0, 0.9, 0.9),
+                    (1637.0, 0.6, 0.8),
+                    (2480.0, 0.5, 0.6),
+                    (3790.0, 0.35, 0.4),
+                ],
+            )
+            s.hiss(Color.High(4800.0, 0.8), 0.2, 0.0025)
+            s.pan = 0.1
+        }
+        _ => {
+            s.modes(
+                0.4,
+                0.016,
+                [(642.0, 0.8, 1.0), (1330.0, 1.0, 0.9), (2190.0, 0.8, 0.8)],
+            )
+            s.hiss(Color.Band(2500.0, 0.7), 0.34, 0.009)
+            s.pan = 0.1
+        }
+    }
+}
+
+priv fn tabla(mut s: Strike, stroke: u64) needs { Math } {
+    if stroke == 0 {
+        // The heel of the hand slides on the bass drum while it still rings,
+        // so the pitch climbs instead of falling.
+        s.drum(142.0, 0.9, 0.19)
+        s.fall(-0.42, 0.075)
+        s.drum(285.0, 0.2, 0.09)
+        s.fall(-0.42, 0.075)
+        s.hiss(Color.Low(1100.0, 0.7), 0.1, 0.006)
+        s.pan = -0.14
+        return
+    }
+    // The paste in the middle of the small drum makes its modes harmonic.
+    let hz = 293.7f32
+    let (partials, decay): ([f32; 6], f32) = if stroke == 1 {
+        ([0.16, 0.75, 1.0, 0.5, 0.35, 0.2], 0.075)
+    } else {
+        ([0.8, 1.0, 0.42, 0.14, 0.08, 0.04], 0.17)
+    }
+    let items = partials
+    for i in 0..items.len() {
+        let level = items[i]
+        let k = (i + 1).to_f32()
+        let off = [1.005f32, 1.0, 1.002, 0.994, 1.012, 1.021][i]
+        s.mode(
+            hz * k * off,
+            0.5 * level,
+            decay * [0.8f32, 1.0, 0.95, 0.6, 0.45, 0.35][i],
+            0.0,
+        )
+    }
+    s.hiss(
+        Color.Band(3400.0, 1.0),
+        if stroke == 1 { 0.2 } else { 0.06 },
+        0.0035,
+    )
+    s.pan = 0.14
+}
+
+priv fn taiko(mut s: Strike, stroke: u64) needs { Math } {
+    match stroke {
+        0 => {
+            // A thick skin nailed to a carved trunk, struck by a club.
+            s.skin(72.0, 0.9, 0.25, 0.1)
+            s.flex(0.24, 0.045)
+            s.modes(0.12, 0.08, [(212.0, 1.0, 1.0), (341.0, 0.7, 0.7)])
+            s.hiss(Color.Low(850.0, 0.7), 0.24, 0.009)
+            s.hiss(Color.Low(230.0, 0.7), 0.07, 0.24)
+            s.rise(0.02)
+            s.wide(0.8)
+        }
+        1 => {
+            s.skin(97.0, 0.8, 0.15, 0.85)
+            s.flex(0.1, 0.03)
+            s.hiss(Color.Band(1500.0, 0.7), 0.16, 0.007)
+            s.hiss(Color.Low(400.0, 0.7), 0.04, 0.17)
+            s.rise(0.02)
+            s.wide(0.8)
+        }
+        _ => {
+            // Ka: hard wood on the iron studs of the rim.
+            s.modes(
+                0.45,
+                0.016,
+                [
+                    (618.0, 0.7, 1.3),
+                    (1105.0, 1.0, 1.0),
+                    (1840.0, 0.8, 0.8),
+                    (3060.0, 0.5, 0.6),
+                ],
+            )
+            s.hiss(Color.Band(3000.0, 0.7), 0.24, 0.0035)
+            s.hiss(Color.Band(1400.0, 0.5), 0.02, 0.13)
+            s.rise(0.014)
+            s.wide(0.9)
+        }
+    }
+}

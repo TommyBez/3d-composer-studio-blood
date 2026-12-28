@@ -1,0 +1,166 @@
+namespace orbita
+
+priv fn note_key(n: Note) -> Key {
+    Key { at: n.at, length: n.length, pitch: n.pitch.to_i32(), velocity: n.velocity.to_i32() }
+}
+
+priv fn apply_key(mut n: Note, key: Key) {
+    n.at = key.at
+    n.length = key.length
+    n.pitch = key.pitch.to_i64()
+    n.velocity = key.velocity.to_i64()
+}
+
+priv fn choose_sound(mut b: Book, sound: str, replace: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let .Ok(patch) = (try instrument(catalog, sound)) else { fail .Notice("Instrument unavailable.") }
+    let next = b.song.clone()
+    let id = if replace.is_empty() { next_id(next, "t") } else { replace.clone() }
+    let label = if replace.is_empty() { "add track" } else { "change instrument" }
+    if track_index(next, id) is .Some(i) {
+        if next.tracks[i].take.is_some() { return }
+        let .Ok(old) = (try instrument(catalog, next.tracks[i].sound)) else { return }
+        change_sound(mut next.tracks[i], old, patch)
+    } else {
+        if next.tracks.len() >= TRACK_LIMIT { fail .Notice(reason(.TooManyTracks)) }
+        let index = next.tracks.len().to_i64()
+        next.tracks.push(channel(id, patch, index))
+    }
+    commit_change(mut b, move next, label, "", catalog)?
+    select_track(mut b, id)
+}
+
+priv fn duplicate_track(mut b: Book, id: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let .Some(i) = track_index(b.song, id) else { return }
+    if b.song.tracks.len() >= TRACK_LIMIT { fail .Notice(reason(.TooManyTracks)) }
+    let next = b.song.clone()
+    let clone = next.tracks[i].clone()
+    let new_id = next_id(next, "t")
+    clone.id = new_id.clone()
+    clone.name = "${limit_text(clone.name, 123)} copy"
+    clone.color = next.tracks.len().to_i64()
+    for note in mut clone.notes { note.id = "" }
+    if (try next.tracks.insert(i + 1, move clone)).is_err() { return }
+    commit_change(mut b, move next, "duplicate track", "", catalog)?
+    select_track(mut b, new_id)
+}
+
+priv fn remove_track(mut b: Book, id: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let next = b.song.clone()
+    next.tracks.retain { t => t.id != id }
+    commit_change(mut b, move next, "delete track", "", catalog)?
+}
+
+priv fn all_notes(mut b: Book) {
+    b.selection.clear()
+    if selected_index(b) is .Some(i) {
+        for n in b.song.tracks[i].notes { let _ = b.selection.insert(n.id.clone()) }
+    }
+}
+
+priv fn chosen_notes(b: Book) -> Vec<Note> {
+    let notes: Vec<Note> = []
+    if selected_index(b) is .Some(i) {
+        for n in b.song.tracks[i].notes {
+            if b.selection.contains(n.id) { notes.push(n.clone()) }
+        }
+    }
+    notes
+}
+
+priv fn delete_notes(mut b: Book, single: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let .Some(i) = selected_index(b) else { return }
+    let next = b.song.clone()
+    let ids = b.selection
+    next.tracks[i].notes.retain { n => if single.is_empty() { !ids.contains(n.id) } else { n.id != single } }
+    commit_change(mut b, move next, "delete notes", "", catalog)?
+}
+
+// A drag always starts with the original keys, even after several repaint
+// cycles. Copies get their own identities at mouse down, not on each move.
+priv fn place_notes(mut b: Book, id: str, move notes: Vec<Note>, label: str, group: str, catalog: [Instrument])
+    needs { Mac } fails { Problem } {
+    let .Some(i) = track_index(b.song, id) else { return }
+    if b.song.tracks[i].take.is_some() || notes.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    for n in mut notes {
+        if n.id.is_empty() { n.id = uuid() }
+        let _ = ids.insert(n.id.clone())
+    }
+    let next = b.song.clone()
+    next.tracks[i].notes.retain { n => !ids.contains(n.id) }
+    next.tracks[i].notes.append_move(move notes)
+    sort_notes(mut next.tracks[i])
+    commit_change(mut b, move next, label, group, catalog)?
+    if b.selected == id { b.selection = move ids }
+}
+
+priv fn paste_notes(mut b: Book, duplicate: bool, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let source = if duplicate { chosen_notes(b) } else { b.clipboard.clone() }
+    if source.is_empty() { return }
+    let start = source[0].at
+    let end = start
+    for n in source {
+        start = start.min(n.at)
+        end = end.max(n.at + n.length)
+    }
+    let delta = paste_offset(duplicate, start, end, b.position, b.workspace.quantize, note_grid(b))
+    let span = beats(b.song)
+    for n in mut source {
+        n.id = ""
+        n.at += delta
+    }
+    source.retain { n => n.at >= 0.0 && n.at < span }
+    if source.is_empty() { fail .Notice("No room left in the loop.") }
+    let id = b.selected.clone()
+    place_notes(mut b, id, move source, "paste notes", "", catalog)?
+}
+
+priv fn drag_notes(mut b: Book, original: [Note], lanes: [i32], delta: f64, rows: i32, resize: bool,
+                   grid: f64, group: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let notes = [n.clone() for n in original]
+    let keys = [note_key(n) for n in original]
+    drag(mut keys.view_of_mut(), lanes, delta, rows, resize, grid, beats(b.song))
+    for j in 0..notes.len() { apply_key(mut notes[j], keys[j]) }
+    let id = b.selected.clone()
+    place_notes(mut b, id, move notes, "edit notes", group, catalog)?
+}
+
+priv fn transform_notes(mut b: Book, action: str, x: i32, y: i32, resize: bool, group: str, catalog: [Instrument])
+    needs { Mac } fails { Problem } {
+    let .Some(i) = selected_index(b) else { return }
+    if b.song.tracks[i].take.is_some() { return }
+    let next = b.song.clone()
+    let span = beats(b.song)
+    let all = action == "quantize" && b.selection.is_empty()
+    for n in mut next.tracks[i].notes {
+        if !all && !b.selection.contains(n.id) { continue }
+        match action {
+            "quantize" => n.at = quantize(n.at, span, b.workspace.quantize)
+            "move notes" => {
+                let key = nudge(note_key(n), x, y, resize, note_grid(b), span)
+                apply_key(mut n, key)
+            }
+            "velocity" => n.velocity = std.num.clamp(x.to_i64(), 1, 127)
+            "length" => n.length = b.workspace.length
+            _ => {
+                if (try articulate(mut n, action, b.song.bpm)) is .Err(err) { fail .Notice(reason(err)) }
+            }
+        }
+    }
+    sort_notes(mut next.tracks[i])
+    commit_change(mut b, move next, action, group, catalog)?
+}
+
+priv fn change_curve(mut b: Book, id: str, note: str, points: [Point], catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let .Some(i) = track_index(b.song, id) else { return }
+    let next = b.song.clone()
+    let active = false
+    for p in points { if p != NEUTRAL { active = true } }
+    for n in mut next.tracks[i].notes {
+        if n.id == note {
+            n.expression = if active { .Some([p for p in points]) } else { .None }
+            break
+        }
+    }
+    commit_change(mut b, move next, "note expression", "", catalog)?
+}

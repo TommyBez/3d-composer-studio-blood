@@ -1,0 +1,27 @@
+namespace audio
+
+test "preallocated instrument slots keep their full envelope and generator state" {
+    provide { Heap, Math, std.Unsafe } {
+        let v = reserve<Voice>(2)
+        let (note, attack) = reference_note(65, 69, 0)
+        v.write_at(1, Voice.new(note, attack))
+        let voice = v.read_at(1)
+        let l = [0.0f32; 32]
+        let r = l
+        voice.process(mut l, mut r)
+        v.write(voice)
+        assert v.read().remaining == v.read_at(1).remaining - 32
+        dispose(v)
+    }
+}
+
+test "published buffers release only on their last host reference" {
+    provide { Heap, std.Unsafe, Words } {
+        let refs = Owners.new()
+        assert refs.unique()
+        refs.retain()
+        assert !refs.unique()
+        assert !refs.last()
+        assert refs.last()
+    }
+}

@@ -1,0 +1,109 @@
+namespace orbita
+
+priv extern service MidiIn {
+    @c_symbol("orb_midi_setup") fn notice() -> std.ffi.CFn<fn(u64, Obj) -> ()>
+    fn create(name: Obj, handler: std.ffi.CFn<fn(u64, Obj) -> ()>, context: Obj, mut client: u32) -> i32 = "MIDIClientCreate"
+    @objc_block("repeatable")
+    fn receiver(handler: (u64, u64) -> ()) -> objc.ObjcBlock<fn(u64, u64) -> ()>
+    fn port(client: u32, name: Obj, protocol: i32, mut result: u32, handler: objc.ObjcBlock<fn(u64, u64) -> ()>)
+        -> i32 = "MIDIInputPortCreateWithProtocol"
+    fn count() -> u64 = "MIDIGetNumberOfSources"
+    fn source(i: u64) -> u32 = "MIDIGetSource"
+    fn connect(port: u32, src: u32, ref: u64) -> i32 = "MIDIPortConnectSource"
+    fn disconnect(port: u32, src: u32) -> i32 = "MIDIPortDisconnectSource"
+    fn release(port: u32) -> i32 = "MIDIPortDispose"
+    fn dispose(client: u32) -> i32 = "MIDIClientDispose"
+}
+
+@c_fn("orb_midi_setup")
+priv fn midi_setup(event: u64, inbox: Obj) {
+    if event == 0 { return }
+    provide { std.Unsafe } { provide { Mac } {
+        if std.ffi.Ptr.from_raw<u32>(event).read() == 1 {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            enqueue(inbox, notice("midiSetup", 0))
+        }
+    } }
+}
+
+// Core MIDI supplies complete UMP messages, grouped by timestamp. Each
+// packet's next address follows its actual wordCount, not the C array size.
+priv fn process_midi(list: u64, inbox: Obj) needs { Mac, std.Unsafe } {
+    if list == 0 { return }
+    let bytes = std.ffi.Ptr.from_raw<u32>(list)
+    let packets = bytes.read_at(1).to_u64()
+    let widths: [u64; 16] = [1,1,1,2,2,4,1,1,2,2,2,3,3,4,4,4]
+    let cursor = 2u64
+    for _ in 0..packets {
+        let count = bytes.read_at(cursor + 2).to_u64()
+        cursor += 3
+        let end = cursor + count
+        while cursor < end {
+            let word = bytes.read_at(cursor)
+            let kind = (word >> 28).to_u64()
+            cursor += widths[kind]
+            if kind != 2 || cursor > end { continue }
+            let status = (word >> 20) & 15
+            if status == 8 || status == 9 || (status == 11 && ((word >> 8) & 127) == 64) {
+                enqueue(inbox, notice("midi", word.to_u64()))
+            }
+        }
+        cursor = end
+    }
+}
+
+priv struct MidiPort {
+    client: u32 = 0
+    port: u32 = 0
+    inbox: Obj = Obj {}
+    connected: Set<u32> = Set.new()
+}
+
+// On source removal the caller releases all notes and the sustain pedal.
+priv fn refresh_sources(mut midi: MidiPort) -> bool needs { MidiIn } {
+    if midi.port == 0 { return false }
+    let available: Set<u32> = Set.new()
+    for i in 0..MidiIn.count() {
+        let src = MidiIn.source(i)
+        if src != 0 { let _ = available.insert(src) }
+    }
+    let removed = false
+    for src in midi.connected.items() {
+        if !available.contains(src) {
+            let _ = MidiIn.disconnect(midi.port, src)
+            let _ = midi.connected.remove(src)
+            removed = true
+        }
+    }
+    for src in available.items() {
+        if !midi.connected.contains(src) && MidiIn.connect(midi.port, src, 0) == 0 { let _ = midi.connected.insert(src) }
+    }
+    removed
+}
+
+priv fn create_midi_port(inbox: Obj) -> MidiPort needs { Mac, MidiIn, objc.BlockRuntime, std.Unsafe } {
+    let midi = MidiPort { inbox: inbox.keep() }
+    if MidiIn.create(ns("Orbita Blood"), MidiIn.notice(), inbox, mut midi.client) != 0 { return midi }
+    let handler = MidiIn.receiver() { list, _ =>
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        process_midi(list, inbox)
+    }
+    defer objc.block_release(move handler)
+    if MidiIn.port(midi.client, ns("Play a track"), 1, mut midi.port, handler) != 0 { midi.port = 0 }
+    midi
+}
+
+priv fn open_midi(inbox: Obj) -> MidiPort needs { Mac, MidiIn, objc.BlockRuntime, std.Unsafe } {
+    let midi = create_midi_port(inbox)
+    let _ = refresh_sources(mut midi)
+    midi
+}
+
+priv fn close_midi(mut midi: MidiPort) needs { Mac, MidiIn } {
+    if midi.port != 0 { let _ = MidiIn.release(midi.port) }
+    if midi.client != 0 { let _ = MidiIn.dispose(midi.client) }
+    midi.inbox.clear()
+    midi = MidiPort {}
+}

@@ -1,0 +1,216 @@
+namespace orbita
+
+pub bundle Desktop = { StudioServices, AppKit, Graphics, Metal, Video, Media }
+
+priv fn open_ui(st: Studio, delegate: Obj) -> Interface needs { Paint, AppKit, Metal, std.Unsafe } fails { Problem } {
+    let win = open_display(delegate,st.library.root,false,st.testing)?
+    let _ = measure_display(mut win)
+    let layout = layout_for(st.book.workspace,win.width,win.height)
+    let ui = Interface {
+        delegate: delegate.keep(), commands: commands(), main: move win, layout: move layout, cache: dict().keep()
+    }
+    let parent = ui.main.view.get(c"layer")
+    for i in 0..TILE_COUNT {
+        let layer = cls(c"CALayer").get(c"layer")
+        layer.set_flag(c"setHidden:",true)
+        parent.put(c"addSublayer:",layer)
+        ui.tiles.push(Tile { layer })
+    }
+    ui
+}
+
+priv fn close_ui(mut ui: Interface) needs { Mac } {
+    ui.field.native.send(c"removeFromSuperview")
+    ui.field.native.clear()
+    if !ui.projection.window.nil() { close_display(mut ui.projection) }
+    close_display(mut ui.main)
+    ui.cache.clear()
+    ui.delegate.clear()
+}
+
+priv fn tile_frame(i: u64, st: Studio, ui: Interface, now: f64) -> Box needs { Paint } {
+    let w = st.book.workspace
+    let l = ui.layout
+    let stage = l.stage
+    let result = Box {}
+    match i {
+        TILE_TOP => result = l.top
+        TILE_LEFT => result = l.list
+        TILE_RIGHT => result = l.controls
+        TILE_LOWER => if l.editor.valid() { result = rect(l.editor.x,l.editor.y-4.0,l.editor.w,l.editor.h+4.0) }
+        TILE_HEAD => result = head_position(ui.grid,st.book.position)
+        TILE_SKY => if stage.valid() { result = rect(stage.x,stage.y,stage.w,stage.h.min(64.0)) }
+        TILE_PROMPT => if stage.valid() && (!w.immersive || listening(st) || ai_busy(st)) {
+            result = l.composer.inset(-26.0,-20.0).overlap(stage)
+        }
+        TILE_FEEDBACK => if !w.immersive && (!st.banner.text.is_empty() || st.equipment.loading ||
+            processing(st) || !st.jobs.pending_file.nil() || !st.jobs.export_task.nil()) {
+            let y = if stage.valid() { stage.bottom()-154.0 } else { l.editor.y+46.0 }
+            result = rect(stage.x,y,stage.w,70.0)
+        }
+        TILE_PANEL => if !ui.panel.kind.is_empty() { result = l.area }
+        TILE_HINT => if ui.highlighted.action != "scrollbar" && !ui.highlighted.tip.is_empty() && ui.drag.target.action.is_empty() && ui.field.kind.is_empty()
+                && now-ui.mouse_at > 0.62 && now-ui.mouse_at < 5.2 {
+            let c = Canvas { ctx: Obj {}, bounds: l.area, scale: ui.main.scale, cache: ui.cache, previous: Obj {} }
+            result = hint_bounds(c,ui)
+        }
+        _ => {}
+    }
+    if result.valid() { result.overlap(l.area) } else { Box {} }
+}
+
+priv fn paint_tile(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, i: u64, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    match i {
+        TILE_TOP => transport_bar(c,mut hits,st,ui)
+        TILE_LEFT => track_list(c,mut hits,mut meters,st,ui)
+        TILE_RIGHT => inspector(c,mut hits,mut meters,st,ui)
+        TILE_LOWER => score_editor(c,mut hits,mut meters,st,ui)
+        TILE_HEAD => play_head(c)
+        TILE_SKY => stage_header(c,mut hits,st,ui)
+        TILE_PROMPT => draw_prompt(c,mut hits,st,ui)
+        TILE_FEEDBACK => draw_status(c,mut hits,st,ui,c.bounds)
+        TILE_PANEL => draw_panel(c,mut hits,st,ui)
+        TILE_HINT => draw_hint(c,ui)
+        _ => {}
+    }
+}
+
+priv fn paint_region(mut ui: Interface, st: Studio, i: u64, now: f64) needs { Paint, MacMath, std.Unsafe } fails { Problem } {
+    let b = tile_frame(i,st,ui,now)
+    if !ui.tiles[i].dirty && ui.tiles[i].bounds == b { return }
+    let layer = ui.tiles[i].layer
+    if i == TILE_HEAD && !ui.tiles[i].dirty && b.valid() && b.w == ui.tiles[i].bounds.w && b.h == ui.tiles[i].bounds.h {
+        layer.set_box(c"setFrame:",b.flipped(ui.main.height))
+        ui.tiles[i].bounds = b
+        return
+    }
+    let meters: Vec<LevelMeter> = []
+    if b.valid() {
+        let c = begin_canvas(b,ui.main.scale,ui.cache)?
+        let hits: Vec<Target> = []
+        paint_tile(c,mut hits,mut meters,i,st,ui)
+        let image = end_canvas(c)
+        defer Graphics.free(image)
+        let popover = i == TILE_PANEL && is_popover(ui.panel.kind)
+        if bind_controls(mut ui.tiles[i],hits,ui.main.view,ui.main.height,popover) { ui.access_dirty = true }
+        ui.tiles[i].targets = move hits
+        layer.set_box(c"setFrame:",b.flipped(ui.main.height))
+        layer.set_float(c"setContentsScale:",ui.main.scale)
+        layer.put(c"setContents:",image)
+        layer.set_flag(c"setHidden:",false)
+    } else if ui.tiles[i].bounds.valid() {
+        layer.set_flag(c"setHidden:",true)
+        layer.put(c"setContents:",Obj {})
+        if bind_controls(mut ui.tiles[i],[],ui.main.view,ui.main.height,false) { ui.access_dirty = true }
+        ui.tiles[i].targets.clear()
+    }
+    ui.tiles[i].bounds = b
+    mount_meters(mut ui.tiles[i],move meters,ui.main.scale,ui.cache)?
+    ui.tiles[i].dirty = false
+}
+
+priv fn invalidate_moving(mut ui: Interface, st: Studio, now: f64) {
+    if now-ui.last_draw < 1.0/32.0 { return }
+    ui.last_draw = now
+    if ui.scroll.indicators_until > 0.0 && ui.scroll.indicators_until <= now {
+        ui.scroll.indicators_until = 0.0
+        let tile = ui.scroll.indicator_tile
+        invalidate(mut ui,tile)
+    }
+    if listening(st) || ai_busy(st) { invalidate(mut ui,TILE_PROMPT) }
+    if st.equipment.loading || processing(st) || !st.jobs.pending_file.nil() || !st.jobs.export_task.nil() {
+        invalidate(mut ui,TILE_FEEDBACK)
+    }
+    let preview = !st.equipment.keys.preview.is_empty() || !st.equipment.keys.notes.is_empty()
+    if preview || ui.previewing { invalidate(mut ui,TILE_LOWER) }
+    ui.previewing = preview
+    let moving = active(st)
+    if moving { invalidate(mut ui,TILE_TOP) }
+}
+
+priv fn prepare_screen(mut ui: Interface, st: Studio, now: f64) needs { Paint, AppKit, MacMath, std.Unsafe } fails { Problem } {
+    let resized = measure_display(mut ui.main)
+    if resized || ui.revision != st.book.revision || ui.generation != st.jobs.generation {
+        invalidate_all(mut ui)
+        ui.revision = st.book.revision
+        if ui.generation != st.jobs.generation {
+            ui.scroll = Scrolls {}
+            ui.hover = .None
+            ui.generation = st.jobs.generation
+            ui.main.renderer.scene.revision = 0
+            ui.projection.renderer.scene.revision = 0
+            ui.main.needs_frame = true
+            ui.projection.needs_frame = true
+        }
+    }
+    if ui.refresh != st.refresh {
+        ui.refresh = st.refresh
+        invalidate(mut ui,TILE_TOP)
+        invalidate(mut ui,TILE_PROMPT)
+        invalidate(mut ui,TILE_FEEDBACK)
+        invalidate(mut ui,TILE_PANEL)
+    }
+    if ui.dirty {
+        ui.layout = layout_for(st.book.workspace,ui.main.width,ui.main.height)
+        let list = ui.layout.list
+        let n = st.book.song.tracks.len()
+        if ui.scroll.channel != st.book.selected || ui.scroll.tab != st.book.workspace.tab {
+            ui.scroll.channel = st.book.selected.clone()
+            ui.scroll.tab = st.book.workspace.tab.clone()
+            ui.scroll.controls = 0.0
+            ui.scroll.piano = -1.0
+            if selected_index(st.book) is .Some(i) {
+                let v = list_viewport(list)
+                let h = row_height(v,n)
+                if list.valid() { ui.scroll.list = reveal_item(ui.scroll.list,i.to_f64()*h,h,v.h) }
+                if ui.layout.editor.valid() && ui.scroll.tab == "mixer" {
+                    ui.scroll.mixer = reveal_item(ui.scroll.mixer,i.to_f64()*155.0,155.0,ui.layout.editor.w)
+                }
+            }
+        }
+        ui.scroll.list = ui.scroll.list.clamp(0.0,max_list(list,n))
+        ui.scroll.controls = ui.scroll.controls.clamp(0.0,inspector_limit(st.book,ui.layout.controls))
+        ui.scroll.mixer = ui.scroll.mixer.clamp(0.0,(n.to_f64()*155.0-ui.layout.editor.w).max(0.0))
+        ui.main.window.put(c"setTitle:",ns(st.book.song.title))
+        ui.main.window.set_flag(c"setDocumentEdited:",st.book.dirty)
+        ui.main.window.put(c"setRepresentedURL:",st.book.document)
+        ui.dirty = false
+    }
+    if !ui.panel.kind.is_empty() { ui.panel.box = panel_box(ui.panel,ui.layout.area) }
+    invalidate_moving(mut ui,st,now)
+    if ui.tiles[TILE_LOWER].dirty { ui.grid = grid_geometry(st,ui.layout.editor,mut ui.scroll) }
+    begin_layers()
+    defer commit_layers()
+    sync_display(mut ui.main,ui.layout.stage,st.equipment.transport.playing)
+    if !ui.projection.window.nil() {
+        let _ = measure_display(mut ui.projection)
+        let full = rect(0.0,0.0,ui.projection.width,ui.projection.height)
+        sync_display(mut ui.projection,full,st.equipment.transport.playing)
+    }
+    for i in 0..TILE_HINT { paint_region(mut ui,st,i,now)? }
+    for i in [TILE_LEFT,TILE_RIGHT,TILE_LOWER] { update_meters(mut ui.tiles[i],st) }
+    // A scroll event moves controls under the pointer without sending
+    // mouseMoved. Hit-test their new bounds before drawing the hint.
+    if ui.scrolled {
+        ui.scrolled = false
+        let point = ui.mouse
+        change_hover(mut ui,point)
+        pointer_cursor(ui)
+    }
+    paint_region(mut ui,st,TILE_HINT,now)?
+    update_field_bounds(mut ui,st)
+    publish_controls(mut ui)
+}
+
+priv fn display_frame(mut ui: Interface, st: Studio, now: f64)
+    needs { Paint, AppKit, MacMath, Metal, audio.Words, std.Unsafe } fails { Problem } {
+    prepare_screen(mut ui,st,now)?
+    let main = take_frame(ui.main.clock)
+    let projection = take_frame(ui.projection.clock)
+    if main || projection || ui.frame_due || ui.main.needs_frame || (!ui.projection.window.nil() && ui.projection.needs_frame) {
+        let focus = if ui.focus { st.book.selected.clone() } else { "" }
+        ui.frame_due = false
+        draw_live(mut ui.main,st,now,ui.lens,focus)?
+        if !ui.projection.window.nil() { draw_live(mut ui.projection,st,now,ui.lens,focus)? }
+    }
+}

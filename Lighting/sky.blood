@@ -1,0 +1,75 @@
+namespace lighting
+
+priv fn rotate2(p: simd<f32, 2>, a: f32) -> simd<f32, 2> {
+    let c = cos(a)
+    let s = sin(a)
+    return v2(c*x(p)-s*y(p),s*x(p)+c*y(p))
+}
+
+priv fn hash_cell(i: simd<f32, 2>) -> f32 {
+    let f = fract3(v3(x(i),y(i),x(i))*v3(0.1031,0.1030,0.0973))
+    f = f+dot3(f,v3(g(f),b(f),r(f))+33.33)
+    return fract((r(f)+g(f))*b(f))
+}
+
+priv fn noise(p: simd<f32, 2>) -> f32 {
+    let a = floor2(p)
+    let d = fract2(p)
+    d = d*d*(3.0-2.0*d)
+    let low = mix(hash_cell(a),hash_cell(a+v2(1.0,0.0)),x(d))
+    let high = mix(hash_cell(a+v2(0.0,1.0)),hash_cell(a+1.0),x(d))
+    return mix(low,high,y(d))
+}
+
+priv fn turbulence(origin: simd<f32, 2>, octaves: u32) -> f32 {
+    let p = origin
+    let result = 0.0f32
+    let weight = 0.5f32
+    let i = 0u32
+    while (i < octaves) {
+        result += weight*noise(p)
+        p = v2(1.61*x(p)+1.23*y(p),-1.23*x(p)+1.61*y(p))+v2(3.35,6.17)
+        weight *= 0.53
+        i += 1
+    }
+    return result
+}
+
+// The high frequency dust and extinction field is prepared once. Each
+// frame then samples the field with two very slow, independent drifts.
+pub fn nebula(gid: simd<f32, 2>, size: simd<f32, 2>) -> Pixel {
+    let uv = (gid+0.5)/size
+    let p = (uv*2.0-1.0)*v2(1.98,-1.13)
+    let radius = length(p)
+    let q = rotate2(p,0.42-0.41*radius)
+    let w = 1.6*q+v2(8.915,1.303)
+    let d = v2(turbulence(w*1.1,7),turbulence(w*1.15+v2(19.0,2.0),7))
+    let flow = w+1.7*(d-0.54)
+    let n = turbulence(flow*1.28+3.0,9)
+    let wisps = turbulence(3.4*flow+1.62*n,8)
+    let ridges = turbulence(8.5*flow+1.1*wisps,6)
+    let bend = y(q)+0.27*sin(x(q)*2.7+0.13)+0.68*(n-0.53)+0.23*(wisps-0.49)
+    let field = exp(-2.2*abs(bend))*smoothstep(0.0,0.79,n*1.12)
+    let haze = exp(-2.6*abs(bend-0.27))
+    let veil = exp(-4.7*abs(bend+0.11))
+    let threads = pow(max(0.0,2.2*(wisps-0.31)),2.0)*(0.44+1.0*ridges)
+    let density = field*(0.14+0.79*threads)+0.17*veil*threads+0.078*haze
+    let dark = smoothstep(0.19,0.62,n*0.64+wisps*0.34+0.13*abs(bend))
+    let edge = smoothstep(0.21,0.85,turbulence(q*1.35+13.0,7))*exp(-1.75*abs(bend+0.3))
+    let gap = exp(-6.0*length(p))
+    let blue = v3(0.023,0.1,0.79)
+    let violet = v3(0.185,0.029,0.66)
+    let flame = v3(1.0,0.092,0.225)
+    let warm = mix3(v3(0.79,0.055,0.31),v3(1.0,0.22,0.066),smoothstep(0.5,0.8,n))
+    let red = smoothstep(-0.77,1.03,x(p)+0.43*n-0.32+0.15*y(p))
+    let clouds = mix3(mix3(blue,violet,smoothstep(-1.4,-0.14,x(p))),mix3(flame,warm,0.53),red)
+    let radiance = (0.007+0.035*haze+0.01*gap)*v3(0.37,0.26,1.0)
+    radiance += (0.76*dark+0.24)*density*clouds
+    radiance += edge*v3(0.065,0.009,0.12)
+    radiance += (0.23+threads)*field*v3(0.012,0.036,0.13)*(1.0-red)
+    radiance += 0.18*exp(-3.1*length(p-v2(0.04,-0.11)))*v3(0.45,0.095,0.64)
+    radiance += 0.13*sqrt(max(0.0,veil))*threads*threads*clouds
+    radiance = radiance*(0.74*(0.2+0.8*dark)*(1.0-0.4*smoothstep(0.55,1.58,radius)))
+    radiance = radiance*(1.0-0.7*gap)
+    return rgba(radiance,n)
+}

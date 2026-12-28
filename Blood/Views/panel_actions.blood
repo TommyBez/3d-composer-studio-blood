@@ -1,0 +1,212 @@
+namespace orbita
+
+priv fn dismiss(mut ui: Interface) needs { Mac } {
+    unmount_field(mut ui)
+    ui.panel = Panel {}
+    ui.drag = Drag {}
+    ui.highlighted = Target {}
+    invalidate_all(mut ui)
+}
+
+priv fn focus_text(mut ui: Interface, st: Studio, kind: str) needs { Desktop, std.Unsafe } fails { Problem } {
+    prepare_screen(mut ui,st,AppKit.now())?
+    let item = field_target(ui,kind)
+    if !item.action.is_empty() { mount_field(mut ui,st,item) }
+}
+
+priv fn focus_composer(mut ui: Interface, mut st: Studio) needs { Desktop, std.Unsafe } fails { Problem } {
+    dismiss(mut ui)
+    st.book.workspace.immersive = false
+    st.book.workspace.hide_stage = false
+    focus_text(mut ui,st,"composer")?
+}
+
+priv fn open_panel(mut ui: Interface, mut st: Studio, kind: str, item: Target)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    end_field(mut ui,mut st,true)?
+    present_panel(mut ui,st,kind,item)
+    if kind == "rename" { focus_text(mut ui,st,"projectName")? }
+    if kind == "tempo" { focus_text(mut ui,st,"bpmField")? }
+}
+
+priv fn select_catalog(mut ui: Interface, mut st: Studio) needs { StudioServices, std.Unsafe } fails { Problem } {
+    let .Some(i) = catalog_choice(ui.panel,st.library) else { return }
+    if ui.panel.kind == "instrument" {
+        let sound = st.library.catalog.items[i].id.clone()
+        choose_sound(mut st.book,sound,ui.panel.id,st.library.catalog.items)?
+    } else if ui.panel.kind == "library" && can_replace(mut st) {
+        let next = st.library.examples[i].song.clone()
+        load_book(mut st,next,Obj {},Obj {},false,false)?
+    } else { return }
+    dismiss(mut ui)
+}
+
+priv fn select_result(mut p: Panel, lib: Library, down: bool) {
+    if p.items.is_empty() { return }
+    let choice = catalog_choice(p,lib) ?? p.items[0]
+    let row = 0u64
+    for i in 0..p.items.len() { if choice == p.items[i] { row = i; break } }
+    row = if down { std.num.min(row+1,p.items.len()-1) } else { std.num.max(1u64,row)-1 }
+    let i = p.items[row]
+    p.choice = if p.kind == "instrument" { lib.catalog.items[i].id.clone() } else { "$i" }
+    let step = catalog_step(p)
+    p.scroll = reveal_item(p.scroll,row.to_f64()*step,step,matches_area(p).h)
+}
+
+priv fn apply_expression(mut st: Studio, p: Panel) needs { Mac } fails { Problem } {
+    if p.kind == "expression" {
+        change_curve(mut st.book,p.id,p.choice,p.points,st.library.catalog.items)?
+    }
+}
+
+priv fn edit_delivery(mut options: DeliveryOptions, item: Target) {
+    match item.action {
+        "exportKind" => options.kind = item.id.clone()
+        "passes" => {
+            let delta = if item.index == 0 { 1i64 } else { -1i64 }
+            options.loops = std.num.clamp(options.loops+delta,1,64)
+        }
+        "setLoudness" => if item.index < 5 {
+            options.target = if item.index == 0 { .None } else { .Some(LOUDNESS_LEVELS[item.index].to_f64()) }
+        }
+        "frameRate" => options.fps = if item.index == 0 { 24 } else if item.index == 1 { 30 } else { 60 }
+        "dimensions" => options.width = if item.index == 0 { 1280 } else if item.index == 1 { 1920 } else { 3840 }
+        "seamless" => options.seamless = !options.seamless
+        _ => {}
+    }
+}
+
+priv fn preference_action(mut ui: Interface, mut st: Studio, item: Target) needs { Desktop, std.Unsafe } fails { Problem } {
+    match item.action {
+        "microphone" => {
+            st.input = item.id.clone()
+            if !st.testing { settings().put2(c"setObject:forKey:",ns(item.id),ns("microphone")) }
+        }
+        "guidePitch" => st.book.workspace.follow = !st.book.workspace.follow
+        "offset" | "resetOffset" => {
+            let delta = if item.index == 0 { 5.0f64 } else { -5.0f64 }
+            let value = if item.action == "resetOffset" { 0.0f64 } else { st.correction+delta }
+            ride(mut ui,mut st,Target { key: "correction", low: -250.0, high: 250.0 },value)?
+        }
+        "saveKey" => if !st.testing && ui.field.kind == "secret" {
+            store_key(field_contents(ui.field))?
+            unmount_field(mut ui)
+            ui.panel.stored_key = true
+            ui.panel.message = ""
+        }
+        "removeKey" => if !st.testing {
+            forget_key()?
+            ui.panel.stored_key = false
+        }
+        _ => {}
+    }
+}
+
+
+priv fn panel_action(mut ui: Interface, mut st: Studio, item: Target, twice: bool)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let action = item.action
+    if action != "saveKey" && ui.field.kind != "secret" { end_field(mut ui,mut st,false)? }
+    invalidate(mut ui,TILE_PANEL)
+    ui.panel.message = ""
+    match action {
+        "dismiss" | "escape" => dismiss(mut ui)
+        "search" | "secret" | "chords" | "bpmField" | "projectName" => mount_field(mut ui,st,item)
+        "loudness" | "rootChoices" | "qualityChoices" | "microphones" | "importOptions" => popup(ui,st,item)
+        "emptyProject" | "open" | "import" => {
+            dismiss(mut ui)
+            project_action(mut st,item)?
+        }
+        "licenses" => project_action(mut st,item)?
+        "tryRequest" => if item.index < IDEAS.len() {
+            st.ai.prompt = IDEAS[item.index].clone()
+            focus_composer(mut ui,mut st)?
+        }
+        "section" => { ui.panel.index = item.index; ui.panel.scroll = 0.0 }
+        "category" | "clearSearch" => {
+            if action == "category" { ui.panel.group = item.id.clone() }
+            if action == "clearSearch" || ui.panel.kind == "library" { ui.panel.text = "" }
+            collect_matches(mut ui.panel,st.library)
+            if action == "clearSearch" { focus_text(mut ui,st,"search")? }
+        }
+        "soundChoice" | "exampleChoice" => {
+            ui.panel.choice = item.id.clone()
+            if twice { select_catalog(mut ui,mut st)? }
+        }
+        "audition" => preview_patch(mut st,item.index)
+        "choose" => select_catalog(mut ui,mut st)?
+        "renameProject" => {
+            let text = ui.panel.text.trim()
+            if text.is_empty() { fail .Notice("Enter a title.") }
+            let next = st.book.song.clone()
+            next.title = limit_text(text,160)
+            commit_change(mut st.book,move next,"rename project","",st.library.catalog.items)?
+            dismiss(mut ui)
+        }
+        "tap" | "stepTempo" | "setTempo" => {
+            if action == "tap" { tap(mut st)? }
+            else {
+                let v = if action == "stepTempo" {
+                    let step = if item.index == 0 { 1.0f64 } else { -1.0f64 }
+                    (st.book.song.bpm+step).clamp(30.0,260.0)
+                } else { std.num.parse_f64(std.text.replace(ui.panel.text.trim(),",",".")) ?? 0.0 }
+                if !between(v,30.0,260.0) { fail .Notice("Use 30 to 260 BPM.") }
+                mix_value(mut st.book,"","bpm",v,st.library.catalog.items)?
+            }
+            ui.panel.text = short_number(st.book.song.bpm)
+            if action == "setTempo" { dismiss(mut ui) }
+        }
+        "listen" | "handsFree" | "recoverTake" | "arm" | "settings" => {
+            dismiss(mut ui)
+            match action {
+                "listen" => request_input(mut st,item.id,false)?
+                "handsFree" => request_input(mut st,"command",true)?
+                "recoverTake" => recover_take(mut st)
+                "arm" => player_action(mut st,"arm")?
+                _ => open_panel(mut ui,mut st,"settings",item)?
+            }
+        }
+        "microphone" | "guidePitch" | "offset" | "resetOffset" | "saveKey" | "removeKey" =>
+            preference_action(mut ui,mut st,item)?
+        "bars" => resize_chords(mut ui.panel,item.index == 0)
+        "selectBar" => ui.panel.index = item.index
+        "setRoot" | "setQuality" => patch_chord(mut ui.panel,action == "setRoot",item.index)
+        "upOne" | "downOne" => shift_chords(mut ui.panel,if action == "upOne" { 1 } else { -1 })
+        "follow" => ui.panel.follow = !ui.panel.follow
+        "repeatParts" => ui.panel.repeat_parts = !ui.panel.repeat_parts
+        "applyHarmony" => {
+            apply_harmony(mut st.book,ui.panel,st.library.catalog.items)?
+            dismiss(mut ui)
+        }
+        "shape" => {
+            let pressure = ui.panel.pressure
+            let time = ui.panel.duration
+            if (try shape_curve(mut ui.panel.points.view_of_mut(),item.id,pressure,time)) is .Err(err) { fail .Notice(reason(err)) }
+            apply_expression(mut st,ui.panel)?
+        }
+        "lane" => ui.panel.pressure = item.index == 1
+        "playNote" => {
+            if !active(st) { locate(mut st,ui.panel.seconds) }
+            player_action(mut st,"toggle")?
+        }
+        "resetLens" => { ui.lens = Lens {}; ui.focus = false }
+        "skyMode" => if item.index < SKIES.len() { ui.lens.mode = item.index }
+        "rings" => ui.lens.rings = !ui.lens.rings
+        "focus" => ui.focus = !ui.focus
+        "deliver" => if !st.testing {
+            let destination = choose_destination(st,ui.panel.options.kind)
+            if !destination.nil() {
+                begin_export(mut st,destination,ui.panel.options)
+                dismiss(mut ui)
+            }
+        }
+        "frameRate" | "dimensions" | "setLoudness" | "passes" | "exportKind" | "seamless" =>
+            edit_delivery(mut ui.panel.options,item)
+        _ => {}
+    }
+    if ui.panel.kind == "stageOptions" {
+        ui.frame_due = true
+        invalidate(mut ui,TILE_SKY)
+    }
+}
+

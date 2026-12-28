@@ -1,0 +1,147 @@
+namespace orbita
+
+priv fn studio_tracker(lab: Lab) -> Tracker needs { Mac } fails { Problem } {
+    tracker_at(lab.library.root)?
+}
+
+// Deterministic monophonic performance with three alternating sets of
+// formants. It exercises pitch, consonant timing and breath without a mic.
+priv fn synthetic_part(song: Score, keys: [i64], steps: [f64]) -> Vec<f32> needs { MacMath } {
+    let offsets = [(v*frames_per_beat(song)).round().to_u64() for v in steps]
+    let samples = Vec.filled(frame_count(song).to_u64(),0.0f32)
+    let noise = 1281u32
+    let centers: Vec<Vec<f64>> = [[750.0,1260.0,2540.0],[460.0,900.0,2360.0],[530.0,1670.0,2380.0]]
+    for i in 0..keys.len() {
+        let start = offsets[i]
+        let end = if i+1 < keys.len() { offsets[i+1] } else { samples.len() }
+        if end <= start || end > samples.len() { continue }
+        let gap = end-start
+        let n = gap-std.num.min(3500u64,gap/5)
+        let f = 440.0*MacMath.pow(2.0,(keys[i]-69).to_f64()/12.0)
+        let harmonics = Vec.filled(24,0.0f64)
+        for h in 1..25u64 {
+            let hz = f*h.to_f64()
+            let gain = 0.0f64
+            for j in 0..3u64 {
+                let width = if j == 0 { 112.0f64 } else { 238.0f64 }
+                let x = (hz-centers[i%3][j])/width
+                gain += (1.0/(j+1).to_f64())*MacMath.exp(-(x*x))
+            }
+            harmonics[h-1] = (0.25+2.6*gain)/h.to_f64()
+        }
+        let phase = 0.0f64
+        for k in 0..n {
+            let t = k.to_f64()/RATE
+            let bend = 0.23*MacMath.sin(std.f64.TAU*t*5.2)*(t*6.0).min(1.0)-0.44*MacMath.exp(-t*40.0)
+            phase += std.f64.TAU*f*MacMath.pow(2.0,bend/12.0)/RATE
+            let v = 0.0f64
+            for j in 0..24u64 { v += harmonics[j]*MacMath.sin(phase*(j+1).to_f64()) }
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223)
+            let breath = (noise.to_f64()/4294967295.0-0.5)*(0.05+0.12*MacMath.exp(-t*80.0))
+            let envelope = (t*44.0).min(1.0).min((n-k).to_f64()/1650.0)
+            samples[start+k] = ((v+breath)*envelope*0.27*(0.75+0.25*MacMath.sin(t*9.0))).to_f32()
+        }
+    }
+    samples
+}
+
+priv fn rehearsal_part(song: Score, mode: str) -> (Vec<i64>,Vec<f32>) needs { MacMath } {
+    let keys: Vec<i64> = []
+    let onsets: Vec<f64> = []
+    if mode == "rhythm" {
+        onsets = [
+            0.0,0.75,1.5,2.25,3.0,3.75,4.5,5.25,6.0,6.75,7.5,8.0,8.75,9.5,10.25,11.0,11.75,12.5,
+            13.25,14.5,15.0,15.5
+        ]
+        keys = Vec.filled(onsets.len(),57i64)
+    } else if mode == "melody" {
+        keys = [69,72,74,72,69,65,67,69,67,65,64,69,67,62,64,65,67]
+        onsets = [0.25,1.25,1.5,2.5,3.25,4.25,5.0,6.25,7.5,8.5,9.25,9.75,11.25,12.5,13.25,14.25,15.5]
+    } else {
+        keys = [53,57,60,62,60,57,55,53,52,55,57,59]
+        onsets = [0.0,1.5,2.0,3.25,4.5,6.25,7.25,8.0,9.5,11.0,12.25,14.5]
+    }
+    let dry = synthetic_part(song,keys,onsets)
+    (move keys,move dry)
+}
+
+
+priv fn voice_task(lab: Lab) needs { Engine, std.Unsafe } fails { Problem } {
+    let model = studio_tracker(lab)?
+    let catalog = lab.library.catalog.items
+    let song = Score { title: "Vocal lab", bpm: 120.0, chords: ["Dm7","G13"] }
+    let expected = [57i64,60,60,62,59,57,55,59]
+    let steps = [0.0f64,1.5,2.0,2.75,4.0,5.0,5.75,7.0]
+    let dry = synthetic_part(song,expected,steps)
+    let file = lab.out.child("Vowels.wav")
+    lab_wav(Stereo { left: dry.clone(), right: move dry },file)?
+    let source = mono_input(file)?
+    let lead = interpret_take(source,song,TakeRequest { mode: "melody" },catalog,model)?
+    let bass = interpret_take(source,song,TakeRequest { mode: "bass" },catalog,model)?
+    let rhythm = interpret_take(source,song,TakeRequest { mode: "rhythm" },catalog,model)?
+    let melody = lead.part.notes
+    if melody.len() != expected.len() || source.len() != frame_count(song).to_u64() || bass.part.notes.is_empty() || rhythm.part.notes.is_empty() {
+        fail .Notice("Incomplete transcription.")
+    }
+    for i in 0..expected.len() {
+        if melody[i].at != steps[i] || melody[i].pitch != expected[i] { fail .Notice("Check melody, syllables or timing.") }
+    }
+    let vocal = example_track(catalog,"voice","piano",3,"Piano")
+    vocal.level = 0.89
+    vocal.reverb = 0.0
+    let source_id = uuid()
+    let media = dict()
+    media.set(source_id,sound_data(source))
+    let clip = Recording { id: source_id.clone(), bpm: 120.0, peaks: waveform_peaks(source), trim: .Some(initial_trim(source)) }
+    for style in VOCAL_STYLES {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        clip.style = style.clone()
+        vocal.take = .Some(clip.clone())
+        song.tracks = [vocal.clone()]
+        let clips = prepare_clips(song,media,Obj {},lab.library.root)?
+        let mix = bounce(song,catalog,lab.bank.raw,clips,1,true,Obj {})?
+        lab_wav(mix,lab.out.child("Voice $style.wav"))?
+        let peak = max_magnitude(mix.left).max(max_magnitude(mix.right))
+        let width = 0.0f32
+        for i in 0..mix.left.len() { width = width.max((mix.left[i]-mix.right[i]).abs()) }
+        if style != "choir" {
+            let detected = analyze_take(mix.left,model,false)?
+            let shift = if style == "bright" { 12i64 } else if style == "deep" { -12i64 } else { 0i64 }
+            if [t.midi.round().to_i64() for t in detected] != [p+shift for p in expected] {
+                fail .Notice("The $style effect changed the melody.")
+            }
+        }
+        let bytes = encode_project(song,media,.None,catalog)?
+        let decoded = decode_project(move bytes,song.title,catalog)?
+        if peak >= 1.0 || peak <= 0.02 || mix.left.len() != source.len() || decoded.song != song ||
+            samples_of(decoded.media.item(source_id)) != source { fail .Notice("Invalid vocal session.") }
+        if (style == "choir" || style == "bright" || style == "deep") && width <= 0.002 { fail .Notice("Missing stereo doubles.") }
+        report("Voice $style   peak $peak   stereo difference $width")
+    }
+    clip.style = "original"
+    for tempo in [93.0f64,146.0] {
+        song.bpm = tempo
+        let result = prepare_take(source,model,clip,song)?
+        let detected = analyze_take(result.left,model,false)?
+        if result.left.len() != frame_count(song).to_u64() || [t.midi.round().to_i64() for t in detected] != [p for p in expected] {
+            fail .Notice("Incorrect pitch after stretching at $tempo.")
+        }
+        let track = Stereo { left: result.left.clone(), right: move result.left }
+        lab_wav(track,lab.out.child("Stretch ${tempo.to_i64()}.wav"))?
+        report("Stretch $tempo BPM   ${track.left.len()} frames")
+    }
+    song.bpm = 120.0
+    let part = example_track(catalog,"lead","saw",2,"Lead")
+    part.notes = melody.clone()
+    song.tracks = [move part]
+    for patch in ["saw","violin","flute"] {
+        song.tracks[0].sound = patch.clone()
+        let mix = bounce(song,catalog,lab.bank.raw,Obj {},1,true,Obj {})?
+        lab_wav(mix,lab.out.child("Sung $patch.wav"))?
+    }
+    let imported = mono_input(lab.library.root.child("Studio").child("tamb.flac"))?
+    report("44.1 kHz to 48 kHz   ${imported.len()} samples")
+    write_file(lab.out.child("Sung.mid"),export_sequence(song,lab.library,true)?,false)?
+}
+

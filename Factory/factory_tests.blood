@@ -1,0 +1,50 @@
+namespace factory
+
+test "Factory catalogue preserves every key, alternate sample and position" {
+    provide { std.sys.SystemFs } {
+        let source = sources()?
+        let banks = std.json.decode_bytes<Vec<Instrument>>(read_file("Resources/Studio/Bank.json")?)?
+        assert banks.len() == 22 && source.len() == 557
+        let index = 0u64
+        let samples = 0u64
+        for bank in banks {
+            let start = 0u64
+            for r in bank.regions {
+                let item = source[index]
+                assert item.sound == bank.sound && root_note(item) == r.key
+                assert item.velocity == r.velocity
+                assert r.offset == start && r.length > 150 && r.seam < r.length
+                let url = asset_url(item)?
+                assert url.starts_with("https://raw.githubusercontent.com/") && !url.contains("#") && !url.contains(" ")
+                index += 1
+                start += r.length
+            }
+            samples += start*(if stereo_bank(bank.sound) { 2u64 } else { 1u64 })
+        }
+        assert samples == 112866594 && index == source.len()
+    }
+}
+
+test "Sampler analysis separates a constant stereo signal and follows a tuning offset" {
+    provide { std.Unsafe } { provide { vocal.World } {
+        let taps = resampling_kernel()
+        let x: Vec<f64> = []
+        for _ in 0..4800u64 { x.push(0.7); x.push(-0.2) }
+        let y = resample(x,2,taps)
+        assert y.len() == 8820
+        for i in 12..4398u64 {
+            assert (y[2*i]-0.7).abs() < 0.0007
+            assert (y[2*i+1]+0.2).abs() < 0.0002
+        }
+        let tone = [std.f64.sin(i.to_f64()*2.0*PI*442.0/48000.0).to_f32() for i in 0..48000u64]
+        let raw = pcm.Sound { rate: 48000, channels: 1, data: move tone }
+        let item = Sample {
+            sound: "piano", key: 69, velocity: 72, repo: "meta"
+            path: "concert/A#4.ogg", size: 0, file: "sine"
+        }
+        assert asset_url(item)?.ends_with("/concert/A%234.ogg")
+        assert (tuning(raw,item)-6.12).abs() < 0.6
+        item.sound = "live"
+        assert tuning(raw,item) == 0.0
+    } }
+}

@@ -1,0 +1,86 @@
+namespace checks
+
+// Only comparison with an existing desktop export uses ffmpeg. Container
+// dates and hardware H.264 rate control can differ between runs.
+priv fn metadata(path: str) -> str needs { std.sys.Process } fails { Issue } {
+    let list = "stream=codec_name,codec_type,width,height,r_frame_rate,nb_frames,sample_rate,channels,duration,pix_fmt,color_space,color_transfer,color_primaries"
+    run("ffprobe",["-v","error","-show_entries",move list,"-of","json",path.clone()])?.stdout
+}
+
+priv fn video_frames(path: str) -> u64 needs { std.sys.Process } fails { Issue } {
+    let info = run("ffprobe",["-v","error","-select_streams","v:0","-show_entries","stream=nb_frames",
+                             "-of","csv=p=0",path.clone()])?
+    let count = std.num.parse_u64(info.stdout.trim()) ?? 0
+    require(count > 0,"Missing video stream in $path.")?
+    count
+}
+
+priv fn soundtrack(path: str) -> str needs { std.sys.Process } fails { Issue } {
+    let audio = run("ffmpeg",["-nostdin","-v","error","-xerror","-i",path.clone(),"-map","0:a:0","-c","copy",
+                             "-f","streamhash","-hash","sha256","-"])?.stdout
+    require(audio.contains("SHA256="),"Cannot read the encoded soundtrack in $path.")?
+    audio
+}
+
+@derive(Copy)
+priv struct Similarity { average: f64, worst: f64, frame: u64 }
+
+// Reject a single damaged frame, even when it hardly affects the mean.
+priv fn similarity(records: str, expected: u64) -> Similarity fails { Issue } {
+    let total = 0.0f64
+    let minimum = 1.0f64
+    let worst = 1u64
+    let n = 0u64
+    for line in records.lines() {
+        if line.trim().is_empty() { continue }
+        let .Ok(pair) = try line.split_once("All:") else { fail .Message("Missing SSIM value.") }
+        let fields = pair.after.split_whitespace()
+        require(!fields.is_empty(),"Cannot read the video comparison.")?
+        let value = std.num.parse_f64(fields[0]) ?? -1.0
+        require(value.is_finite() && value >= 0.0 && value <= 1.0,"Invalid similarity on frame ${n + 1}.")?
+        n += 1
+        total += value
+        if value < minimum { minimum = value; worst = n }
+    }
+    require(n == expected && n != 0,"Compared $n of $expected frames.")?
+    Similarity { average: total / n.to_f64(), worst: minimum, frame: worst }
+}
+
+priv fn check_picture(name: str, stats: Similarity) fails { Issue } {
+    require(stats.worst >= 0.90,"Damaged or mismatched frame ${stats.frame} in $name.")?
+    require(stats.average >= 0.985,"The picture changed in $name.")?
+}
+
+priv fn compare_movies(reference: str, current: str) needs { std.sys.Process, std.sys.Stdio } fails { Issue } {
+    require(reference != current,"Choose distinct example directories.")?
+    for name in ["Night Drive","After Hours","Backlit"] {
+        let a = "$reference/$name.mp4"
+        let b = "$current/$name.mp4"
+        require(metadata(a)? == metadata(b)?,"Video or audio metadata changed in $name.")?
+        require(soundtrack(a)? == soundtrack(b)?,"Encoded audio changed in $name.")?
+        let frames = video_frames(a)?
+        // Compare every coded frame, including the last partial one that
+        // an MP4 edit list may hide to keep the duration sample-accurate.
+        let result = run("ffmpeg",["-nostdin","-nostats","-v","error","-xerror",
+                                  "-ignore_editlist","1","-threads","4","-i",a.clone(),
+                                  "-ignore_editlist","1","-threads","4","-i",b.clone(),
+                                  "-lavfi","ssim=stats_file=-","-an","-f","null","-"])?
+        let stats = similarity(result.stdout,frames)?
+        std.sys.Stdio.eprintln("$name   $frames frames   matching streams and AAC   SSIM ${stats.average}   minimum ${stats.worst} at frame ${stats.frame}")
+        check_picture(name,stats)?
+    }
+}
+
+test "video comparison fails on missing frames or one damaged picture in a good movie" {
+    let good = "n:1 Y:1.000000 U:1.000000 V:1.000000 All:1.000000 (inf)\n"
+    let bad = "n:6 Y:0.007367 U:0.000238 V:0.000066 All:0.004962 (0.021603)\n"
+    assert (try similarity(good,2)).is_err()
+    assert (try similarity("n:1 All:NaN",1)).is_err()
+    check_picture("test",similarity(good,1)?)?
+    let lines = ""
+    for _ in 0..128 { lines.push(good) }
+    lines.push(bad)
+    let stats = similarity(lines,129)?
+    assert stats.average > 0.99 && stats.frame == 129
+    assert (try check_picture("test",stats)).is_err()
+}

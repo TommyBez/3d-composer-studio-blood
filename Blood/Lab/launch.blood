@@ -1,0 +1,56 @@
+namespace orbita
+
+// Invoke the signed release in a fresh home. Verify Foundation's actual
+// search path before launching anything. Only the child of this test can
+// ever receive a quit request.
+priv fn launch_lab(path: str) needs { Desktop, std.Unsafe } fails { Problem } {
+    let home = file_url(path)
+    let session = recovery_url()
+    let expected = "$path/Library/Application Support/Orbita Blood/Last Session.orbita"
+    let build = file_url(".build").path()
+    if !path.starts_with("$build/launch.") || home.parent().path() != build ||
+       session.path() != expected || has_file(session) || development_key().is_some() {
+        fail .Notice("The launch check requires a fresh, isolated Application Support folder.")
+    }
+    let exe = home.child("Orbita.app/Contents/MacOS/Orbita")
+    regular_asset(exe)?
+    let marker = "Deliberately incomplete Orbita test session."
+    folder_at(session.parent(),true)?
+    write_file(session,marker,true)?
+    let process = make(c"NSTask")
+    process.put(c"setExecutableURL:",exe)
+    process.put(c"setCurrentDirectoryURL:",home)
+    if !process.query(c"launchAndReturnError:",Obj {}) { fail .Notice("Could not launch the signed studio.") }
+    defer { if process.flag(c"isRunning") { process.send(c"terminate") } }
+    let pid = process.word(c"processIdentifier")
+    let started = false
+    let requested = false
+    let until = Mac.now()+18.0
+    let events = cls(c"NSRunLoop").get(c"currentRunLoop")
+    while process.flag(c"isRunning") && Mac.now() < until {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let date = cls(c"NSDate")
+        let after = sel(c"dateWithTimeIntervalSinceNow:")
+        events.put(c"runUntilDate:",Mac.getd(imp(date,after),date,after,0.04))
+        if requested { continue }
+        let child = cls(c"NSRunningApplication").indexed(c"runningApplicationWithProcessIdentifier:",pid)
+        if !child.flag(c"isFinishedLaunching") || child.get(c"executableURL").path() != exe.path() { continue }
+        // Only the production startup path backs up an unreadable project.
+        if !started {
+            for name in names_in(session.parent())? {
+                if name.starts_with("Unopened ") && name.ends_with(".orbita") {
+                    let backup = session.parent().child(name)
+                    started = lab_text(backup)? == marker
+                }
+            }
+            if started { report("Release reached recovery in an isolated home.") }
+            continue
+        }
+        requested = child.flag(c"terminate")
+    }
+    if !requested || process.flag(c"isRunning") || process.word(c"terminationStatus") != 0 {
+        fail .Notice("The studio did not finish its normal launch and quit sequence.")
+    }
+    report("Signed release launched and quit successfully.")
+}

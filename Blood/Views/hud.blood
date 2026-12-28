@@ -1,0 +1,158 @@
+namespace orbita
+
+priv fn keyboard_label(catalog: Catalog, sound: str, pitch: i64) -> str {
+    let patch = catalog.items[patch_number(catalog.items, sound)]
+    if patch.range.is_some() { return pitch_name(pitch) }
+    for drum in catalog.kit { if drum.key == pitch { return drum.name.clone() } }
+    pitch_name(pitch)
+}
+
+priv fn stage_header(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let b = ui.layout.stage
+    let y = b.y + 32.0
+    if st.book.workspace.immersive {
+        let exit = square(b.right()-36.0,y+4.0,38.0)
+        if hot(ui,exit) {
+            plate(c,exit,16.0,0,0.65,0.18)
+            icon(c,"arrow.down.right.and.arrow.up.left",exit,16.0,WHITE)
+        }
+        hit(mut hits,exit,"immersive","Exit immersive view (Esc)")
+        return
+    }
+    let mode = SKIES[ui.lens.mode]
+    let name = text_width(c,mode,12.0,MEDIUM).ceil()
+    let button = rect(b.x+18.0,y-15.0,name+68.0,30.0)
+    plate(c,button,15.0,0,if hot(ui,button) { 0.62 } else { 0.32 },0.17)
+    icon(c,"circle.hexagongrid",square(button.x+19.0,y,16.0),14.0,WHITE)
+    label(c,mode,rect(button.x+37.0,button.y,name+1.0,30.0),12.0,MEDIUM,WHITE)
+    symbol(c,"chevron.down",square(button.right()-16.0,y,14.0),9.0,BOLD,0xcacbd0)
+    hit(mut hits,button,"stageOptions","Stage appearance")
+    let tools = rect(b.right()-85.0,y-16.0,67.0,32.0)
+    plate(c,tools,16.0,0,0.62,0.17)
+    glyph(c,mut hits,ui,square(tools.x+18.0,y,28.0),"projection","rectangle.on.rectangle",14.0,WHITE)
+    glyph(c,mut hits,ui,square(tools.x+49.0,y,28.0),"immersive","arrow.up.left.and.arrow.down.right",14.0,WHITE)
+    let .Some(note) = ui.hover else { return }
+    let .Some(i) = track_index(st.book.song,note.id) else { return }
+    let track = st.book.song.tracks[i]
+    let rgb = tint(track.color)
+    let pitch = if note.pitch < 0 { "" } else { keyboard_label(st.library.catalog,track.sound,note.pitch.to_i64()) }
+    let pitch_w = if pitch.is_empty() { 0.0f64 } else { (pitch.len().to_f64()*7.2+8.0).min(118.0) }
+    let title_w = text_width(c,track.name,12.0,MEDIUM).ceil().min(158.0).min(tools.x-button.right()-130.0-pitch_w)
+    if title_w < 30.0 { return }
+    let w = title_w + pitch_w + 111.0
+    let tag = rect((button.right()+tools.x-w)*0.5,y-15.0,w,30.0)
+    plate(c,tag,14.0,0,0.68,0.18)
+    disc(c,tag.x+15.0,y,7.0,rgb,1.0)
+    label(c,track.name,rect(tag.x+27.0,tag.y,title_w,30.0),12.0,MEDIUM,BRIGHT)
+    if pitch_w > 0.0 {
+        digits(c,pitch,rect(tag.x+35.0+title_w,tag.y,pitch_w,30.0),11.5,REGULAR,rgb,-1)
+    }
+    divider(c,tag.right()-69.0,y,12.0)
+    digits(c,"Bar ${note.bar}",rect(tag.right()-60.0,tag.y,54.0,30.0),11.0,REGULAR,QUIET,-1)
+}
+
+priv fn ai_busy(st: Studio) -> bool {
+    composing(st.ai) || !st.ai.voices.is_empty() || !st.jobs.analysis.nil()
+}
+
+priv fn spinner(c: Canvas, x: f64, y: f64, time: f64, rgb: u32) needs { Paint, MacMath } {
+    let offset = (time * 11.0).floor()
+    for i in 0..10u64 {
+        let angle = (i.to_f64() + offset) * 0.628318530718
+        let dx = MacMath.cos(angle)
+        let dy = MacMath.sin(angle)
+        segment(c,xy(x+dx*4.4,y+dy*4.4),xy(x+dx*7.0,y+dy*7.0),rgb,0.1+0.1*i.to_f64(),1.7)
+    }
+}
+
+priv fn listen_bar(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface, b: Box) needs { Paint, MacMath } {
+    let y = b.cy()
+    let count = remaining_beats(st.mic)
+    let command = st.mic.mode == "command"
+    let title = if count > 0 { "Start in $count" } else if command && st.ai.hands_free { "Hands-free" }
+        else { capture_label(st.mic.mode) }
+    disc(c,b.x+25.0,y,10.0,ALERT,1.0)
+    let w = text_width(c,title,13.0,SEMI).ceil().min((b.w-228.0).max(56.0))
+    label(c,title,rect(b.x+46.0,b.y,w,b.h),13.0,SEMI,BRIGHT)
+    let x = b.x+57.0+w
+    if command && b.w >= 370.0 {
+        icon(c,"icloud",square(x+8.0,y,18.0),13.0,QUIET)
+        hit(mut hits,square(x+8.0,y,18.0),"noop","Transcribing voice commands in the cloud")
+        x += 27.0
+    }
+    if ai_busy(st) && b.w >= 392.0 { spinner(c,x+8.0,y,ui.last_tick,QUIET); x += 27.0 }
+    let end = b.right()-92.0
+    if count == 0 {
+        if !command && b.w >= 355.0 {
+            let time = fixed_decimal(st.mic.take.len().to_f64()/RATE,1)
+            digits(c,"${time}s",rect(end-46.0,b.y,46.0,b.h),11.0,REGULAR,BRIGHT,0)
+            end -= 56.0
+        }
+        end -= 56.0
+        for i in 0..14u64 {
+            let peak = st.mic.peaks[i].to_f64()
+            let h = 3.0+25.0*(1.0+20.0*MacMath.log10(peak.max(0.0001))/54.0).clamp(0.0,1.0)
+            round_box(c,rect(end+4.0*i.to_f64(),y-h*0.5,2.0,h),1.0,if peak >= 0.999 { ALERT } else { LIME },1.0)
+        }
+        hit(mut hits,rect(end,b.y,56.0,b.h),"noop","Microphone level")
+        end -= 9.0
+    }
+    if st.ai.voices.len() > 0 && end-x > 24.0 {
+        end -= 24.0
+        digits(c,"+${st.ai.voices.len()}",rect(end,b.y,22.0,b.h),11.0,REGULAR,LIME,0)
+    }
+    label(c,st.ai.transcript,rect(x,b.y,end-x,b.h),13.0,REGULAR,QUIET)
+    let close = square(b.right()-66.0,y,26.0)
+    icon(c,"xmark",close,13.0,QUIET)
+    hit(mut hits,close,"cancelCommand","Discard recording")
+    disc(c,b.right()-26.0,y,32.0,ALERT,1.0)
+    let done = square(b.right()-26.0,y,32.0)
+    icon(c,"stop.fill",done,13.0,BRIGHT)
+    hit(mut hits,done,"finishRecording","Finish")
+}
+
+priv fn prompt_bounds(b: Box, can_send: bool) -> Box {
+    rect(b.x+20.0,b.y+11.0,b.w-(if can_send { 149.0f64 } else { 104.0f64 }),32.0)
+}
+
+priv fn draw_prompt(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let b = ui.layout.composer
+    let y = b.cy()
+    let focus = ui.field.kind == "composer"
+    shadow(c,21.0,6.0,0.48)
+    round_box(c,b,19.0,0x1b1b1d,0.985)
+    uncrop(c)
+    border(c,b,19.0,if focus { LIME } else { WHITE },if focus { 0.75 } else { 0.23 },1.0)
+    hit(mut hits,b,"noop","")
+    if listening(st) { listen_bar(c,mut hits,st,ui,b); return }
+    if ai_busy(st) {
+        spinner(c,b.x+28.0,y,ui.last_tick,BRIGHT)
+        let title = if composing(st.ai) { "Composing…" } else { "Processing audio…" }
+        let w = text_width(c,title,13.0,SEMI).ceil()
+        label(c,title,rect(b.x+47.0,b.y,w,b.h),13.0,SEMI,LIME)
+        label(c,st.ai.transcript,rect(b.x+58.0+w,b.y,b.w-109.0-w,b.h),13.0,REGULAR,QUIET)
+        let close = square(b.right()-26.0,y,32.0)
+        icon(c,"xmark",close,14.0,BRIGHT)
+        hit(mut hits,close,"cancelCommand","Cancel (Esc)")
+        return
+    }
+    let can_send = !st.ai.prompt.trim().is_empty()
+    let text = prompt_bounds(b,can_send)
+    if !focus {
+        let hint = if st.book.song.tracks.is_empty() { "Describe your music…" } else { "Describe a change or a new part…" }
+        if st.ai.prompt.is_empty() { label(c,hint,text,14.0,REGULAR,0xbdbdc7) }
+        else { label(c,st.ai.prompt,text,14.0,REGULAR,WHITE) }
+    }
+    hit(mut hits,text.inset(-9.0,-9.0),"composer",command_tip(ui,"composer"))
+    if can_send {
+        let enter = rect(b.right()-116.0,y-15.5,33.0,31.0)
+        round_box(c,enter,10.0,LIME,1.0)
+        symbol(c,"return",enter,14.0,BOLD,WELL)
+        hit(mut hits,enter,"submit","Apply (Return)")
+    }
+    divider(c,b.right()-72.0,y,19.0)
+    glyph(c,mut hits,ui,square(b.right()-45.0,y,32.0),"voice","mic.fill",17.0,LIME)
+    let options = rect(b.right()-29.0,y-15.0,19.0,30.0)
+    symbol(c,"chevron.down",options,9.0,BOLD,QUIET)
+    hit(mut hits,options,"voiceOptions","Voice and recording options")
+}

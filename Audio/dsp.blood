@@ -1,0 +1,105 @@
+namespace audio
+
+// Every oscillator advances on the same 32-sample lattice, independent of
+// the host callback boundaries. Four adjacent samples fit a NEON register.
+priv const CHUNK: u64 = 32
+priv const BLOCK: u64 = 512
+priv const POLYPHONY: u64 = 48
+priv const RATE: f32 = 48000.0
+priv const TAU: f32 = 6.283185307179586
+priv const INAUDIBLE: f32 = 0.0000001
+
+// Use the system libm with the same rounding as the original instruments.
+// The polynomial waveforms and the integration loops below need no FFI.
+@repr(C) @derive(Copy)
+priv struct Phase { sine: f32, cosine: f32 }
+pub extern service Math {
+    fn sin(x: f32) -> f32 = "sinf"
+    fn cos(x: f32) -> f32 = "cosf"
+    fn direction(x: f32) -> Phase = "__sincosf_stret"
+    fn tan(x: f32) -> f32 = "tanf"
+    fn exp(x: f32) -> f32 = "expf"
+    fn exp64(x: f64) -> f64 = "exp"
+    fn exp2(x: f32) -> f32 = "exp2f"
+    fn pow(x: f32, y: f32) -> f32 = "powf"
+    fn pow64(x: f64, y: f64) -> f64 = "pow"
+    fn rem64(x: f64, y: f64) -> f64 = "fmod"
+    fn ln(x: f32) -> f32 = "logf"
+    fn log2(x: f32) -> f32 = "log2f"
+    fn log10(x: f32) -> f32 = "log10f"
+    fn tanh(x: f32) -> f32 = "tanhf"
+    fn atan(x: f32) -> f32 = "atanf"
+}
+
+priv fn sin_cos(x: f32) -> (f32, f32) needs { Math } {
+    let v = Math.direction(x)
+    (v.sine, v.cosine)
+}
+
+priv fn square(x: f32) -> f32 { x * x }
+priv fn cube(x: f32) -> f32 { x * (x * x) }
+priv fn fourth_power(x: f32) -> f32 { square(square(x)) }
+priv fn sixth_power(x: f32) -> f32 { square(x) * fourth_power(x) }
+
+priv fn cents(value: f32) -> f32 needs { Math } { Math.exp2(value / 1200.0) }
+priv fn pole(seconds: f32, rate: f32) -> f32 needs { Math } { Math.exp(-1.0 / (seconds * rate)) }
+
+priv fn powers(decay: f32) -> [f32; 32] {
+    let power = 1.0f64
+    let out = [0.0f32; 32]
+    for x in mut out {
+        power *= decay.to_f64()
+        x = power.to_f32()
+    }
+    out
+}
+
+priv fn step(mut phase: f32, increment: f32) -> f32 {
+    phase += increment
+    if phase >= 1.0 { phase -= 1.0 }
+    phase
+}
+
+priv fn sweep(mut phase: f32, mut speeds: [f32; 32]) {
+    for x in mut speeds { x = step(mut phase, x) }
+}
+
+priv fn sine(phase: f32) -> f32 {
+    let x = TAU * (0.25 - (phase - (phase + 0.25).floor() - 0.25).abs())
+    let xx = x * x
+    x * (1.0 + xx * (-0.16666657 + xx * (0.00833296 + xx * (-0.00019809 + 0.000002606 * xx))))
+}
+
+priv fn harmonic(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (a.0 * b.1 + a.1 * b.0, a.1 * b.1 - a.0 * b.0)
+}
+
+// Band-limited steps on the two sides of the discontinuity.
+priv fn saw(phase: f32, dx: f32) -> f32 {
+    let slope = 1.0 / dx
+    let after = (phase * slope - 1.0).min(0.0)
+    let before = ((phase - 1.0) * slope + 1.0).max(0.0)
+    2.0 * phase - 1.0 + after * after - before * before
+}
+
+priv fn pulse(phase: f32, dx: f32, width: f32) -> f32 {
+    let second = if phase >= width { phase - width } else { phase + 1.0 - width }
+    saw(second, dx) - saw(phase, dx)
+}
+
+priv fn saturate(sample: f32) -> f32 {
+    let x = sample.clamp(-3.0, 3.0)
+    let z = x * x
+    x * (27.0 + z) / (27.0 + 9.0 * z)
+}
+
+@derive(Copy)
+pub struct Noise { state: u32 }
+pub fn Noise.next(mut noise: Noise) -> f32 {
+    let x = noise.state
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    noise.state = x
+    x.to_i32().to_f32() * (1.0 / 2147483648.0)
+}

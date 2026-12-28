@@ -1,0 +1,636 @@
+namespace audio
+
+// Blown, bowed and sung instruments. A period of the source, brighter as the
+// pressure grows, is read by one or more players and excites the resonances
+// of a body or of a throat together with the noise of the breath or the bow.
+// Each instrument describes its own source, body, articulation and vibrato.
+// Level of a note at full velocity, near that of the lead, of the string
+// ensemble and of the basses already in the studio.
+priv const SOLO: f32 = 0.073
+
+priv const ENSEMBLE: f32 = 0.047
+
+priv const BASS: f32 = 0.088
+
+// How the players share the resonances. A solo instrument has eight of them,
+// a section four on each side, every pair of singers its own five formants.
+@derive(Copy, Eq)
+pub enum Cast {
+    Solo,
+    Section,
+    Choir,
+}
+
+// Pitch relative to the note, cents of detuning, level, position, delay.
+// Frequency, Q, level at the peak, position.
+@derive(Copy)
+priv struct Vibrato {
+    speed: f32
+    cents: f32
+    // Variation of loudness and brightness together with the pitch.
+    tremolo: f32
+    shimmer: f32
+    delay: f32
+    grow: f32
+}
+
+@derive(Copy)
+priv struct Air {
+    // Level of the steady noise relative to the tone, height and length of
+    // the burst that opens a detached note, puff of the release.
+    level: f32
+    burst: f32
+    fade: f32
+    puff: f32
+    // How much each period opens and closes the flow.
+    pulse: f32
+    bands: [(f32, f32, f32); 4]
+}
+
+@derive(Copy)
+priv struct Voicing {
+    level: f32
+    rise: f32
+    tail: f32
+    // Levels of a partial in the soft and in the loud source, given its
+    // number, its frequency and the fundamental.
+    phase: f32
+    // Brightness of the lightest and of the strongest touch.
+    bright: (f32, f32)
+    // Seconds before the upper partials are complete.
+    speak: f32
+    // Extra pressure of a detached attack, and its seconds.
+    accent: (f32, f32)
+    // Level of a held note after the attack, reached in some seconds.
+    hold: (f32, f32)
+    // Cents away from the pitch at the attack, and seconds to reach it.
+    scoop: (f32, f32)
+    // How far past the pitch the lips fall before they settle on it.
+    rebound: f32
+    // Semitones of a grace note, for an instrument that cannot be tongued.
+    grace: f32
+    // Seconds of a connected change of pitch.
+    slide: f32
+    vibrato: Vibrato
+    // Irregularity of the pitch in cents and of the pressure.
+    sway: (f32, f32)
+    // Growth towards the middle of a long note.
+    swell: f32
+    growl: f32
+    air: Air
+    cast: Cast
+    parts: [(f32, f32, f32, f32, f32); 8]
+    direct: f32
+    body: [(f32, f32, f32, f32); 8]
+}
+
+priv const NONE: (f32, f32, f32, f32) = (1000.0, 1.0, 0.0, 0.0)
+
+priv const EMPTY_PART: (f32, f32, f32, f32, f32) = (0.0,0.0,0.0,0.0,0.0)
+
+priv const ONE: [(f32, f32, f32, f32, f32); 8] = [(1.0, 0.0, 1.0, 0.0, 0.0), EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART]
+
+// A plain wind instrument. The others change what identifies them.
+priv const WIND: Voicing = Voicing {
+    level: SOLO,
+    rise: 0.014,
+    tail: 0.2,
+    phase: 0.02,
+    bright: (0.1, 0.95),
+    speak: 0.04,
+    accent: (0.25, 0.06),
+    hold: (0.92, 0.3),
+    scoop: (-15.0, 0.02),
+    rebound: 0.0,
+    grace: 0.0,
+    slide: 0.02,
+    vibrato: Vibrato {
+        speed: 5.1,
+        cents: 9.0,
+        tremolo: 0.05,
+        shimmer: 0.08,
+        delay: 0.25,
+        grow: 0.4,
+    },
+    sway: (2.5, 0.05),
+    swell: 0.12,
+    growl: 0.0,
+    air: Air {
+        level: 0.01,
+        burst: 4.0,
+        fade: 0.025,
+        puff: 0.5,
+        pulse: 0.4,
+        bands: [
+            (700.0, 0.8, 0.5),
+            (1900.0, 0.9, 0.7),
+            (4200.0, 0.9, 0.6),
+            (7600.0, 0.9, 0.3),
+        ],
+    },
+    cast: Cast.Solo,
+    parts: ONE,
+    direct: 1.0,
+    body: [NONE; 8],
+}
+
+// Slope of a source above a corner: order 1 loses 6 dB for each octave.
+priv fn knee(f: f32, corner: f32, order: f32) -> f32 needs { Math } {
+    1.0 / (1.0 + Math.pow((f / corner), order))
+}
+
+// A broad resonance, as wide as the given octaves.
+priv fn hump(f: f32, center: f32, octaves: f32, height: f32) -> f32 needs { Math } {
+    1.0 + height * Math.exp((-square((Math.log2((f / center)) / octaves))))
+}
+
+// The many small resonances of a body colour each note in a different way.
+priv fn grain(f: f32, key: f32, depth: f32) -> f32 needs { Math } {
+    let x = Math.log2(f)
+    1.0 + depth * (0.6 * sine(4.3 * x + key) + 0.4 * sine(9.7 * x - 2.3 * key))
+}
+
+priv fn mix(a: f32, b: f32, x: f32) -> f32 {
+    a + (b - a) * x
+}
+
+// From zero to one with a soft start and a soft end.
+priv fn ease(value: f32) -> f32 {
+    let x = value.clamp(0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+@derive(Copy)
+priv struct Player {
+    phase: f32 = 0.0
+    dx: f32 = 0.0
+    gain: f32 = 0.0
+    ratio: f32 = 0.0
+    weight: f32 = 0.0
+    late: f32 = 0.0
+    vibrato: f32 = 0.0
+    speed: f32 = 0.0
+    drift: f32 = 0.0
+    pan: f32 = 0.0
+}
+
+// Brightness, loudness and air at the end of a chunk.
+@derive(Copy)
+priv struct Aim {
+    blend: f32 = 0.0
+    level: f32 = 0.0
+    air: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Sustained {
+    gesture: Gesture
+    noise: Noise
+    voicing: Voicing
+    wave: Period
+    players: [Player; 8]
+    body: [Bank; 5]
+    left: [simd<f32, 4>; 5]
+    right: [simd<f32, 4>; 5]
+    banks: u64
+    direct: (simd<f32, 4>, simd<f32, 4>)
+    breath: Bank
+    bands: simd<f32, 4>
+    spray: simd<f32, 4>
+    aim: Aim
+    increment: f32
+    span: f32
+    time: f32
+    length: f32
+    tail: f32
+    force: f32
+    motion: f32
+    glide: f32
+    fresh: f32
+    flow: f32
+    mood: f32
+    growl: f32
+}
+
+priv fn Sustained.steer(mut voice: Sustained) -> Aim needs { Math } {
+    let v = voice.voicing
+    let t = voice.time
+    let motion = 2.0 * voice.motion
+    let (pitch, pressure) = (1.0f32, 1.0f32)
+    for _ in 0..CHUNK {
+        let control = voice.gesture.tick()
+        pitch = control.0
+        pressure = control.1
+    }
+    // Two slow noises of unit size, near 7 and 1 Hz.
+    for i in 0..2u64 {
+        let hz = if i == 0 { 7.0f32 } else { 1.1f32 }
+        let slow = if i == 0 { voice.flow } else { voice.mood }
+        let speed = TAU * hz * voice.span
+        slow += speed * (voice.noise.next() * (6.0 / speed).sqrt() - slow)
+        if i == 0 { voice.flow = slow } else { voice.mood = slow }
+    }
+    let open = ease(t / v.speak)
+    let fresh = voice.fresh
+    let accent = v.accent.0 * fresh * Math.exp((-t / v.accent.1))
+    let shut = ease((t - voice.length) / (0.45 * voice.tail))
+    let settled = ease((t - v.vibrato.delay) / v.vibrato.grow)
+    let long = (voice.length - 0.25).clamp(0.0, 1.0)
+    let arc = long * sine(0.5 * (t / voice.length).min(1.0))
+
+    let x = t / v.scoop.1
+    let cents = v.scoop.0 * (1.0 - v.rebound * x) * Math.exp((-x))
+        + voice.glide * (1.0 - ease(t / v.slide))
+        + v.sway.0 * (0.55 * voice.flow + 0.45 * voice.mood) * (0.5 + 0.5 * motion)
+        - 9.0 * shut
+    if v.grace != 0.0 && t < 0.03 {
+        cents += 100.0 * v.grace
+    }
+    let base = voice.increment * pitch * Math.exp2((cents / 1200.0))
+    let depth = settled * motion
+    let crowd = v.cast != Cast.Solo
+    for p in mut voice.players {
+        if p.weight == 0.0 {
+            break
+        }
+        step(
+            mut p.vibrato,
+            v.vibrato.speed * p.speed * (1.0 + 0.09 * voice.mood) * voice.span,
+        )
+        let away = depth * v.vibrato.cents * sine(p.vibrato)
+        if crowd {
+            // Nobody follows the others exactly.
+            let speed = 9.0 * voice.span
+            p.drift += speed * (3.6 * voice.noise.next() * (6.0 / speed).sqrt() - p.drift)
+            away += p.drift * (0.4 + 0.6 * motion)
+        }
+        p.dx = (base * p.ratio * (1.0 + away * 0.00057779)).min(0.45)
+        p.gain = p.weight * ease((t - p.late) / 0.02 + (if p.late == 0.0 { 1.0 } else { 0.0 }))
+    }
+    // The first player leads the common changes of pressure.
+    let wave = depth * sine(voice.players[0].vibrato)
+    let steady = v.hold.0 + (1.0 - v.hold.0) * Math.exp((-t / v.hold.1))
+    let swell = v.swell * arc * (0.4 + 0.6 * motion)
+    let uneven = v.sway.1 * (0.5 * voice.flow + 0.5 * voice.mood) * (0.4 + 0.6 * motion)
+    let level = (steady + 0.45 * accent)
+        * (1.0 + swell + uneven)
+        * (1.0 + v.vibrato.tremolo * wave)
+        * pressure
+    if v.growl > 0.0 {
+        // The throat sings against the reed while the pressure is high.
+        step(mut voice.growl, (83.0 + 9.0 * voice.flow) * voice.span)
+        let rough = v.growl * (voice.force - 0.35).max(0.0) * (0.25 + accent + swell)
+        level *= 1.0 - rough.min(0.6) * (0.5 + 0.5 * sine(voice.growl))
+    }
+    let blend = mix(v.bright.0, v.bright.1, voice.force)
+        * (0.15 + 0.85 * open)
+        * (1.0 + accent + 1.3 * swell + 1.3 * uneven + v.vibrato.shimmer * wave)
+        * (1.0 - 0.8 * shut)
+        * pressure
+    let air = v.air.level
+        * (1.0 + v.air.burst * fresh * (0.4 + 1.2 * voice.force) * Math.exp((-t / v.air.fade)))
+        * (0.7 + 0.3 * motion + 0.3 * voice.flow).max(0.1)
+        + v.air.level * v.air.puff * 4.0 * shut * (1.0 - shut)
+    voice.time += voice.span
+    Aim {
+        blend: blend.clamp(0.0, 1.25),
+        level,
+        air,
+    }
+}
+
+priv fn timbre(n: Note) -> Voicing needs { Math } {
+    match n.sound {
+        s if s.within(.Violin, .Erhu) => bowed_voicing(n)
+        s if s.within(.Trumpet, .Brass) => brass_voicing(n)
+        s if s.within(.Piccolo, .Ocarina) => flutes_voicing(n)
+        .Aahs | .Oohs | .Diva => voices_voicing(n)
+        _ => reeds_voicing(n)
+    }
+}
+
+priv fn harmonic_levels(n: Note, k: f32) -> [f32; 2] needs { Math } {
+    let f = k * n.hz
+    match n.sound {
+        s if s.within(.Violin, .Erhu) => bowed_source(s, k, f, n.hz)
+        s if s.within(.Trumpet, .Brass) => brass_source(s, k, f, n.hz)
+        s if s.within(.Piccolo, .Ocarina) => flutes_source(s, k, f, n.hz)
+        .Aahs | .Oohs | .Diva => voices_source(n.sound, k, f, n.hz)
+        _ => reeds_source(n.sound, k, f, n.hz)
+    }
+}
+
+pub fn Sustained.play(n: Note) -> (Sustained, f32, f32, f32) needs { Math } {
+    let v = timbre(n)
+    let noise = Noise { state: n.seed }
+    for _ in 0..4u64 { let _ = noise.next() }
+    let tied = n.glide != 0.0
+    let sung = n.gesture.present()
+    let width = 0.35 + 1.3 * n.motion
+    let players = [Player {}; 8]
+    let top = 1.0f32
+    for i in 0..8u64 {
+        let (pitch, offset, weight, balance, late) = v.parts[i]
+        if weight == 0.0 { break }
+        top = top.max(pitch)
+        let ratio = pitch * cents(offset * width)
+        let vibrato = if i == 0 { 0.0 } else { noise.next().abs() }
+        let speed = 1.0 + 0.07 * noise.next()
+        let start = if i == 0 { 0.0 } else { noise.next().abs() }
+        players[i] = Player {
+            ratio, weight, vibrato, speed, late: if tied { 0.0 } else { late }
+            pan: (balance * width).clamp(-1.0, 1.0)
+            phase: (n.elapsed * n.hz * ratio + start).fract()
+        }
+    }
+    let idle = Filter.new(1000.0, 1.0, n.rate)
+    let air = [idle; 4]
+    for i in 0..4u64 {
+        let (hz, q, _) = v.air.bands[i]
+        air[i] = Filter.new(hz, q, n.rate)
+    }
+    let growl = noise.next().abs()
+    if sung {
+        v.scoop.0 = 0.0
+        v.grace = 0.0
+        v.vibrato.cents *= 0.15
+    }
+    if tied {
+        v.rise = v.rise.min(0.012)
+        v.speak *= 0.4
+        v.scoop.0 = 0.0
+        v.grace = 0.0
+    }
+    v.scoop.0 *= 1.0 + 0.35 * noise.next()
+    let model = Sustained {
+        gesture: n.gesture, wave: Period {}, players
+        body: [Bank.new([idle; 4]); 5]
+        left: [splat(0.0); 5], right: [splat(0.0); 5], banks: 0
+        direct: (splat(0.0), splat(0.0))
+        breath: Bank.new(air), bands: splat(0.0), spray: splat(1.0)
+        aim: Aim {}, increment: n.hz / n.rate, span: CHUNK.to_f32() / n.rate
+        time: n.elapsed, length: n.elapsed + n.gate, tail: v.tail * n.length
+        force: (n.touch * 0.45 + n.v * 0.55).clamp(0.01, 1.0)
+        motion: n.motion, glide: if sung { 0.0 } else { n.glide * 100.0 }
+        fresh: if tied { 0.25 } else { 1.0 }
+        flow: 0.0, mood: 0.0, growl, noise, voicing: v
+    }
+    model.shape(n, top * 1.16)
+    model.aim = model.steer()
+    (model, v.rise, v.tail, v.level * n.v)
+}
+
+@derive(Copy)
+priv struct Placement {
+    left: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    right: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    formants: [[(f32, f32, f32, f32); 4]; 5]
+    direct_l: [f32; 4] = [0.0; 4]
+    direct_r: [f32; 4] = [0.0; 4]
+    weight: [f32; 4] = [0.0; 4]
+    banks: u64 = 0
+}
+
+priv fn placement(v: Voicing, n: Note, pan: f32) -> Placement needs { Math } {
+    let p = Placement { formants: [[NONE; 4]; 5] }
+    match v.cast {
+        .Solo => {
+            for i in 0..8u64 {
+                let f = v.body[i]
+                if f.2 == 0.0 { continue }
+                let bank = i / 4
+                let j = i % 4
+                p.formants[bank][j] = f
+                p.left[bank][j] = 1.0 - f.3
+                p.right[bank][j] = 1.0 + f.3
+                p.banks = bank + 1
+            }
+            p.direct_l[0] = v.direct
+            p.direct_r[0] = v.direct
+            p.weight = [1.0; 4]
+        }
+        .Section => {
+            for i in 0..8u64 {
+                let f = v.body[i]
+                if f.2 == 0.0 { continue }
+                let bank = i / 2
+                let j = 2 * (i % 2)
+                p.formants[bank][j] = f
+                p.formants[bank][j + 1] = f
+                p.left[bank][j] = 1.0
+                p.right[bank][j + 1] = 1.0
+                p.banks = bank + 1
+            }
+            p.direct_l[0] = v.direct
+            p.direct_r[1] = v.direct
+            p.weight = [1.0 - pan, 1.0 + pan, 1.0 - pan, 1.0 + pan]
+        }
+        .Choir => {
+            p.banks = 5
+            for j in 0..4u64 {
+                let throat = 1.0 + 0.045 * [-1.0f32, 0.7, 0.25, -0.4][j]
+                let balance = v.parts[j].3 * (0.35 + 1.3 * n.motion)
+                for bank in 0..5u64 {
+                    let f = v.body[bank]
+                    f.0 *= throat
+                    p.formants[bank][j] = f
+                    p.left[bank][j] = 1.0 - balance
+                    p.right[bank][j] = 1.0 + balance
+                }
+                p.direct_l[j] = v.direct * (1.0 - balance)
+                p.direct_r[j] = v.direct * (1.0 + balance)
+            }
+            p.weight[0] = 1.0
+        }
+    }
+    p
+}
+
+// Predict the power at each ear including the phase of every resonator.
+priv fn through(p: Placement, f: f32) -> f32 {
+    let sum = [0.0f32; 4]
+    for i in 0..4u64 {
+        if p.weight[i] == 0.0 { continue }
+        sum[0] += p.weight[i] * p.direct_l[i]
+        sum[1] += p.weight[i] * p.direct_r[i]
+        for bank in 0..p.banks {
+            let (hz, q, _, _) = p.formants[bank][i]
+            let x = f / hz
+            let y = 1.0 - x * x
+            let size = p.weight[i] * x / (y * y + square(x / q))
+            let l = p.left[bank][i] * size
+            let r = p.right[bank][i] * size
+            sum[0] += l * x / q
+            sum[1] += r * x / q
+            sum[2] += l * y
+            sum[3] += r * y
+        }
+    }
+    let deep = square(f.max(30.0))
+    let low = deep / (deep + 1600.0)
+    let high = square(f / 1650.0)
+    let energy = square(sum[0]) + square(sum[1]) + square(sum[2]) + square(sum[3])
+    0.25 * energy * low * low * (1.0 + 2.51 * high) / (1.0 + high)
+}
+
+// Normalize the soft and loud spectra after applying the body or throat.
+priv fn Sustained.shape(mut s: Sustained, n: Note, top: f32) needs { Math } {
+    let v = s.voicing
+    let p = placement(v, n, s.players[0].pan)
+    s.banks = p.banks
+    for bank in 0..s.banks {
+        let filters = [Filter.new(1000.0, 1.0, n.rate); 4]
+        for i in 0..4u64 {
+            let (hz, q, gain, _) = p.formants[bank][i]
+            filters[i] = Filter.new(hz, q, n.rate)
+            p.left[bank][i] *= gain / q
+            p.right[bank][i] *= gain / q
+        }
+        s.body[bank] = Bank.new(filters)
+        s.left[bank] = quad(p.left[bank])
+        s.right[bank] = quad(p.right[bank])
+    }
+    s.direct = (quad(p.direct_l), quad(p.direct_r))
+    let limit = (n.rate * 0.45 / top).min(15000.0)
+    let count = std.num.clamp((limit / n.hz).to_u64(), 1u64, 240u64)
+    let partials = [[0.0f32; 2]; 240]
+    let loudness = [1e-12f32; 2]
+    let power = 1e-12f32
+    for i in 0..count {
+        let k = (i + 1).to_f32()
+        let partial = harmonic_levels(n, k)
+        partials[i] = partial
+        let stride = if i < 32 { 1u64 } else { 4u64 }
+        if i % stride == 0 {
+            let gain = stride.to_f32() * through(p, k * n.hz)
+            loudness[0] += square(partial[0]) * gain
+            loudness[1] += square(partial[1]) * gain
+            power += square(partial[1]) * 0.5 * stride.to_f32()
+        }
+    }
+    let crowd = 0.0f32
+    for player in s.players { crowd += square(player.weight) }
+    crowd /= square(s.players[0].weight)
+    let scale = [0.0f32; 2]
+    for j in 0..2u64 { scale[j] = 1.0 / (loudness[j].max(0.03 * power) * crowd).sqrt() }
+    for i in 0..count {
+        partials[i][0] *= scale[0]
+        partials[i][1] *= scale[1]
+    }
+    s.wave = Period.new(partials[0..count], v.phase)
+    let tone = (power * crowd).sqrt() * scale[1]
+    let bands = [0.0f32; 4]
+    for i in 0..4u64 {
+        let (hz, q, gain) = v.air.bands[i]
+        let width = 1.05 * hz.min(n.rate * 0.4) / (q * n.rate)
+        bands[i] = tone * gain / (q * width.sqrt())
+    }
+    s.bands = quad(bands)
+    if v.cast != .Solo { s.spray = quad([1.0, 0.55, 0.8, 1.0]) }
+}
+
+priv fn ramp(start: f32, end: f32) -> [f32; 32] {
+    let step = (end - start) / CHUNK.to_f32()
+    let values = [0.0f32; 32]
+    for i in 0..CHUNK { values[i] = start + step * (i + 1).to_f32() }
+    values
+}
+
+pub fn Sustained.render(mut s: Sustained, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    let before = s.players
+    let origin = s.aim
+    s.aim = s.steer()
+    let blend = ramp(origin.blend, s.aim.blend)
+    let level = ramp(origin.level, s.aim.level)
+    let air = ramp(origin.air, s.aim.air)
+    let flow = [0.0f32; 32]
+    let bus = [splat(0.0); 32]
+    if s.voicing.cast == .Solo {
+        for j in 0..8u64 {
+            let at = 7 - j
+            let p = s.players[at]
+            if p.weight == 0.0 { continue }
+            let dx = ramp(before[at].dx, p.dx)
+            let gain = ramp(before[at].gain, p.gain)
+            for i in 0..CHUNK { flow[i] = step(mut p.phase, dx[i]) }
+            s.players[at].phase = p.phase
+            for i in 0..CHUNK {
+                let x = s.wave.read(flow[i], blend[i]) * gain[i]
+                bus[i] = bus[i] + splat(x)
+            }
+        }
+    } else {
+        s.crowd(before, blend, mut flow, mut bus)
+    }
+    let pulse = s.voicing.air.pulse
+    for i in 0..CHUNK {
+        let bands = s.breath.tick(splat(s.noise.next())).1 * s.bands
+        let gate = 1.0 + pulse * (4.0 * (flow[i] - 0.5).abs() - 1.0)
+        let noise = sums(bands, bands).0 * air[i] * gate
+        bus[i] = (bus[i] + s.spray * splat(noise)) * splat(level[i])
+    }
+    // Sections with three or four resonators share the five-bank path.
+    let count = if s.banks <= 2 { s.banks } else { 5 }
+    for i in 0..CHUNK {
+        let x = bus[i]
+        let l = x * s.direct.0
+        let r = x * s.direct.1
+        for bank in 0..count {
+            let band = s.body[bank].tick(x).1
+            l = l + band * s.left[bank]
+            r = r + band * s.right[bank]
+        }
+        let stereo = sums(l, r)
+        left[i] = stereo.0
+        right[i] = stereo.1
+    }
+}
+
+// Singers keep an individual throat. Players in a section feed the stereo
+// resonators together. Both paths interpolate control values in four lanes.
+priv fn Sustained.crowd(mut s: Sustained, before: [Player; 8], blend: [f32; 32],
+                         mut flow: [f32; 32], mut bus: [simd<f32, 4>; 32]) {
+    let choir = s.voicing.cast == .Choir
+    let slice = splat(1.0 / CHUNK.to_f32())
+    for group in 0..2u64 {
+        let first = group * 4
+        if s.players[first].weight == 0.0 { break }
+        let speeds = [0.0f32; 4]
+        let gains = speeds
+        let next_dx = speeds
+        let next_gain = speeds
+        let pan = speeds
+        let phases = speeds
+        for j in 0..4u64 {
+            let old = before[first + j]
+            let now = s.players[first + j]
+            speeds[j] = old.dx
+            gains[j] = old.gain
+            next_dx[j] = now.dx
+            next_gain[j] = now.gain
+            pan[j] = now.pan
+            phases[j] = now.phase
+        }
+        let dx = quad(speeds)
+        let gain = quad(gains)
+        let bend = (quad(next_dx) - dx) * slice
+        let fade = (quad(next_gain) - gain) * slice
+        let left = splat(1.0) - quad(pan)
+        let right = splat(1.0) + quad(pan)
+        let running = quad(phases)
+        for i in 0..CHUNK {
+            dx = dx + bend
+            gain = gain + fade
+            let phase = step4(mut running, dx)
+            let x = s.wave.chorus(phase, splat(blend[i])) * gain
+            if choir { bus[i] = bus[i] + x }
+            else {
+                let (l, r) = sums(x * left, x * right)
+                bus[i] = bus[i] + quad([l, r, l, r])
+            }
+            if group == 0 { flow[i] = lane(phase, 0) }
+        }
+        phases = lanes(running)
+        for j in 0..4u64 { s.players[first + j].phase = phases[j] }
+    }
+}

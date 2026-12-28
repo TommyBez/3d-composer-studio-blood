@@ -1,0 +1,216 @@
+namespace orbita
+
+priv const EXPORT_FORMATS: [str; 5] = ["wave","stems","midi","performed","movie"]
+priv const COMMON_CHORDS: [str; 19] = [
+    "","m","maj7","m7","7","maj9","m9","9","6","m6","add9","sus2","sus4","m7b5","dim7","aug","13","m11","7alt"
+]
+
+priv fn is_popover(kind: str) -> bool {
+    kind == "tempo" || kind == "stageOptions" || kind == "voiceOptions" || kind == "expression"
+}
+
+priv fn export_height(options: DeliveryOptions) -> f64 {
+    let peak = if options.target.is_some() { 30.0f64 } else { 0.0f64 }
+    match options.kind {
+        "midi" | "performed" => 403.0
+        "stems" => 475.0
+        "movie" => 535.0+peak
+        _ => 487.0+peak
+    }
+}
+
+priv fn panel_box(p: Panel, area: Box) -> Box {
+    let size = match p.kind {
+        "instrument" => xy(640.0,590.0)
+        "library" => xy(687.0,554.0)
+        "settings" => xy(505.0,if p.local_key { 375.0 } else { 423.0 })
+        "record" => xy(284.0,if p.alternate { 460.0 } else { 422.0 })
+        "harmony" => xy(530.0,570.0)
+        "guide" => xy(530.0,532.0)
+        "rename" => xy(375.0,179.0)
+        "export" => xy(313.0,export_height(p.options))
+        "expression" => xy(432.0,318.0)
+        "tempo" => xy(236.0,130.0)
+        "stageOptions" => xy(376.0,318.0)
+        "voiceOptions" => xy(235.0,268.0)
+        _ => xy(360.0,210.0)
+    }
+    let h = size.y.min(area.h-18.0)
+    let w = size.x.min(area.w-18.0)
+    let x = (area.w-w)*0.5
+    let y = 55.0f64.min((area.h-h)*0.68)
+    if is_popover(p.kind) {
+        let anchor = p.origin
+        x = anchor.cx()-w*0.5
+        y = if p.kind == "expression" || p.kind == "voiceOptions" { anchor.y-h-12.0 } else { anchor.bottom()+12.0 }
+    }
+    rect(x.clamp(9.0,area.w-w-9.0).round(),y.clamp(9.0,area.h-h-9.0).round(),w,h)
+}
+
+priv fn panel_title(c: Canvas, mut hits: Vec<Target>, p: Panel, text: str) needs { Paint } {
+    let b = p.box.inset(23.0,23.0)
+    label(c,text,rect(b.x,b.y,b.w-38.0,26.0),19.0,SEMI,BRIGHT)
+    let close = square(b.right()-13.0,b.y+13.0,26.0)
+    icon(c,"xmark",close,13.0,QUIET)
+    hit(mut hits,close,"dismiss","Close (Esc)")
+}
+
+priv fn panel_base(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    let box = p.box
+    let pop = is_popover(p.kind)
+    if !pop { fill(c,ui.layout.area,0,0.5) }
+    hit(mut hits,ui.layout.area,"dismiss","")
+    shadow(c,23.0,9.0,0.38)
+    round_box(c,box,if pop { 13.0 } else { 16.0 },DESK,1.0)
+    uncrop(c)
+    if pop {
+        border(c,box,13.0,WHITE,0.16,1.0)
+        let x = p.origin.cx().clamp(box.x+18.0,box.right()-18.0)
+        let above = p.origin.cy() < box.cy()
+        let edge = if above { box.y+1.0 } else { box.bottom()-1.0 }
+        let y = if above { edge-10.0 } else { edge+10.0 }
+        poly(c,[x-10.0,edge,x,y,x+10.0,edge],DESK,1.0,0.0)
+        poly(c,[x-10.0,edge,x,y,x+10.0,edge],WHITE,0.16,1.0)
+    }
+    hit(mut hits,box,"noop","")
+}
+
+priv fn toggle_box(c: Canvas, mut hits: Vec<Target>, box: Box, text: str, action: str, selected: bool) needs { Paint } {
+    let tick = square(box.x+7.5,box.cy(),15.0)
+    if selected {
+        round_box(c,tick,4.0,LIME,1.0)
+        symbol(c,"checkmark",tick,10.0,BOLD,WELL)
+    } else { plate(c,tick,4.0,WHITE,0.09,0.15) }
+    label(c,text,rect(box.x+21.0,box.y,box.w-21.0,box.h),13.0,REGULAR,BRIGHT)
+    hit(mut hits,box,action,text)
+}
+
+priv fn paragraph(c: Canvas, text: str, b: Box, size: f64, line: f64, color: u32) -> f64 needs { Paint } {
+    let rows = wrap_lines(c,text,b.w,size,REGULAR,(b.h/line).max(1.0).to_u64())
+    for i in 0..rows.len() {
+        label(c,rows[i],rect(b.x,b.y+line*i.to_f64(),b.w,line),size,REGULAR,color)
+    }
+    rows.len().to_f64()*line
+}
+
+priv fn panel_field(c: Canvas, mut hits: Vec<Target>, ui: Interface, b: Box, action: str, placeholder: str, size: f64)
+    needs { Paint } {
+    plate(c,b,8.0,WELL,1.0,HAIR)
+    if ui.field.kind != action {
+        let empty = ui.panel.text.is_empty() || action == "secret"
+        let text = if empty { placeholder.clone() } else { ui.panel.text.clone() }
+        if action == "chords" {
+            let _ = paragraph(c,text,b.inset(11.0,8.0),size,18.0,if empty { QUIET } else { BRIGHT })
+        } else { label(c,text,b.inset(11.0,0.0),size,REGULAR,if empty { QUIET } else { BRIGHT }) }
+    }
+    hit(mut hits,b,action,placeholder)
+}
+
+priv fn alert_line(c: Canvas, p: Panel) needs { Paint } {
+    if p.message.is_empty() { return }
+    let box = p.box
+    let line = rect(box.x+23.0,box.bottom()-58.0,box.w-140.0,35.0)
+    let _ = paragraph(c,p.message,line,11.5,16.0,ALERT)
+}
+
+priv fn refresh_settings(mut p: Panel, st: Studio) needs { Mac, Input, Vault, std.Unsafe } {
+    p.names = ["System default"]
+    p.identifiers = [""]
+    if st.testing { return }
+    p.local_key = development_key().is_some()
+    if !p.local_key { p.stored_key = (try resolve_key()).is_ok() }
+    let devices = available_inputs()
+    for i in 0..devices.count() {
+        p.names.push(devices.at(i).get(c"localizedName").text())
+        p.identifiers.push(devices.at(i).get(c"uniqueID").text())
+    }
+}
+
+priv fn collect_matches(mut p: Panel, library: Library) needs { Mac } {
+    p.items.clear()
+    let needle = ns(p.text.trim())
+    let all = needle.word(c"length") == 0
+    if p.kind == "instrument" {
+        for i in 0..library.catalog.items.len() {
+            let item = library.catalog.items[i]
+            if !(p.group == "All sounds" || item.family == p.group || p.group == "Sampled" && item.samples.is_some()) { continue }
+            if all || ns("${item.id} ${item.name} ${item.family}").query(c"localizedCaseInsensitiveContainsString:",needle) {
+                p.items.push(i)
+            }
+        }
+    } else if p.kind == "library" {
+        for i in 0..library.examples.len() {
+            let item = library.examples[i]
+            if all {
+                if item.group == p.group { p.items.push(i) }
+                continue
+            }
+            let search = "${item.song.title} ${item.group}"
+            for t in item.song.tracks { search.push(" ${t.name}") }
+            if ns(search).query(c"localizedCaseInsensitiveContainsString:",needle) { p.items.push(i) }
+        }
+    }
+    p.scroll = 0.0
+}
+
+priv fn present_panel(mut ui: Interface, st: Studio, kind: str, item: Target) needs { Mac, Input, Vault, std.Unsafe } {
+    let p = Panel { kind: kind.clone(), id: item.id.clone(), origin: item.box }
+    match kind {
+        "instrument" => {
+            p.group = "All sounds"
+            p.groups = ["All sounds","Sampled"]
+            for name in st.library.groups { p.groups.push(name.clone()) }
+            if track_index(st.book.song,item.id) is .Some(i) { p.choice = st.book.song.tracks[i].sound.clone() }
+            collect_matches(mut p,st.library)
+        }
+        "library" => {
+            p.group = "Featured"
+            let seen = Set.new<str>()
+            for example in st.library.examples {
+                if seen.contains(example.group) { continue }
+                let _ = seen.insert(example.group.clone())
+                p.groups.push(example.group.clone())
+            }
+            collect_matches(mut p,st.library)
+        }
+        "guide" => {
+            let notices = contents(st.library.root.child("Licenses").child("Attribution.txt"))
+            p.source = std.text.from_utf8_slice(notices.bytes()) ?? "See the Licenses folder."
+        }
+        "settings" => refresh_settings(mut p,st)
+        "tempo" => p.text = short_number(st.book.song.bpm)
+        "record" => p.alternate = !st.jobs.last_take.nil()
+        "rename" => p.text = st.book.song.title.clone()
+        "export" => p.options = DeliveryOptions { fps: 60, lens: ui.lens }
+        "harmony" => {
+            p.text = std.text.join(st.book.song.chords," ")
+            p.index = if item.id == "bar" { item.index } else { active_bar(st.book) }
+            p.scroll = ((p.index/6).to_f64()-2.0).max(0.0)*50.0
+        }
+        "expression" => {
+            let .Some(idx) = selected_index(st.book) else { return }
+            let track = st.book.song.tracks[idx]
+            p.id = track.id.clone()
+            p.choice = item.id.clone()
+            p.ink = tint(track.color)
+            for note in track.notes {
+                if note.id != p.choice { continue }
+                p.title = pitch_name(note.pitch)
+                p.text = "${short_number(note.length)} beats"
+                p.duration = note.length*60.0/st.book.song.bpm
+                p.seconds = note.at
+                p.points = if note.expression is .Some(path) { expanded(path) } else { expanded([]) }
+                break
+            }
+            if p.points.is_empty() { return }
+        }
+        _ => {}
+    }
+    p.box = panel_box(p,ui.layout.area)
+    ui.panel = move p
+    ui.highlighted = Target {}
+    ui.drag = Drag {}
+    invalidate(mut ui,TILE_PANEL)
+    invalidate(mut ui,TILE_HINT)
+}

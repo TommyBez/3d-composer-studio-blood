@@ -1,0 +1,214 @@
+namespace orbita
+
+priv fn simulated_edits(local: Obj, move edits: Vec<str>) needs { Mac } {
+    let result = std.json.encode(Answer { edits: move edits })
+    let wrapper = Completion { content: [MessageBlock { kind: "text", text: .Some(move result) }], stop_reason: .Some("end_turn") }
+    local.attached(c"replies").add(data_ref(std.json.encode(wrapper)))
+}
+
+priv fn simulated_speech(local: Obj, phrase: str) needs { Mac } {
+    local.attached(c"voice").add(ns(std.json.encode(SpeechEvent { kind: "text-delta", delta: .Some(phrase.clone()) })))
+    local.attached(c"voice").add(data_ref(r#"{"type":"finish"}"#))
+}
+
+priv fn simulated_audio(local: Obj) -> Vec<u8> needs { Mac } {
+    let packets = local.attached(c"packets")
+    assert packets.count() > 2
+    assert packets.at(0).get(c"string").text() == SPEECH_START
+    let bytes: Vec<u8> = []
+    for i in 1..packets.count() - 1 {
+        let chunk = packets.at(i).get(c"data").bytes()
+        assert chunk.len() > 0 && chunk.len() <= SPEECH_CHUNK
+        bytes.append_move(move chunk)
+    }
+    assert packets.at(packets.count() - 1).get(c"string").text() == SPEECH_DONE
+    bytes
+}
+
+// Hold the remote finish event until the end of the audio stream. Actual
+// transport completions are delivered through the production inbox.
+priv fn deliver_voice(mut c: Conductor) needs { Mac, Network, objc.BlockRuntime } fails { Problem } {
+    let incoming = array()
+    while true {
+        let event = dequeue(c.inbox)
+        if event.nil() { break }
+        if event.kind() == "voiceSent" { speech_event(mut c, event)? }
+        else { incoming.add(event) }
+    }
+    while incoming.count() > 0 { speech_event(mut c, dequeue(incoming))? }
+    while true {
+        let event = dequeue(c.inbox)
+        if event.nil() { break }
+        speech_event(mut c, event)?
+    }
+}
+
+test "composer studio creates two bars, edits the same organ, streams a synthetic phrase and reopens it offline" {
+    provide { std.Unsafe } {
+        provide { Mac, Disk, MacMath, SoundFile, Loopback, Network, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let library = open_library(test_resources())?
+            let local = offline_session()
+            let c = new_conductor(local, array())
+            defer close_conductor(mut c)
+            let b = new_book(Score {}, Obj {}, Obj {}, false)
+            defer close_book(mut b)
+            simulated_edits(local, ["bpm 122", "chords Dm7 G7", "track keys piano", "part keys 0:*:1@92 2:*:1@84"])
+            compose(mut c, b, library.rules, "Crea due battute a 122 BPM, Dm7 e G7 al pianoforte.", "offline", [])?
+            let first = dequeue(c.inbox)
+            let start = accept_reply(mut c, mut b, first, library.catalog.items)?
+            assert start.applied && start.actions.len() == 1 && start.actions[0].kind == "play"
+            assert b.song.tracks.len() == 1 && b.song.bpm == 122.0 && b.song.chords == ["Dm7", "G7"]
+            assert b.selected == "keys" && b.subject == "keys" && b.song.tracks[0].sound == "piano"
+            let notes = b.song.tracks[0].notes.clone()
+            assert notes.len() == 16 && notes[8].at == 4.0
+            simulated_edits(local, ["track keys organ", "rotary keys 65", "phaser keys 22"])
+            compose(mut c, b, library.rules, "Change this piano to an organ with rotary and phaser.", "offline", [])?
+            let second = dequeue(c.inbox)
+            let organ = accept_reply(mut c, mut b, second, library.catalog.items)?
+            assert organ.applied && b.song.tracks[0].notes == notes
+            assert b.song.tracks[0].sound == "organ" && b.song.tracks[0].rotary == 0.65 && b.song.tracks[0].phaser == 0.22
+            let changed = b.song.clone()
+            let voice = mono_input(file_url(".build/ai-command.aiff"))?
+            assert voice.len() > 48000
+            let audio = Vec.filled(12000, 0.0f32)
+            audio.append_move(move voice)
+            audio.append_move(Vec.filled(48000, 0.0f32))
+            let detector = new_detector(library.root.child("Models"))?
+            let gate = SpeechGate {}
+            simulated_speech(local, "Set the tempo to one hundred and thirty two beats per minute.")
+            let pos = 0u64
+            while pos < audio.len() {
+                let end = std.num.min(pos + 957, audio.len())
+                let r = command_samples(mut c, mut gate, mut detector, "offline", audio[pos..end])?
+                pos = end
+                if r is .Detected { break }
+            }
+            assert c.voices.len() == 1 && !voice_ready(c)
+            deliver_voice(mut c)?
+            assert voice_ready(c) && c.transcript.starts_with("Set the tempo")
+            let past = history()
+            assert simulated_audio(local) == speech_bytes(c.voices[0].utterance, voice_filter(), mut past)
+            assert local.attached(c"closed").as_int() == 1000
+            simulated_edits(local, ["bpm 132"])
+            let _ = dispatch_voice(mut c, b, library.rules, "offline")?
+            let third = dequeue(c.inbox)
+            let finish = accept_reply(mut c, mut b, third, library.catalog.items)?
+            assert finish.applied && finish.utterance.len() > 48000 && c.voices.is_empty()
+            let expected = changed.clone()
+            expected.bpm = 132.0
+            assert b.song == expected
+            let _ = history_step(mut b, false)?
+            assert b.song == changed
+            let _ = history_step(mut b, true)?
+            assert b.song == expected
+            let data = encode_project(b.song, b.media, .None, library.catalog.items)?
+            assert decode_project(move data, "", library.catalog.items)?.song == expected
+            let reqs = local.attached(c"requests")
+            assert reqs.count() == 3 && !composing(c)
+            for i in 0..3u64 {
+                let req = reqs.at(i)
+                let body = std.text.from_utf8_slice(req.get(c"HTTPBody").bytes()) ?? ""
+                let context = posted_context(body)?
+                assert !body.contains("offline")
+                if i == 0 { assert context.contains("Empty score.") && context.contains("Crea due battute") }
+                if i == 1 { assert context.contains("track keys piano ") && context.contains("Last subject keys.") }
+                if i == 2 {
+                    assert context.contains("track keys organ ") && context.contains("rotary=65 phaser=22")
+                    assert context.contains("Set the tempo")
+                }
+                assert req.one(c"valueForHTTPHeaderField:", ns("x-session-affinity")).text() == c.affinity
+            }
+        }
+    }
+}
+
+test "composer cancels stale replies, preserves draft on error and caps simultaneous transcriptions" {
+    provide { std.Unsafe } { provide { Mac, MacMath, Network, Loopback, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let local = offline_session()
+        let c = new_conductor(local, array())
+        defer close_conductor(mut c)
+        let b = new_book(Score {}, Obj {}, Obj {}, false)
+        defer close_book(mut b)
+        simulated_edits(local, ["bpm 130"])
+        compose(mut c, b, "", "Make it faster", "offline", [])?
+        let stale = dequeue(c.inbox)
+        cancel_composition(mut c)
+        assert !accept_reply(mut c, mut b, stale, test_catalog())?.applied && !b.dirty
+        simulated_edits(local, ["bpm 140", "chords Dm7 invalid"])
+        compose(mut c, b, "", "Retune", "offline", [])?
+        let bad = dequeue(c.inbox)
+        assert (try accept_reply(mut c, mut b, bad, test_catalog())).is_err()
+        assert b.before.is_empty() && c.prompt == "Retune" && !composing(c)
+        c.hands_free = true
+        for _ in 0..5u64 {
+            simulated_speech(local, "Make it faster.")
+            open_voice(mut c, "offline")?
+            end_voice(mut c, [0.0f32])
+        }
+        assert (try open_voice(mut c, "offline")).is_err() && !c.hands_free
+        assert (try check_speech(c, Mac.now() + 56.0)).is_err()
+        stop_dialogue(mut c)
+        assert c.voices.is_empty() && local.attached(c"closed").as_int() == 1001
+    } }
+}
+
+// The reference digests came from SpeechActivity + SpeechGate + SpeechEncoder
+// in the desktop app. These include the pre-roll and all of the release tail.
+priv fn compare_packets(source: Obj, flat: str, single: str, continuous: str)
+    needs { Mac, MacMath, SoundFile, Network, Loopback, objc.BlockRuntime, std.Unsafe } fails { Problem } {
+    let pcm = Vec.filled(12000,0.0f32)
+    pcm.append_move(mono_input(source)?)
+    pcm.append_move(Vec.filled(48000,0.0f32))
+    let state = history()
+    let entire = speech_bytes(pcm,voice_filter(),mut state)
+    assert std.enc.hex_32(std.crypto.sha256(entire)) == flat
+    for hands_free in [false,true] {
+        let local = offline_session()
+        let c = new_conductor(local,array())
+        defer close_conductor(mut c)
+        c.hands_free = hands_free
+        let detector = new_detector(test_resources().child("Models"))?
+        let gate = SpeechGate {}
+        simulated_speech(local,"Synthetic transcript")
+        let sizes = [480u64,1024,211,256,512,1952,863]
+        let index = 0u64
+        let start = 0u64
+        while start < pcm.len() {
+            let end = std.num.min(start+sizes[index%sizes.len()],pcm.len())
+            let status = command_samples(mut c,mut gate,mut detector,"offline",pcm[start..end])?
+            if status is .Detected && !hands_free { break }
+            index += 1
+            start = end
+        }
+        deliver_voice(mut c)?
+        assert voice_ready(c) && c.voices.len() == 1
+        let wire = simulated_audio(local)
+        let digest = std.enc.hex_32(std.crypto.sha256(wire))
+        if hands_free { assert digest == continuous } else { assert digest == single }
+        assert wire.len()*3 == c.voices[0].utterance.len()*2
+    }
+}
+
+test "single and hands-free speech send the exact desktop PCM to the local transport" {
+    provide { std.Unsafe } { provide { Mac, MacMath, SoundFile, Network, Loopback, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        compare_packets(file_url("Benchmarks/Fixtures/Backlit.flac"),
+            "bfaf451a49a85371ad7cb88899533e045a82bc38bb5087f192f875e67b6cd8fd",
+            "e60ace363dd95d423388b8030d3818c3b02ae194d47a8f4a88442b5ae9274fde",
+            "3bfc88269877571d10ed06ef17e0342449c5b57837fc8d3cbe96491ccab94e47")?
+        // macOS may ship another edition of Samantha. The FLAC above is
+        // fixed, and the live loopback test always exercises the local voice.
+        let speech = file_url(".build/ai-command.aiff")
+        if checksum(speech)? == "5f012c54694870fc017b25ce08aa7e0b3daa2fc02e030f98fdc09727ef7afb0f" {
+            compare_packets(speech,
+                "0e42ad60403d2e7a3734ca063466f600a5142e17e08c1a8b8fef41ccfe7465d8",
+                "4dffc79935c86010f5b48e6e6571f15f2a296cbce43483776d976a3a1c698a13",
+                "f012fd6e29603606de60c393123d661b1b6f434aae518ac5f7c4ab7c15e1d366")?
+        }
+    } }
+}

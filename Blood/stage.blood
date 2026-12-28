@@ -1,0 +1,298 @@
+namespace orbita
+
+// An orbit is prepared once per changed track. Events are ordered by the
+// performance clock, then culled in musical time before each Metal pass.
+priv const STAGE_LIMIT: u64 = 3400
+priv const KEYS: u32 = 0
+priv const BASS_VOICE: u32 = 1
+priv const DRUMS: u32 = 2
+priv const GUITAR: u32 = 3
+priv const STRINGS: u32 = 4
+priv const BELL: u32 = 5
+priv const WIND: u32 = 6
+priv const PERCUSSION: u32 = 7
+priv const AUDIO: u32 = 8
+
+@repr(C) @derive(Copy)
+pub struct Body {
+    pub at: f32
+    pub duration: f32
+    pub offset: f32
+    pub velocity: f32
+    pub seed: f32
+    pub pitch: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Orbit {
+    pub angle: f32
+    pub scale: f32
+    pub gate: f32
+    pub family: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Camera {
+    pub beat: f32
+    pub time: f32
+    pub length: f32
+    pub bar: f32
+    pub roll: f32
+    pub focus: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub halo: bool
+    pub channel: u32
+    pub count: u32
+}
+
+// Four float4 vectors, written directly to the shared Metal vertex buffer.
+@repr(C) @derive(Copy)
+pub struct Instance {
+    pub x: f32, pub y: f32, pub z: f32, pub twist: f32
+    pub w: f32, pub h: f32, pub d: f32, pub bevel: f32
+    pub r: f32, pub g: f32, pub b: f32, pub gain: f32
+    pub kind: f32, pub accent: f32, pub tilt: f32, pub seed: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct Pick {
+    pub angle: f32, pub spin: f32, pub distance: f32
+    pub near: f32, pub half_length: f32, pub size: f32
+    pub channel: u32, pub pitch: i32, pub bar: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Batch { pub instances: u32 = 0, pub hits: u32 = 0, pub light: f32 = 0.0 }
+
+
+priv fn family_for(name: str, expressive: bool) -> u32 {
+    match name {
+        "Audio" => AUDIO
+        "Basses" => BASS_VOICE
+        "Drum kits" => DRUMS
+        "Percussion" => PERCUSSION
+        "Guitars & plucked" => GUITAR
+        "Strings" | "Pads & textures" => STRINGS
+        "Woodwinds" | "Brass" | "Voices" => WIND
+        "Synths" if expressive => WIND
+        "Mallets & bells" => BELL
+        _ => KEYS
+    }
+}
+
+priv fn height(family: u32, pitch: i32, center: i32, extent: f32) -> f32 {
+    if family == DRUMS {
+        return match pitch {
+            35 | 36 => -0.105
+            37 | 38 | 39 | 40 => 0.0
+            42 | 44 | 46 => 0.104
+            _ => 0.174
+        }
+    }
+    if family == PERCUSSION { return (pitch % 3).to_f32() * 0.045 }
+    if family == BASS_VOICE { return (pitch - center).to_f32().clamp(-12.0, 12.0) * 0.008 }
+    ((pitch - center).to_f32() / extent).clamp(-0.74, 0.74) * 0.43
+}
+
+pub fn orbit(name: [u8], expressive: bool, position: u32, count: u32, mut events: [Body]) -> Orbit {
+    let family = family_for(std.text.from_utf8_slice(name) ?? "", expressive)
+    let degrees: [f32; 8] = [12.0, -83.0, 175.0, -29.0, 52.0, 136.0, 95.0, -140.0]
+    let pi = 3.1415925f32
+    let angle = if count <= 8 && position < 8 { degrees[position.to_u64()] * pi / 180.0 }
+        else { 0.21 + position.to_f32() / count.to_f32().max(1.0) * 2.0 * pi }
+    let scale = (8.5f32 / count.to_f32().max(1.0)).clamp(0.27, 1.0)
+    let gate = 0.0f32
+    if !events.is_empty() && family != AUDIO {
+        let pitches: Vec<i32> = [n.pitch for n in events]
+        pitches.sort()
+        let n = pitches.len()
+        let high = std.num.max(1u64, n * 7 / 8) - 1
+        let center = (pitches[n / 8] + pitches[high]) / 2
+        let extent = std.num.max(17, pitches[n - 1] - pitches[0]).to_f32()
+        for note in mut events {
+            note.offset = height(family, note.pitch, center, extent)
+            note.duration = note.duration.min(14.0)
+        }
+    }
+    for n in events { gate = gate.max(n.duration) }
+    Orbit { angle, scale, gate, family }
+}
+
+priv fn stage_waveform(peaks: [f32], duration: f32, start: f32, length: f32, mut out: [Body]) -> u64 needs { MacMath } {
+    let time = duration / peaks.len().to_f32().max(1.0)
+    let stride = (0.04f32 / time.max(0.00005)).max(1.0).to_u64()
+    let count = 0u64
+    let i = 0u64
+    while i < peaks.len() && count < out.len() {
+        let at = start + i.to_f32() * time
+        if at >= length { break }
+        let peak = 0.0f32
+        for j in i..std.num.min(i + stride, peaks.len()) { peak = peak.max(peaks[j]) }
+        let level = MacMath.powf(peak, 0.65).min(1.0)
+        out[count] = Body { at, duration: stride.to_f32() * time, offset: 0.0, velocity: level, seed: level, pitch: 0 }
+        count += 1
+        i += stride
+    }
+    count
+}
+
+@derive(Copy)
+priv struct Geometry {
+    w: f32, h: f32, d: f32, curve: f32
+    distance: f32 = 1.0
+    kind: f32 = 0.0
+    tilt: f32 = 0.0
+    angle: f32 = 0.0
+}
+
+priv const SPEED: f32 = 0.59
+priv const HORIZON: f32 = 22.0
+
+priv fn dimensions(o: Orbit, n: Body) -> Geometry {
+    let s = o.scale * (0.85 + 0.22 * n.velocity)
+    let depth = n.duration * SPEED
+    if o.family == DRUMS {
+        let drum: f32 = if n.pitch <= 36 { 0.063 } else if n.pitch <= 40 { 0.049 } else { 0.032 }
+        let w = drum * s
+        return Geometry { w, h: w, d: w, curve: w, kind: 1.0, distance: 1.02 - 0.19 * n.offset }
+    }
+    if o.family == PERCUSSION {
+        return Geometry { w: 0.045 * s, h: 0.045 * s, d: 0.045, curve: 0.045 * s, kind: 1.0, distance: 1.035 }
+    }
+    if o.family == BELL {
+        return Geometry { w: 0.091 * s, h: 0.020 * s, d: 0.051, curve: 0.020 * s, kind: 2.0, tilt: -0.24, distance: 1.015 }
+    }
+    if o.family == BASS_VOICE {
+        return Geometry { w: 0.108 * s, h: 0.04 * s, d: (depth * 0.47).max(0.046), curve: 0.04 * s * 0.72,
+            distance: 0.99, tilt: n.offset * 1.6 }
+    }
+    if o.family == STRINGS {
+        return Geometry { w: 0.032 * s, h: 0.017 * s, d: (depth * 0.477).max(0.047), curve: 0.017 * s,
+            distance: 0.98 + 0.32 * n.offset, kind: 2.0 }
+    }
+    if o.family == GUITAR {
+        return Geometry { w: 0.048 * s, h: 0.043 * s, d: (depth * 0.46).max(0.061), curve: 0.016 * s,
+            distance: 0.99, tilt: 0.62 }
+    }
+    if o.family == WIND {
+        return Geometry { w: 0.04 * s, h: 0.04 * s, d: (depth * 0.48).max(0.061), curve: 0.04 * s,
+            distance: 1.015, kind: 2.0, angle: -0.04 }
+    }
+    if o.family == AUDIO {
+        return Geometry { w: (n.velocity * 0.21).max(0.008) * o.scale, h: 0.016 * s, d: (depth * 0.41).max(0.01), curve: 0.009 * s }
+    }
+    Geometry { w: 0.039 * s, h: 0.054 * s, d: (depth * 0.46).max(0.044), curve: 0.014 * s,
+        distance: 0.99 + 0.48 * n.offset, tilt: -0.36 }
+}
+
+priv fn first_event(notes: [Body], time: f32) -> u64 {
+    let lo = 0u64
+    let hi = notes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if notes[mid].at < time { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn stage_project(o: Orbit, c: Camera, notes: [Body], mut vertices: [Instance], mut picks: [Pick]) -> Batch needs { MacMath } {
+    let batch = Batch {}
+    if notes.is_empty() || c.length < 0.25 || c.bar <= 0.0 || c.count == 0 { return batch }
+    let limit = std.num.min(vertices.len(), std.num.min(950u64, STAGE_LIMIT / c.count.to_u64()))
+    let phase = o.angle + c.roll + 0.043 * MacMath.sinf(c.time * 0.17)
+    let base: f32 = if c.halo { 0.26 } else { 0.219 }
+    let spin = base + 0.127 * MacMath.sinf(c.time * 0.124 + phase * 2.0)
+    let cycle = ((c.beat - o.gate - 1.0) / c.length).floor() * c.length
+    while cycle < c.beat + HORIZON && batch.instances.to_u64() < limit {
+        let start = first_event(notes, c.beat - cycle - o.gate - 1.0)
+        let right = c.beat - cycle + HORIZON
+        for i in start..notes.len() {
+            let n = notes[i]
+            if n.at >= right || batch.instances.to_u64() >= limit { break }
+            let dt = n.at + cycle - c.beat
+            let depth = 1.24 + dt * SPEED
+            if depth + n.duration * SPEED < 0.46 { continue }
+            let shape = dimensions(o, n)
+            let near = depth.max(0.32)
+            let d = shape.d - (near - depth) / 2.0
+            if d < 0.005 { continue }
+            let energy = 0.54 + 0.64 * n.velocity
+            let strike = if dt <= 0.0 { MacMath.expf(dt * 5.0) } else if dt < 0.18 { MacMath.expf(-dt * 38.0) } else { 0.0 }
+            let accent = (if o.family == AUDIO { 0.62 * n.velocity } else { 0.95 }) * strike * energy
+            batch.light = batch.light.max(accent)
+            let gain = energy * c.focus * ((HORIZON - dt) * 0.43).min(1.0) * ((near + d * 2.0 - 0.32) * 4.0).clamp(0.0, 1.0)
+            if gain < 0.01 { continue }
+            let w = shape.w * (1.0 + 0.09 * accent)
+            let h = shape.h * (1.0 + 0.12 * accent)
+            let angle = phase + n.offset * o.scale + shape.angle
+            let axis = MacMath.direction(angle)
+            vertices[batch.instances.to_u64()] = Instance {
+                x: axis.cosine * shape.distance, y: axis.sine * shape.distance, z: near + d, twist: spin
+                w, h, d, bevel: shape.curve.min(d).min(h).min(w)
+                r: c.r, g: c.g, b: c.b, gain
+                kind: shape.kind, accent, tilt: shape.tilt, seed: n.seed
+            }
+            batch.instances += 1
+            if dt < 6.0 && batch.hits.to_u64() < picks.len() {
+                picks[batch.hits.to_u64()] = Pick {
+                    angle, spin, distance: shape.distance, near, half_length: d, size: w + h
+                    channel: c.channel, pitch: if o.family == AUDIO { -1 } else { n.pitch }
+                    bar: 1 + (n.at / c.bar).to_u32()
+                }
+                batch.hits += 1
+            }
+        }
+        let next = cycle + c.length
+        if next <= cycle { break }
+        cycle = next
+    }
+    batch
+}
+
+// Pick the nearest point of a curved note under the pointer. Reject the
+// radial band before sampling the logarithmic spiral in screen coordinates.
+priv fn stage_pick(picks: [Pick], x: f32, y: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> i64 needs { MacMath } {
+    let narrow = sx.min(sy)
+    if narrow <= 0.0 { return -1 }
+    let wide = sx.max(sy)
+    let rx = (x - ox) / sx
+    let ry = (y - oy) / sy
+    let radial = (rx * rx + ry * ry).sqrt()
+    let nearest = std.f32.INFINITY
+    let index = -1i64
+    for i in 0..picks.len() {
+        let p = picks[i]
+        if p.near >= nearest { continue }
+        let r = (p.size * 0.84 / p.near * wide).max(0.023)
+        let padding = r / narrow + 0.00001
+        let length = 2.0 * p.half_length
+        if radial > p.distance / p.near + padding || radial + padding < p.distance / (p.near + length) { continue }
+        let count = (length / p.size.max(0.06)).ceil().clamp(1.0, 25.0).to_u64()
+        for j in 0..count {
+            let depth = p.near + length * (j.to_f32() + 0.5) / count.to_f32()
+            if depth >= nearest { break }
+            let angle = p.angle + p.spin * MacMath.logf(depth)
+            let k = p.distance / depth
+            let axis = MacMath.direction(angle)
+            let px = axis.cosine * k * sx + ox
+            let py = axis.sine * k * sy + oy
+            if px.abs() > 1.24 || py.abs() > 1.24 { continue }
+            let radius = (p.size * 0.84 / depth * wide).max(0.023)
+            let dx = x - px
+            let dy = y - py
+            if dx * dx + dy * dy < radius * radius {
+                nearest = depth
+                index = i.to_i64()
+                break
+            }
+        }
+    }
+    index
+}
+
+priv fn blank_vertex() -> Instance {
+    Instance { x: 0.0, y: 0.0, z: 0.0, twist: 0.0, w: 0.0, h: 0.0, d: 0.0, bevel: 0.0,
+        r: 0.0, g: 0.0, b: 0.0, gain: 0.0, kind: 0.0, accent: 0.0, tilt: 0.0, seed: 0.0 }
+}

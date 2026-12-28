@@ -1,0 +1,129 @@
+namespace orbita
+
+priv fn stacked(song: Score, size: u64) -> Score {
+    let output = song.clone()
+    for i in song.tracks.len()..size {
+        let t = song.tracks[i%song.tracks.len()].clone()
+        t.id = "t$i"
+        t.level *= 0.41
+        output.tracks.push(move t)
+    }
+    output
+}
+
+// Only the test render block writes the preallocated log. Reading starts
+// after AVAudioEngine.stop(), so analysis never blocks a playback period.
+@repr(C) @derive(Copy)
+priv struct Period { ticks: u64, sample: f64, frames: u32, valid: u32 }
+
+priv fn render_statistics(table: std.ffi.MutPtr<Period>, n: u64, tracks: u64) needs { Mac, Output, std.Unsafe } fails { Problem } {
+    if n < 64 || n >= 65536 { fail .Notice("Incomplete audio capture.") }
+    let costs: Vec<f64> = []
+    let sizes = Set.new<u32>()
+    let late = 0u64
+    let gaps = 0u64
+    let pairs = 0u64
+    for i in 0..n {
+        let entry = table.read_at(i)
+        let ms = host_seconds(entry.ticks)*1000.0
+        costs.push(ms)
+        if ms*48.0 > entry.frames.to_f64() { late += 1 }
+        let _ = sizes.insert(entry.frames)
+        if i == 0 || entry.valid == 0 { continue }
+        let previous = table.read_at(i-1)
+        if previous.valid == 0 { continue }
+        pairs += 1
+        if (entry.sample-previous.sample-previous.frames.to_f64()).abs() >= 1.0 { gaps += 1 }
+    }
+    std.slice.sort_f64(mut costs)
+    let blocks = sizes.items()
+    blocks.sort()
+    let summary = "Tracks $tracks blocks $n sizes ${std.json.encode(blocks)} p50_ms ${fixed_decimal(costs[n/2],3)} "
+    summary.push("p99_ms ${fixed_decimal(costs[99*n/100],3)} worst_ms ${fixed_decimal(costs[n-1],3)} ")
+    report("${summary}above_period $late pairs_with_sample_time $pairs discontinuities $gaps")
+    if gaps > 0 { fail .Notice("Audio time discontinuities detected.") }
+}
+
+priv fn realtime(lab: Lab, tracks: u64) needs { Engine, std.Unsafe } fails { Problem } {
+    let song = stacked(lab.library.examples[0].song,tracks)
+    let player = open_player(lab.bank.raw)?
+    defer close_player(mut player)
+    update_player(mut player,song,lab.library.catalog.items,Obj {})?
+    let log = audio.Heap.allocate(65536,std.mem.size_of<Period>())
+    let size = audio.Heap.allocate(1,8)
+    defer audio.Heap.release(log)
+    defer audio.Heap.release(size)
+    if log == 0 || size == 0 { fail .Notice("No memory for a timing log.") }
+    let device = player.device.raw()
+    let render = Output.source() { _, stamp, frames, buffers =>
+        let start = Mac.ticks()
+        let result = audio_callback(device,stamp,frames,buffers)
+        let stop = Mac.ticks()
+        let position = std.ffi.MutPtr.from_raw<u64>(size)
+        let i = position.read()
+        if i < 65536 && stamp != 0 {
+            let time = std.ffi.Ptr.from_raw<AudioStamp>(stamp).read()
+            let entry = Period { ticks: stop-start, sample: time.sample_time, frames, valid: time.flags & 1 }
+            std.ffi.MutPtr.from_raw<Period>(log).write_at(i,entry)
+            position.write(i+1)
+        }
+        result
+    }
+    defer objc.block_release(move render)
+    let engine = source_engine(sample_format(2),render)?
+    let rate = engine.get(c"outputNode").indexed(c"outputFormatForBus:",0).double(c"sampleRate")
+    audio.play(player.device,true)
+    start_playback(engine,true)?
+    cls(c"NSThread").set_float(c"sleepForTimeInterval:",frame_count(song).to_f64()/RATE+0.25)
+    engine.send(c"stop")
+    let peak = audio.meter(player.device,64).max(audio.meter(player.device,65))
+    if peak <= 0.0 { fail .Notice("Silent source node.") }
+    report("Device rate $rate pre-mute peak $peak")
+    render_statistics(std.ffi.MutPtr.from_raw<Period>(log),std.ffi.MutPtr.from_raw<u64>(size).read(),tracks)?
+}
+
+priv fn heavy_session(catalog: [Instrument]) -> Score needs { Mac } {
+    let song = Score { chords: Vec.filled(128,"Dm7") }
+    for i in 0..64i64 {
+        let track = channel("channel$i",catalog[patch_number(catalog,"rhodes")],i)
+        for k in 0..2048i64 { track.notes.push(placed(k.to_f64()/4.0,45+(i+k)%32,0.19,64+k%44)) }
+        song.tracks.push(move track)
+    }
+    identify(mut song)
+    song
+}
+
+priv fn editing_lab(lab: Lab, size: u64) needs { Engine, AppKit, std.Unsafe } fails { Problem } {
+    let catalog = lab.library.catalog.items
+    let song = if size == 8 { lab.library.examples[0].song.clone() } else { heavy_session(catalog) }
+    validate(song,catalog)?
+    let player = open_player(lab.bank.raw)?
+    defer close_player(mut player)
+    let book = new_book(song,Obj {},Obj {},false)
+    defer close_book(mut book)
+    let scene = Scene {}
+    let times: Vec<Vec<f64>> = [[],[],[],[]]
+    for i in 0..41u64 {
+        let a = AppKit.now()
+        let id = book.song.tracks[i%size].id.clone()
+        mix_value(mut book,id,"level",0.25+i.to_f64()/70.0,catalog)?
+        if i%7 == 0 { toggle_channel(mut book,id,true,false,catalog)? }
+        let b = AppKit.now()
+        publish_parts(mut player,book.song,catalog,book.media,book.parts_revision)?
+        let c = AppKit.now()
+        sync_scene(mut scene,book,catalog)
+        let d = AppKit.now()
+        let ms = [b-a,c-b,d-c,d-a]
+        if i > 0 { for j in 0..4u64 { times[j].push(ms[j]*1000.0) } }
+        else { report("$size tracks first plan ms ${fixed_decimal((d-a)*1000.0,3)}") }
+    }
+    validate(book.song,catalog)?
+    let rendered = book.song.clone()
+    while !book.before.is_empty() { let _ = history_step(mut book,false)? }
+    if book.song != song || book.dirty { fail .Notice("Mixer undo lost part of the arrangement.") }
+    while !book.after.is_empty() { let _ = history_step(mut book,true)? }
+    if book.song != rendered { fail .Notice("Mixer redo lost part of the arrangement.") }
+    let labels = ["mix edit with history","publish","scene","total"]
+    for i in 0..4u64 { timing_report("$size tracks ${labels[i]}",mut times[i]) }
+}
+

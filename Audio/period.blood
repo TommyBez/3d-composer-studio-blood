@@ -1,0 +1,73 @@
+namespace audio
+
+// One complex transform creates both pressure levels. The soft wave is the
+// real part and the strong wave the imaginary one. Repeat the initial pair at
+// the end to interpolate continuously across the boundary.
+priv const PERIOD: u64 = 1024
+priv const DISPERSION: f32 = 0.004
+@derive(Copy)
+pub struct Period { wave: [[f32; 2]; 1025] = [[0.0; 2]; 1025] }
+
+pub fn Period.new(partials: [[f32; 2]], phase: f32) -> Period {
+    let wave = [[0.0f32; 2]; 1025]
+    for i in 0..partials.len() {
+        let soft = partials[i][0]
+        let loud = partials[i][1]
+        if soft.max(loud) <= INAUDIBLE { continue }
+        let k = i + 1
+        let angle = phase + DISPERSION * (k * k).to_f32()
+        let sin = 0.5 * sine(angle)
+        let cos = 0.5 * sine(angle + 0.25)
+        wave[k.reverse_bits() >> 54] = [soft * cos - loud * sin, soft * sin + loud * cos]
+        wave[(PERIOD - k).reverse_bits() >> 54] = [soft * cos + loud * sin, loud * cos - soft * sin]
+    }
+    let half = 1u64
+    while half < PERIOD {
+        for j in 0..half {
+            let angle = j.to_f32() / (2 * half).to_f32()
+            let s = sine(angle)
+            let c = sine(angle + 0.25)
+            let a = j
+            while a < PERIOD {
+                let pair = wave[a]
+                let other = wave[a + half]
+                let u = other[0] * c - other[1] * s
+                let v = other[0] * s + other[1] * c
+                wave[a] = [pair[0] + u, pair[1] + v]
+                wave[a + half] = [pair[0] - u, pair[1] - v]
+                a += 2 * half
+            }
+        }
+        half *= 2
+    }
+    wave[PERIOD] = wave[0]
+    Period { wave }
+}
+
+pub fn Period.read(p: Period, phase: f32, blend: f32) -> f32 {
+    let at = phase * PERIOD.to_f32()
+    let i = at.to_u64()
+    let x = at - i.to_f32()
+    let a = p.wave[i % PERIOD]
+    let b = p.wave[i % PERIOD + 1]
+    let soft = a[0] + x * (b[0] - a[0])
+    let loud = a[1] + x * (b[1] - a[1])
+    soft + blend * (loud - soft)
+}
+
+pub fn Period.chorus(p: Period, phase: simd<f32, 4>, blend: simd<f32, 4>) -> simd<f32, 4> {
+    let at = phase * splat(PERIOD.to_f32())
+    let x = at - floor4(at)
+    let indices = lanes(at)
+    let points = [splat(0.0); 4]
+    for j in 0..4u64 {
+        let i = indices[j].to_u64() % PERIOD
+        let a = p.wave[i]
+        let b = p.wave[i + 1]
+        points[j] = quad([a[0], a[1], b[0], b[1]])
+    }
+    let values = transpose(points)
+    let soft = values[0] + x * (values[2] - values[0])
+    let loud = values[1] + x * (values[3] - values[1])
+    soft + blend * (loud - soft)
+}

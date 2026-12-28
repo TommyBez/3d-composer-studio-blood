@@ -1,0 +1,125 @@
+namespace orbita
+
+priv const SHELL: u32 = 0x101114
+priv const DESK: u32 = 0x15161a
+priv const RAISED: u32 = 0x1d1f24
+priv const WELL: u32 = 0x0c0d10
+priv const BRIGHT: u32 = 0xf5f5f6
+priv const QUIET: u32 = 0xa1a3ad
+priv const GHOST: u32 = 0x7f828d
+priv const LIME: u32 = 0xd4ff71
+priv const ALERT: u32 = 0xff665f
+priv const WHITE: u32 = 0xffffff
+priv const HAIR: f64 = 0.085
+
+priv bundle Paint = { Mac, Graphics }
+
+priv extern service Graphics {
+    @c_symbol("kCGColorSpaceSRGB") fn srgb() -> std.ffi.Ptr<Obj>
+    fn space(name: Obj) -> Obj = "CGColorSpaceCreateWithName"
+    fn release_space(space: Obj) = "CGColorSpaceRelease"
+    fn bitmap(data: u64, width: u64, height: u64, bits: u64, row: u64, space: Obj, info: u32) -> Obj = "CGBitmapContextCreate"
+    fn image(ctx: Obj) -> Obj = "CGBitmapContextCreateImage"
+    fn close(ctx: Obj) = "CGContextRelease"
+    fn free(image: Obj) = "CGImageRelease"
+    fn translate(ctx: Obj, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(ctx: Obj, x: f64, y: f64) = "CGContextScaleCTM"
+    fn rotate(ctx: Obj, angle: f64) = "CGContextRotateCTM"
+    fn save(ctx: Obj) = "CGContextSaveGState"
+    fn restore(ctx: Obj) = "CGContextRestoreGState"
+    fn clip(ctx: Obj, move r: Box) = "CGContextClipToRect"
+    fn alpha(ctx: Obj, a: f64) = "CGContextSetAlpha"
+    fn fill(ctx: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn stroke(ctx: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBStrokeColor"
+    fn width(ctx: Obj, line: f64) = "CGContextSetLineWidth"
+    fn cap(ctx: Obj, style: i32) = "CGContextSetLineCap"
+    fn join(ctx: Obj, style: i32) = "CGContextSetLineJoin"
+    fn rect(ctx: Obj, move box: Box) = "CGContextFillRect"
+    fn ellipse(ctx: Obj, move box: Box) = "CGContextFillEllipseInRect"
+    fn outline(ctx: Obj, move box: Box) = "CGContextStrokeEllipseInRect"
+    fn round_rect(move box: Box, rx: f64, ry: f64, transform: u64) -> Obj = "CGPathCreateWithRoundedRect"
+    fn free_path(path: Obj) = "CGPathRelease"
+    fn path(ctx: Obj, shape: Obj) = "CGContextAddPath"
+    fn begin(ctx: Obj) = "CGContextBeginPath"
+    fn finish(ctx: Obj) = "CGContextClosePath"
+    fn start(ctx: Obj, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line(ctx: Obj, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn curve(ctx: Obj, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) = "CGContextAddCurveToPoint"
+    fn arc(ctx: Obj, x: f64, y: f64, radius: f64, from: f64, to: f64, clockwise: i32) = "CGContextAddArc"
+    fn paint(ctx: Obj) = "CGContextFillPath"
+    fn trace(ctx: Obj) = "CGContextStrokePath"
+    fn shadow(ctx: Obj, move size: XY, blur: f64, color: Obj) = "CGContextSetShadowWithColor"
+    fn draw(ctx: Obj, move rect: Box, image: Obj) = "CGContextDrawImage"
+    @indirect fn context(fp: u64, a: Obj, s: u64, ctx: Obj, flipped: bool) -> Obj
+    @indirect fn rgba(fp: u64, a: Obj, s: u64, r: f64, g: f64, b: f64, opacity: f64) -> Obj
+    @indirect fn font(fp: u64, a: Obj, s: u64, size: f64, weight: f64) -> Obj
+    @indirect fn measure(fp: u64, a: Obj, s: u64, attrs: Obj) -> XY
+    @indirect fn text(fp: u64, a: Obj, s: u64, move origin: XY, attrs: Obj)
+    @indirect fn png(fp: u64, a: Obj, s: u64, format: u64, props: Obj) -> Obj
+}
+
+pub fn Box.right(b: Box) -> f64 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f64 { b.y + b.h }
+pub fn Box.cx(b: Box) -> f64 { b.x + b.w * 0.5 }
+pub fn Box.cy(b: Box) -> f64 { b.y + b.h * 0.5 }
+pub fn Box.inset(b: Box, dx: f64, dy: f64) -> Box { rect(b.x + dx, b.y + dy, b.w - 2.0 * dx, b.h - 2.0 * dy) }
+pub fn Box.contains(b: Box, p: XY) -> bool { p.x >= b.x && p.x < b.right() && p.y >= b.y && p.y < b.bottom() }
+pub fn Box.overlap(b: Box, other: Box) -> Box {
+    let x = b.x.max(other.x)
+    let y = b.y.max(other.y)
+    rect(x, y, (b.right().min(other.right()) - x).max(0.0), (b.bottom().min(other.bottom()) - y).max(0.0))
+}
+pub fn Box.valid(b: Box) -> bool { b.w > 0.0 && b.h > 0.0 }
+pub fn Box.flipped(b: Box, h: f64) -> Box { rect(b.x, h-b.bottom(), b.w, b.h) }
+priv fn square(x: f64, y: f64, side: f64) -> Box { rect(x - side/2.0, y - side/2.0, side, side) }
+
+priv fn red(rgb: u32) -> f64 { ((rgb >> 16) & 255).to_f64() / 255.0 }
+priv fn green(rgb: u32) -> f64 { ((rgb >> 8) & 255).to_f64() / 255.0 }
+priv fn blue(rgb: u32) -> f64 { (rgb & 255).to_f64() / 255.0 }
+priv fn color(rgb: u32, opacity: f64) -> Obj needs { Paint } {
+    let a = cls(c"NSColor")
+    let s = sel(c"colorWithSRGBRed:green:blue:alpha:")
+    Graphics.rgba(imp(a, s), a, s, red(rgb), green(rgb), blue(rgb), opacity)
+}
+
+@derive(Copy)
+priv struct Canvas {
+    ctx: Obj
+    bounds: Box
+    scale: f64
+    cache: Obj
+    previous: Obj
+}
+
+priv fn begin_canvas(bounds: Box, scale: f64, cache: Obj) -> Canvas needs { Paint, std.Unsafe } fails { Problem } {
+    let width = (bounds.w * scale).ceil().max(1.0).to_u64()
+    let height = (bounds.h * scale).ceil().max(1.0).to_u64()
+    let space = Graphics.space(Graphics.srgb().read())
+    defer Graphics.release_space(space)
+    let ctx = Graphics.bitmap(0, width, height, 8, 0, space, 0x2002)
+    if ctx.nil() { fail .Notice("Not enough memory to draw the studio.") }
+    Graphics.translate(ctx, 0.0, height.to_f64())
+    Graphics.scale(ctx, scale, -scale)
+    Graphics.translate(ctx, -bounds.x, -bounds.y)
+    Graphics.cap(ctx, 1)
+    Graphics.join(ctx, 1)
+    let a = cls(c"NSGraphicsContext")
+    let s = sel(c"graphicsContextWithCGContext:flipped:")
+    let current = a.get(c"currentContext").keep()
+    a.put(c"setCurrentContext:", Graphics.context(imp(a, s), a, s, ctx, true))
+    Canvas { ctx, bounds, scale, cache, previous: current }
+}
+
+priv fn end_canvas(c: Canvas) -> Obj needs { Paint } {
+    cls(c"NSGraphicsContext").put(c"setCurrentContext:", c.previous)
+    c.previous.drop()
+    let image = Graphics.image(c.ctx)
+    Graphics.close(c.ctx)
+    image
+}
+
+priv fn image_png(image: Obj) -> Obj needs { Paint } {
+    let rep = alloc(c"NSBitmapImageRep").one(c"initWithCGImage:", image).auto()
+    let key = sel(c"representationUsingType:properties:")
+    Graphics.png(imp(rep, key), rep, key, 4, dict())
+}

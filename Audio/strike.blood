@@ -1,0 +1,667 @@
+namespace audio
+
+// One engine for everything that is struck, shaken or scraped. A recipe in
+// the kit or hand percussion family combines ringing partials, heads whose tension falls,
+// four colours of noise and a cluster of squares. Nothing is allocated.
+priv const NOISE_LANES: u64 = 4
+
+// Noise this far below a stroke is lost under any other sound.
+priv const HUSH: f32 = 1e-4
+
+@derive(Copy)
+pub enum Color {
+    Low(f32, f32),
+    Band(f32, f32),
+    High(f32, f32),
+}
+
+// A frequency ratio that relaxes to one: a fast fall and a slow one.
+@derive(Copy)
+priv struct Bend {
+    depth: [f32; 2] = [0.0; 2]
+    decay: [f32; 2] = [0.0; 2]
+    pole: [f32; 2] = [0.0; 2]
+}
+
+priv fn Bend.add(mut s: Bend, depth: f32, decay: f32) {
+    let slot = if s.decay[0] > 0.0 { 1u64 } else { 0u64 }
+    s.depth[slot] = depth
+    s.decay[slot] = decay
+}
+
+// Skip the elapsed time and return the cycles gained in the meantime.
+priv fn Bend.start(mut s: Bend, rate: f32, elapsed: f32) -> f32 needs { Math } {
+    let gained = 0.0f32
+    for i in 0..2u64 {
+        if s.decay[i] > 0.0 {
+            let left = Math.exp((-elapsed / s.decay[i]))
+            gained += s.depth[i] * s.decay[i] * (1.0 - left)
+            s.depth[i] *= left
+            s.pole[i] = pole(s.decay[i], rate)
+        }
+    }
+    gained
+}
+
+priv fn Bend.next(mut s: Bend) -> f32 {
+    let now = s.depth[0] + s.depth[1]
+    s.depth[0] *= s.pole[0]
+    s.depth[1] *= s.pole[1]
+    now
+}
+
+priv fn Bend.settled(s: Bend) -> bool {
+    s.depth[0].abs() + s.depth[1].abs() < 1e-4
+}
+
+@derive(Copy)
+pub struct Head {
+    phase: f32 = 0.0
+    hz: f32 = 0.0
+    level: f32 = 0.0
+    decay: f32 = 0.0
+    pole: f32 = 0.0
+    grit: f32 = 0.0
+    bend: Bend = Bend {}
+    supple: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Hit {
+    at: f32 = 0.0, lane: u64 = 0
+    level: f32 = 0.0, decay: f32 = 0.0
+}
+
+// Parameters following a drum or hiss affect only the latest head or lane.
+pub fn Strike.fall(mut s: Strike, depth: f32, seconds: f32) {
+    let i = s.head - 1
+    let amount = depth * s.heads[i].supple
+    s.heads[i].bend.add(amount, seconds)
+}
+pub fn Strike.grit(mut s: Strike, amount: f32) { s.heads[s.head - 1].grit = 1.0 + 3.0 * amount }
+pub fn Strike.wide(mut s: Strike, width: f32) { s.width[s.lane - 1] = width * (0.55 + 0.9 * s.motion) }
+pub fn Strike.rise(mut s: Strike, seconds: f32) needs { Math } {
+    s.rise[s.lane - 1] = 1.0 - pole(seconds, s.rate)
+}
+pub fn Strike.again(mut s: Strike, at: f32, level: f32, decay: f32) {
+    let late = 1.0 + 0.22 * s.loose * s.random.next()
+    let lane = s.lane - 1
+    s.event(at * late, lane, level * s.gains[lane], decay)
+}
+pub fn Strike.cut(mut s: Strike, at: f32) { s.event(at, s.lane - 1, 0.0, 0.004) }
+pub fn Strike.metal(mut s: Strike) {
+    s.metal[s.lane - 1] = (48000.0 / s.rate).sqrt()
+    s.noise[s.lane - 1] = 0.0
+}
+pub fn Strike.grains(mut s: Strike, rate: f32, scatter: f32, contact: f32) needs { Math } {
+    let lane = s.lane - 1
+    s.interval[lane] = s.rate / rate
+    s.scatter[lane] = scatter
+    s.contact[lane] = pole(contact, s.rate)
+    s.touching[lane] = 0.0
+}
+
+@derive(Copy)
+pub struct Strike {
+    rate: f32
+    elapsed: f32
+    gate: f32
+    length: f32
+    stretch: f32
+    // Samples left before nothing can be heard any more.
+    left: u32
+    v: f32
+    touch: f32
+    motion: f32
+    // How much one stroke differs from the next: a hand, or a circuit.
+    loose: f32
+    // Slope of the partials with the touch and with the force.
+    tilt: f32
+    // The first partial, where the slope starts.
+    floor: f32
+    tuning: f32
+    longest: f32
+    random: Noise
+
+    modes: Modes
+    flex: Bend
+    heads: [Head; 3]
+    head: u64
+
+    lane: u64
+    filters: [Filter; 4]
+    gains: [f32; 4]
+    width: [f32; 4]
+    rise: [f32; 4]
+    metal: [f32; 4]
+    noise: [f32; 4]
+    interval: [f32; 4]
+    scatter: [f32; 4]
+    contact: [f32; 4]
+    touching: [f32; 4]
+    timer: [f32; 4]
+    // The outputs of a filter that make up its colour.
+    lows: [f32; 4]
+    bands: [f32; 4]
+    highs: [f32; 4]
+    banks: [Bank; 2]
+    env: [f32; 4]
+    poles: [f32; 4]
+    smooth: simd<f32, 4>
+    // The air and the microphone round off the top of the noise.
+    air: simd<f32, 4>
+    airs: [simd<f32, 4>; 2]
+    events: [Hit; 14]
+    event: u64
+    due: u32
+    clock: u32
+
+    phases: [simd<f32, 4>; 2]
+    speeds: [simd<f32, 4>; 2]
+    volumes: [simd<f32, 4>; 2]
+    pitch: Bend
+    // Multiply the two halves of the cluster, or leave plain saws.
+    ring: bool
+    sawtooth: bool
+
+    drive: f32
+    pan: f32
+    // Coarseness of a sampler: the size of its steps and its rate.
+    crush: f32
+    hold: f32
+    beat: f32
+    held: (f32, f32)
+    lid: Option<Lowpass>
+}
+
+pub fn Strike.new(n: Note, electronic: bool) -> Strike needs { Math } {
+    let random = Noise { state: n.seed.rotate_left(7) | 1 }
+    random.next()
+    let loose = n.motion * (if electronic { 0.22 } else { 1.0 })
+    let silent = Bank.new([Filter.new(1000.0, 1.0, n.rate); 4])
+    Strike {
+        rate: n.rate,
+        elapsed: n.elapsed,
+        gate: n.gate,
+        length: n.length,
+        left: 0,
+        stretch: Math.pow(n.length, 0.6),
+        v: n.v,
+        touch: n.touch,
+        motion: n.motion,
+        loose,
+        tilt: 1.5 * (n.touch - 0.5) + 0.7 * (n.v - 0.8),
+        floor: 0.0,
+        tuning: 1.0 + 0.013 * loose * random.next(),
+        longest: 0.0,
+        random,
+        modes: Modes.new(n.rate, n.elapsed),
+        flex: Bend {},
+        heads: [Head {}; 3],
+        head: 0,
+        lane: 0,
+        filters: [Filter.new(1000.0, 1.0, n.rate); 4],
+        gains: [0.0; 4],
+        width: [0.0; 4],
+        rise: [1.0; 4],
+        metal: [0.0; 4],
+        noise: [1.0; 4],
+        interval: [0.0; 4],
+        scatter: [0.0; 4],
+        contact: [1.0; 4],
+        touching: [1.0; 4],
+        timer: [0.0; 4],
+        lows: [0.0; 4],
+        bands: [0.0; 4],
+        highs: [0.0; 4],
+        banks: [silent; 2],
+        env: [0.0; 4],
+        poles: [0.0; 4],
+        smooth: splat(0.0),
+        air: splat(1.0 - pole(1.0 / (TAU * (if electronic { 12500.0 } else { 8500.0 })), n.rate)),
+        airs: [splat(0.0); 2],
+        events: [Hit {}; 14],
+        event: 0,
+        due: 4294967295u32,
+        clock: 0,
+        phases: [splat(0.0); 2],
+        speeds: [splat(0.0); 2],
+        volumes: [splat(0.0); 2],
+        pitch: Bend {},
+        ring: false,
+        sawtooth: false,
+        drive: 0.0,
+        pan: 0.0,
+        crush: 0.0,
+        hold: 0.0,
+        beat: 1.0,
+        held: (0.0, 0.0),
+        lid: .None,
+    }
+}
+
+priv fn Strike.lasting(mut s: Strike, decay: f32) -> f32 {
+    s.longest = s.longest.max(decay)
+    decay * s.stretch
+}
+
+// A partial that rings at a fixed pitch. The touch tilts the partials
+// above the first, as a harder stick or a stroke nearer the edge does.
+pub fn Strike.mode(mut s: Strike, hz: f32, level: f32, decay: f32, pan: f32) needs { Math } {
+    let phase = 0.04 * s.random.next()
+    s.partial(hz, level, decay, pan, phase)
+}
+
+priv fn Strike.partial(mut s: Strike, base: f32, gain: f32, time: f32, pan: f32, phase: f32) needs { Math } {
+    if s.floor == 0.0 {
+        s.floor = base
+    }
+    let color = Math.pow((base / s.floor).max(0.25), s.tilt)
+    let level = gain * color * (1.0 + 0.24 * s.loose * s.random.next())
+    let hz = base * s.tuning * (1.0 + 0.002 * s.loose * s.random.next())
+    let decay = s.lasting(time)
+    s.modes.add(hz, level, decay, pan, phase)
+}
+
+pub fn Strike.modes(mut s: Strike, level: f32, decay: f32, partials: [(f32, f32, f32)]) needs { Math } {
+    for i in 0..partials.len() {
+        let (hz, amp, time) = partials[i]
+        let pan = if i == 0 {
+            0.0
+        } else {
+            0.12 * (1 - 2 * (i.to_i32() & 1)).to_f32()
+        }
+        s.mode(hz, level * amp, decay * time, pan)
+    }
+}
+
+// The modes of a round skin. A stroke in the centre moves it whole; one
+// near the edge wakes the modes with nodal diameters.
+pub fn Strike.skin(mut s: Strike, hz: f32, level: f32, decay: f32, radius: f32) needs { Math } {
+    let edge = (radius + 0.5 * (s.touch - 0.5)).clamp(0.0, 1.0)
+    for (ratio, amp, time) in [
+        (1.0f32, 1.0 - 0.4 * edge, 1.0f32),
+        (1.594, 0.08 + 0.62 * edge, 0.82),
+        (2.136, 0.03 + 0.42 * edge, 0.6),
+        (2.296, 0.24 - 0.08 * edge, 0.46),
+        (2.653, 0.02 + 0.3 * edge, 0.42),
+        (2.918, 0.04 + 0.24 * edge, 0.36),
+        (3.5, 0.03 + 0.17 * edge, 0.28),
+        (3.6, 0.1, 0.25),
+        (4.23, 0.02 + 0.13 * edge, 0.2),
+    ] {
+        s.mode(hz * ratio, level * amp, decay * time, 0.0)
+    }
+}
+
+// The tension that a stroke adds to every partial of a skin.
+pub fn Strike.flex(mut s: Strike, depth: f32, seconds: f32) needs { Math } {
+    s.flex.add(depth * s.supple(), seconds)
+}
+
+// Cymbals and sheets: a dense, inharmonic crowd that belongs to the
+// object, not to the stroke, so `metal` fixes its tuning. The top fades
+// before the bottom.
+pub fn Strike.plate(
+    mut s: Strike,
+    metal: u32,
+    count: u32,
+    range: (f32, f32),
+    level: f32,
+    decay: (f32, f32),
+    slope: f32,
+) needs { Math } {
+    let cast = Noise { state: metal.wrapping_mul(0x9E37_79B9) | 1 }
+    for _ in 0..4u64 {
+        cast.next()
+    }
+    s.floor = 1800.0
+    for i in 0..count {
+        let x = (i.to_f32() + 0.5 + 0.46 * cast.next()) / count.to_f32()
+        let hz = range.0 * Math.pow((range.1 / range.0), x)
+        let amp = level * (0.65 + 0.35 * cast.next()) * Math.pow((hz / 3000.0), slope)
+        let time = decay.0 * Math.pow((decay.1 / decay.0), x) * (1.0 + 0.25 * cast.next())
+        let (pan, phase) = (0.55 * cast.next(), s.random.next())
+        s.partial(hz, amp, time, pan, phase)
+    }
+}
+
+priv fn Strike.supple(s: Strike) -> f32 {
+    (0.6 + 0.8 * s.motion) * (0.55 + 0.5 * s.v) * (0.75 + 0.5 * s.touch)
+}
+
+// A skin or an oscillator reduced to its fundamental.
+pub fn Strike.drum(mut s: Strike, hz: f32, level: f32, time: f32) {
+    let decay = s.lasting(time)
+    let head = Head {
+        hz: hz * s.tuning,
+        level,
+        decay,
+        supple: s.supple(),
+    }
+    s.head += 1
+    s.heads[s.head - 1] = head
+}
+
+// Noise at the given RMS level, whatever its colour and the sample rate.
+pub fn Strike.hiss(mut s: Strike, color: Color, level: f32, decay: f32) needs { Math } {
+    let at = s.lane
+    s.lane += 1
+    let tone = Math.pow(2.0, s.touch - 0.5) * (1.0 + 0.06 * s.loose * s.random.next())
+    let (hz, q, width) = match color {
+        .Low(hz, q) => (hz, q, hz * 1.1),
+        .Band(hz, q) => (hz, q, 1.57 * hz / q),
+        .High(hz, q) => (hz, q, (20000.0 - hz).max(2500.0)),
+    }
+    s.filters[at] = Filter.new(hz * tone, q, s.rate)
+    match color {
+        .Low(_, _) => { s.lows[at] = 1.0 }
+        .Band(_, _) => { s.bands[at] = 1.0 / q }
+        .High(_, _) => { s.highs[at] = 1.0 }
+    }
+    s.gains[at] = (1.5 * s.rate / width.min(s.rate / 2.0)).sqrt()
+        * (0.72 + 0.56 * s.touch)
+        * (1.0 + 0.16 * s.loose * s.random.next())
+    s.event(0.0, at, level * s.gains[at], decay)
+}
+
+priv fn Strike.event(mut s: Strike, at: f32, lane: u64, level: f32, time: f32) {
+    let decay = if level > 0.0 {
+        s.lasting(time)
+    } else {
+        time
+    }
+    s.longest = s.longest.max(at * 0.2)
+    let slot = s.event
+    while slot > 0 && s.events[slot - 1].at > at {
+        s.events[slot] = s.events[slot - 1]
+        slot -= 1
+    }
+    s.events[slot] = Hit {
+        at,
+        lane,
+        level,
+        decay,
+    }
+    s.event += 1
+}
+
+// Up to eight squares with their levels, free running as in a circuit.
+pub fn Strike.squares(mut s: Strike, tones: [(f32, f32)]) {
+    let (phase, speed, volume) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    for i in 0..tones.len() {
+        let (hz, level) = tones[i]
+        let hz = hz * s.tuning * (1.0 + 0.004 * s.loose * s.random.next())
+        phase[i] = 0.5 + 0.49 * s.random.next()
+        speed[i] = hz / s.rate
+        volume[i] = level
+    }
+    s.phases = [load4(phase, 0), load4(phase, 4)]
+    s.speeds = [load4(speed, 0), load4(speed, 4)]
+    s.volumes = [load4(volume, 0), load4(volume, 4)]
+}
+
+pub fn Strike.ringing(mut s: Strike, tones: [(f32, f32)]) {
+    s.squares(tones)
+    s.ring = true
+}
+
+pub fn Strike.saw(mut s: Strike, hz: f32) {
+    s.squares([(hz, 1.0)])
+    s.sawtooth = true
+}
+
+pub fn Strike.slide(mut s: Strike, depth: f32, seconds: f32) needs { Math } {
+    s.pitch.add(depth * s.supple(), seconds)
+}
+
+// The steps, the rate and the output filter of an old sampler.
+pub fn Strike.sampler(mut s: Strike, bits: f32, rate: f32) needs { Math } {
+    s.crush = Math.exp2((1.0 - bits))
+    s.hold = rate / s.rate
+}
+
+pub fn Strike.lid(mut s: Strike, cutoff: f32) needs { Math } {
+    let hz = cutoff * Math.pow(2.0, s.touch - 0.5)
+    s.lid = .Some(Lowpass.new(Filter.new(hz, 0.707, s.rate)))
+}
+
+// Close the recipe and skip the time already played. The tail outlives
+// the slowest component, since most hits are much shorter than their ring.
+pub fn Strike.close(mut s: Strike) -> (Strike, f32) needs { Math } {
+    let tail = (s.longest * 9.0).clamp(0.09, 4.6)
+    s.modes.arrange()
+    // The voice envelope speeds the decay up after the gate. 80 dB below
+    // the stroke there is nothing left to compute.
+    let slow = s.longest * s.stretch
+    let release = 1.0 / (1.0 / slow + 1.0 / (0.154 * tail * s.length))
+    let end = (9.2 * slow).min(s.gate + 9.2 * release)
+    let late = 0.0f32
+    for e in s.events { late = late.max(e.at) }
+    s.left = ((end + late) * s.rate).to_u32()
+    s.flex.start(s.rate, s.elapsed)
+    for i in 0..s.head {
+        let head = s.heads[i]
+        let gained = head.bend.start(s.rate, s.elapsed)
+        head.phase = (head.hz * (s.elapsed + gained)).fract()
+        head.level *= Math.exp((-s.elapsed / head.decay))
+        head.pole = pole(head.decay, s.rate)
+        s.heads[i] = head
+    }
+    s.pitch.start(s.rate, s.elapsed)
+    s.banks = [Bank.new(s.filters), Bank.new(s.filters)]
+    for i in 0..NOISE_LANES {
+        s.timer[i] = s.interval[i] * 0.3 * (1.0 + s.random.next())
+    }
+    s.clock = (s.elapsed * s.rate).to_u32()
+    s.due = 0
+    s.event = 0
+    let last = [(0.0f32, 1.0f32); 4]
+    for event in s.events {
+        if event.decay == 0.0 || event.at > s.elapsed {
+            break
+        }
+        let (at, decay) = last[event.lane]
+        let env = s.env[event.lane]
+        s.env[event.lane] = env * Math.exp((-(event.at - at) / decay)) + event.level
+        last[event.lane] = (event.at, event.decay)
+        s.poles[event.lane] = pole(event.decay, s.rate)
+        s.event += 1
+    }
+    for i in 0..NOISE_LANES {
+        let (at, decay) = last[i]
+        s.env[i] *= Math.exp((-(s.elapsed - at) / decay))
+    }
+    if s.elapsed > 0.0 {
+        s.smooth = load4(s.env, 0)
+    }
+    s.schedule()
+    (s, tail)
+}
+
+priv fn Strike.schedule(mut s: Strike) {
+    s.due = if s.event < s.events.len() && s.events[s.event].decay > 0.0 {
+        (s.events[s.event].at * s.rate).to_u32()
+    } else { 4294967295 }
+}
+
+priv fn active(values: [f32; 4]) -> bool {
+    values[0] > 0.0 || values[1] > 0.0 || values[2] > 0.0 || values[3] > 0.0
+}
+
+pub fn Strike.render(mut s: Strike, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    if s.left == 0 {
+        left = [0.0; 32]
+        right = [0.0; 32]
+        return
+    }
+    s.left = s.left.saturating_sub(CHUNK.to_u32())
+    if s.flex.settled() {
+        s.modes.render(mut left, mut right)
+    } else {
+        let bend = [0.0f32; 32]
+        for x in mut bend { x = s.flex.next() }
+        s.modes.render_bent(bend, mut left, mut right)
+    }
+    for i in 0..s.head {
+        if s.heads[i].level > INAUDIBLE { strike_head(mut s.heads[i], s.rate, mut left, mut right) }
+    }
+    let sounding = sums(s.smooth, s.smooth).0
+    for v in s.env { sounding += v }
+    if s.due < 4294967295 || sounding > HUSH { s.noises(mut left, mut right) }
+    if s.drive > 0.0 {
+        for i in 0..CHUNK {
+            left[i] = saturate(left[i] * s.drive)
+            right[i] = saturate(right[i] * s.drive)
+        }
+    }
+    if s.hold > 0.0 {
+        for i in 0..CHUNK {
+            s.beat += s.hold
+            if s.beat >= 1.0 {
+                s.beat -= s.beat.floor()
+                s.held = (left[i], right[i])
+            }
+            left[i] = (s.held.0 / s.crush).round() * s.crush
+            right[i] = (s.held.1 / s.crush).round() * s.crush
+        }
+    }
+    if s.lid is .Some(filter) {
+        let lid = filter
+        lid.render(mut left, mut right)
+        s.lid = .Some(lid)
+    }
+    if s.pan != 0.0 {
+        for i in 0..CHUNK {
+            left[i] *= 1.0 - s.pan
+            right[i] *= 1.0 + s.pan
+        }
+    }
+}
+
+// Render the four noise bands together. Envelopes only stop at a scheduled
+// contact, which may fall between two samples of the same host block.
+priv fn Strike.noises(mut s: Strike, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    let rise = quad(s.rise)
+    let metal = quad(s.metal)
+    let width = quad(s.width)
+    let lows = quad(s.lows)
+    let bands = quad(s.bands)
+    let highs = quad(s.highs)
+    let contact = quad(s.contact)
+    let noise = quad(s.noise)
+    let circuit = active(s.metal)
+    let grainy = active(s.interval)
+    let wide = active(s.width)
+    let env = quad(s.env)
+    let poles = quad(s.poles)
+    for i in 0..CHUNK {
+        while s.clock >= s.due {
+            let event = s.events[s.event]
+            s.env = lanes(env)
+            s.env[event.lane] += event.level
+            s.poles[event.lane] = pole(event.decay, s.rate)
+            env = quad(s.env)
+            poles = quad(s.poles)
+            s.event += 1
+            s.schedule()
+        }
+        s.clock += 1
+        s.smooth = s.smooth + rise * (env - s.smooth)
+        env = env * poles
+        let push = s.smooth
+        if grainy {
+            s.touch_down()
+            let touching = quad(s.touching)
+            push = push * touching
+            s.touching = lanes(touching * contact)
+        }
+        let mid = s.hail(0) * noise
+        let side = if wide { s.hail(1) * noise } else { splat(0.0) }
+        if circuit {
+            let (sum, diff) = s.cluster()
+            mid = mid + splat(sum) * metal
+            side = side + splat(diff) * metal
+        }
+        let (lo, band, hi) = s.banks[0].tick(mid * push)
+        mid = lo * lows + band * bands + hi * highs
+        if wide {
+            let (a, b, c) = s.banks[1].tick(side * push)
+            side = (a * lows + b * bands + c * highs) * width
+            let (center, spread) = sums(mid, side)
+            left[i] += center - spread
+            right[i] += center + spread
+        } else {
+            let sum = sums(mid, mid).0
+            left[i] += sum
+            right[i] += sum
+        }
+    }
+    s.env = lanes(env)
+}
+
+priv fn noise_pair(mut random: Noise) -> (f32, f32) {
+    let _ = random.next()
+    let a = random.state.to_i16()
+    let b = (random.state >> 16).to_i16()
+    (a.to_f32() / 32768.0, b.to_f32() / 32768.0)
+}
+
+priv fn Strike.hail(mut s: Strike, side: u64) -> simd<f32, 4> {
+    let (a, b) = noise_pair(mut s.random)
+    let (c, d) = noise_pair(mut s.random)
+    let white = quad([a, b, c, d])
+    s.airs[side] = s.airs[side] + s.air * (white - s.airs[side])
+    s.airs[side]
+}
+
+priv fn Strike.touch_down(mut s: Strike) {
+    for i in 0..NOISE_LANES {
+        if s.interval[i] > 0.0 {
+            s.timer[i] -= 1.0
+            if s.timer[i] <= 0.0 {
+                s.timer[i] += s.interval[i] * (1.0 + s.scatter[i] * s.random.next())
+                let force = 1.0 + 0.6 * s.scatter[i] * s.random.next()
+                s.touching[i] = (s.touching[i] + force).min(1.8)
+            }
+        }
+    }
+}
+
+// Two groups of four oscillators, with alternate phases inverted for side.
+priv fn Strike.cluster(mut s: Strike) -> (f32, f32) {
+    let bend = splat(1.0 + s.pitch.next())
+    let out = [splat(0.0); 2]
+    for i in 0..2u64 {
+        let speed = s.speeds[i] * bend
+        let phase = step4(mut s.phases[i], speed)
+        speed = std.simd.f32x4.max(speed, splat(0.000001))
+        let wave = splat(0.0) - saws(phase, speed)
+        if !s.sawtooth {
+            let half = phase + splat(0.5)
+            wave = wave + saws(half - floor4(half), speed)
+        }
+        out[i] = wave * s.volumes[i]
+    }
+    let signs = quad([1.0, -1.0, 1.0, -1.0])
+    if s.ring {
+        let (a, b) = sums(out[0], out[1])
+        let (l, r) = sums(out[0] * signs, out[1] * signs)
+        (a * b, l * r)
+    } else {
+        sums(out[0] + out[1], (out[0] + out[1]) * signs)
+    }
+}
+
+priv fn strike_head(mut head: Head, rate: f32, mut left: [f32; 32], mut right: [f32; 32]) {
+    let delta = head.hz / rate
+    let crest = 1.0 / saturate(head.grit.max(0.001))
+    for i in 0..CHUNK {
+        let x = sine(step(mut head.phase, delta * (1.0 + head.bend.next())))
+        if head.grit > 0.0 { x = saturate(x * head.grit) * crest }
+        x *= head.level
+        head.level *= head.pole
+        left[i] += x
+        right[i] += x
+    }
+}

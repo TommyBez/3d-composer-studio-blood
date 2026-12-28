@@ -1,0 +1,79 @@
+namespace orbita
+
+priv const NEUTRAL: Point = Point { cents: 0, pressure: 100 }
+
+// Upsample to a multiple of the original spacing so every original point
+// survives when the user draws on the other lane.
+priv fn expanded(path: [Point]) -> Vec<Point> {
+    if path.len() < 2 { return [NEUTRAL for _ in 0..48u64] }
+    if path.len() >= 32 { return [p for p in path] }
+    let intervals = (path.len() - 1) * (63 / (path.len() - 1))
+    let points: Vec<Point> = []
+    for i in 0..=intervals {
+        let x = (i * (path.len() - 1)).to_f64() / intervals.to_f64()
+        let j = x.to_u64()
+        let a = path[j]
+        let b = path[std.num.min(j + 1, path.len() - 1)]
+        let f = x - j.to_f64()
+        points.push(Point {
+            cents: (a.cents.to_f64() + f * (b.cents.to_f64() - a.cents.to_f64())).round().to_i16()
+            pressure: (a.pressure.to_f64() + f * (b.pressure.to_f64() - a.pressure.to_f64())).round().to_i16()
+        })
+    }
+    points
+}
+
+priv fn set_point(mut p: Point, pressure: bool, value: f64) {
+    if pressure { p.pressure = value.clamp(0.0, 140.0).round().to_i16() }
+    else { p.cents = value.clamp(-200.0, 200.0).round().to_i16() }
+}
+
+priv fn shape_curve(mut points: [Point], shape: str, pressure: bool, duration: f64) fails { ScoreError } {
+    if points.len() < 2 || points.len() > 64 || !duration.is_finite() { fail .Invalid }
+    let cycles = (duration * 5.45).round().clamp(1.0, (points.len().to_f64() / 5.0).max(1.0))
+    for i in 0..points.len() {
+        let t = i.to_f64() / (points.len() - 1).to_f64()
+        let y = match shape {
+            "vibrato" => 22.0 * (t * 3.5).min(1.0).min((1.0 - t) * 9.0) * (std.f64.TAU * t * cycles).sin()
+            "slide" => {
+                let ramp = (1.0 - t * 3.6).max(0.0)
+                -112.0 * ramp * ramp
+            }
+            "crescendo" => 55.0 + 72.0 * t
+            "swell" => 56.0 + 67.0 * (std.f64.PI * t).sin()
+            "flat" => if pressure { 100.0 } else { 0.0 }
+            _ => fail .Invalid
+        }
+        set_point(mut points[i], pressure, y)
+    }
+}
+
+priv fn articulate(mut note: Note, shape: str, bpm: f64) fails { ScoreError } {
+    if shape == "flat" {
+        note.expression = .None
+        return
+    }
+    let points = match note.expression {
+        .Some(path) => expanded(path)
+        .None => expanded([])
+    }
+    shape_curve(mut points.view_of_mut(), shape, shape == "swell" || shape == "crescendo", note.length * 60.0 / bpm)?
+    let active = false
+    for p in points { if p != NEUTRAL { active = true } }
+    note.expression = if active { .Some(move points) } else { .None }
+}
+
+pub fn draw(mut points: [Point], pressure: bool, x1: f64, y1: f64, x2: f64, y2: f64) {
+    if points.len() < 2 || !x1.is_finite() || !x2.is_finite() || !y1.is_finite() || !y2.is_finite() { return }
+    let span = (points.len() - 1).to_f64()
+    let a = (x1.clamp(0.0, 1.0) * span).round().to_u64()
+    let b = (x2.clamp(0.0, 1.0) * span).round().to_u64()
+    if a == b {
+        set_point(mut points[b], pressure, y2)
+        return
+    }
+    for i in std.num.min(a, b)..=std.num.max(a, b) {
+        let ratio = (i.to_f64() - a.to_f64()) / (b.to_f64() - a.to_f64())
+        set_point(mut points[i], pressure, y1 * (1.0 - ratio) + y2 * ratio)
+    }
+}

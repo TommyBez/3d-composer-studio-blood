@@ -1,0 +1,189 @@
+namespace orbita
+
+@repr(C) @derive(Copy)
+priv struct Timecode {
+    value: i64 = 0, scale: i32 = 1, flags: u32 = 1, epoch: i64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct AudioDescription {
+    rate: f64, format: u32, flags: u32
+    packet_size: u32, packet_frames: u32, frame_size: u32, channels: u32, bits: u32, reserved: u32
+}
+
+priv extern service Input {
+    @c_symbol("AVMediaTypeAudio") fn audio_type() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVCaptureDeviceTypeMicrophone") fn microphone() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVCaptureDeviceTypeExternal") fn external() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVFormatIDKey") fn format() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVSampleRateKey") fn rate() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVNumberOfChannelsKey") fn channels() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVLinearPCMBitDepthKey") fn bits() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVLinearPCMIsFloatKey") fn floats() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVLinearPCMIsBigEndianKey") fn endian() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVLinearPCMIsNonInterleaved") fn planar() -> std.ffi.Ptr<Obj>
+    @c_symbol("orb_audio_input") fn callback() -> std.ffi.CFn<fn(Obj, u64, Obj, Obj, Obj) -> ()>
+    @indirect fn devices(fp: u64, obj: Obj, sel: u64, types: Obj, media: Obj, position: i64) -> Obj
+    @objc_block("once") fn reply(handler: bool -> ()) -> objc.OnceBlock<fn(bool) -> ()>
+    @indirect fn access(fp: u64, obj: Obj, sel: u64, media: Obj, block: objc.OnceBlock<fn(bool) -> ()>)
+    fn description(sample: Obj) -> Obj = "CMSampleBufferGetFormatDescription"
+    fn stream(description: Obj) -> u64 = "CMAudioFormatDescriptionGetStreamBasicDescription"
+    fn buffer(sample: Obj) -> Obj = "CMSampleBufferGetDataBuffer"
+    fn size(data: Obj) -> u64 = "CMBlockBufferGetDataLength"
+    fn copy(data: Obj, offset: u64, length: u64, dest: u64) -> i32 = "CMBlockBufferCopyDataBytes"
+    fn time(sample: Obj) -> Timecode = "CMSampleBufferGetPresentationTimeStamp"
+    fn host_clock() -> Obj = "CMClockGetHostTimeClock"
+    fn convert(move stamp: Timecode, clock: Obj, destination: Obj) -> Timecode = "CMSyncConvertTime"
+    fn seconds(move stamp: Timecode) -> f64 = "CMTimeGetSeconds"
+    fn serial(label: std.ffi.CStr, attributes: u64) -> Obj = "dispatch_queue_create"
+    fn release(queue: Obj) = "dispatch_release"
+}
+
+priv fn available_inputs() -> Obj needs { Mac, Input, std.Unsafe } {
+    let a = cls(c"AVCaptureDeviceDiscoverySession")
+    let s = sel(c"discoverySessionWithDeviceTypes:mediaType:position:")
+    let sources = objects([Input.microphone().read(), Input.external().read()])
+    Input.devices(imp(a, s), a, s, sources, Input.audio_type().read(), 0).get(c"devices")
+}
+
+priv fn input_settings() -> Obj needs { Mac, Input, std.Unsafe } {
+    let settings = dict()
+    let set = c"setObject:forKey:"
+    settings.put2(set, number(0x6c70636d), Input.format().read())
+    settings.put2(set, decimal(RATE), Input.rate().read())
+    settings.put2(set, number(1), Input.channels().read())
+    settings.put2(set, number(32), Input.bits().read())
+    settings.put2(set, number(1), Input.floats().read())
+    settings.put2(set, number(0), Input.endian().read())
+    settings.put2(set, number(0), Input.planar().read())
+    settings
+}
+
+priv fn authorize_input(inbox: Obj, token: u64) needs { Mac, Input, objc.BlockRuntime, std.Unsafe } {
+    let queue = inbox.keep()
+    let handler = Input.reply() { granted =>
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer queue.drop()
+        let event = notice("permission", token)
+        if !granted { event.set("error", ns("Allow microphone access in System Settings › Privacy & Security › Microphone.")) }
+        enqueue(queue, event)
+    }
+    defer objc.once_block_release(move handler)
+    let device = cls(c"AVCaptureDevice")
+    let sel_access = sel(c"requestAccessForMediaType:completionHandler:")
+    Input.access(imp(device, sel_access), device, sel_access, Input.audio_type().read(), handler)
+}
+
+priv fn capture_event(receiver: Obj, sample: Obj) -> Obj needs { Mac, Input, std.Unsafe } fails { Problem } {
+    let description = Input.description(sample)
+    let stream = if description.nil() { 0u64 } else { Input.stream(description) }
+    if stream == 0 { fail .Notice("Missing microphone format.") }
+    let spec = std.ffi.Ptr.from_raw<AudioDescription>(stream).read()
+    let source = Input.buffer(sample)
+    if source.nil() || spec.rate != RATE || spec.channels != 1 || spec.bits != 32 || (spec.flags & 1) == 0 ||
+        spec.format != 0x6c70636d || (spec.flags & 2) != 0 {
+        fail .Notice("The microphone did not supply 48 kHz mono audio. Try another input.")
+    }
+    let bytes = Input.size(source)
+    if bytes == 0 || bytes % 4 != 0 || bytes > 192000 { return Obj {} }
+    let data = cls(c"NSMutableData").indexed(c"dataWithLength:", bytes)
+    if Input.copy(source, 0, bytes, data.word(c"mutableBytes")) != 0 { fail .Notice("Audio input was interrupted.") }
+    let event = notice("microphone", receiver.attached(c"token").as_int())
+    event.set("pcm", data)
+    let clock = receiver.attached(c"capture").get(c"synchronizationClock")
+    if !clock.nil() {
+        let stamp = Input.convert(Input.time(sample), clock, Input.host_clock())
+        if (stamp.flags & 29) == 1 && stamp.scale != 0 { event.set("host", decimal(Input.seconds(stamp))) }
+    }
+    event
+}
+
+priv fn report_input(receiver: Obj, message: str) needs { Mac } {
+    let event = notice("microphone", receiver.attached(c"token").as_int())
+    event.set("error", ns(message))
+    enqueue(receiver.attached(c"inbox"), event)
+}
+
+@c_fn("orb_audio_input")
+priv fn receive_audio(receiver: Obj, selector: u64, output: Obj, sample: Obj, connection: Obj) {
+    provide { std.Unsafe } { provide { Mac, Input } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        match try capture_event(receiver, sample) {
+            .Ok(event) => if !event.nil() { enqueue(receiver.attached(c"inbox"), event) }
+            .Err(e) => report_input(receiver, explanation(e))
+        }
+    } }
+}
+
+// Configuration, teardown and sample delivery all use the same serial
+// queue. A late permission decision or packet is discarded by its token.
+priv fn configure_input(receiver: Obj, queue: Obj, id: Obj) needs { Mac, Input, std.Unsafe } fails { Problem } {
+    let source = cls(c"AVCaptureDevice")
+    let device = if id.word(c"length") == 0 { source.one(c"defaultDeviceWithMediaType:", Input.audio_type().read()) }
+        else { source.one(c"deviceWithUniqueID:", id) }
+    if device.nil() { fail .Notice("Choose an available microphone in Settings.") }
+    let input = cls(c"AVCaptureDeviceInput").two(c"deviceInputWithDevice:error:", device, Obj {})
+    let capture = make(c"AVCaptureSession")
+    receiver.attach(c"capture", capture)
+    if input.nil() || !capture.query(c"canAddInput:", input) { fail .Notice("Cannot access the microphone.") }
+    capture.put(c"addInput:", input)
+    let output = make(c"AVCaptureAudioDataOutput")
+    if !capture.query(c"canAddOutput:", output) { fail .Notice("Cannot open the audio capture stream.") }
+    capture.put(c"addOutput:", output)
+    output.put(c"setAudioSettings:", input_settings())
+    output.put2(c"setSampleBufferDelegate:queue:", receiver, queue)
+    capture.send(c"startRunning")
+    if !capture.flag(c"isRunning") { fail .Notice("The microphone could not start.") }
+}
+
+priv fn input_receiver(inbox: Obj, token: u64) -> Obj needs { Mac, Input } {
+    if cls(c"OrbitaAudioReceiver").nil() {
+        let delegate = Mac.alloc_class(cls(c"NSObject"), c"OrbitaAudioReceiver", 0)
+        install(delegate, c"captureOutput:didOutputSampleBuffer:fromConnection:", Input.callback().raw(), c"v@:@@@")
+        Mac.register(delegate)
+    }
+    let receiver = make(c"OrbitaAudioReceiver")
+    receiver.attach(c"inbox", inbox)
+    receiver.attach(c"token", number(token))
+    receiver
+}
+
+priv fn open_input(inbox: Obj, token: u64, input: str) -> Obj needs { Mac, Input, Workers, objc.BlockRuntime, std.Unsafe } {
+    let receiver = input_receiver(inbox, token)
+    let queue = Input.serial(c"studio.orbita.blood.capture", 0)
+    receiver.attach(c"queue", queue)
+    Input.release(queue)
+    let id = ns(input).keep()
+    let owner = receiver.keep()
+    let work = Workers.task() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer owner.drop()
+        defer id.drop()
+        if (try configure_input(owner, queue, id)) is .Err(e) { report_input(owner, explanation(e)) }
+    }
+    defer objc.once_block_release(move work)
+    Workers.submit(queue, work)
+    receiver
+}
+
+priv fn close_input(receiver: Obj) needs { Mac, Workers, objc.BlockRuntime } {
+    if receiver.nil() { return }
+    let owner = receiver.keep()
+    let work = Workers.task() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer owner.drop()
+        let capture = owner.attached(c"capture")
+        let outputs = capture.get(c"outputs")
+        for i in 0..outputs.count() {
+            outputs.at(i).put2(c"setSampleBufferDelegate:queue:", Obj {}, Obj {})
+        }
+        if capture.flag(c"isRunning") { capture.send(c"stopRunning") }
+        owner.attach(c"capture", Obj {})
+    }
+    defer objc.once_block_release(move work)
+    Workers.submit(receiver.attached(c"queue"), work)
+}

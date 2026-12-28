@@ -1,0 +1,25 @@
+namespace orbita
+
+test "numbered bars and copies resolve against their own chords" {
+    let words: Vec<str> = ["1|", "0:*:5@87", "6:D4:2@66", "2=1", "3-4=1-2"]
+    let chords: Vec<str> = ["Dm7", "G13", "Dm7", "A7b9"]
+    let part = notation(words, chords, 3.5, true, false)?
+    assert part.len() == 23
+    assert part[part.len() - 1].at == 12.0
+    assert part[part.len() - 1].pitch == 62
+    let bass = notation(["0:R:3@92"], ["C", "F/A", "C/E"], 4.0, true, false)?
+    assert bass[0].pitch == 36
+    assert bass[1].pitch == 33
+    assert bass[2].pitch == 28
+}
+
+test "add is a single pass and only kits can omit gates" {
+    let drums = notation(["0:36+42@100"], ["C", "C"], 4.0, false, true)?
+    assert drums.len() == 2
+    assert drums[1].length == 0.25
+    assert (try notation(["0:36@100"], ["C"], 4.0, true, false)).is_err()
+    assert (try notation(["0:C4@100"], ["C"], 4.0, true, true)).is_err()
+    assert (try notation(["16:36@100"], ["C"], 4.0, true, true)).is_err()
+    assert (try notation(["0:36@0"], ["C"], 4.0, true, true)).is_err()
+    assert (try notation(["2-3=1-2"], ["C", "C", "C"], 4.0, true, true)).is_err()
+}

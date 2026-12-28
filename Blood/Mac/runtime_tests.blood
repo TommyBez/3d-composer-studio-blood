@@ -1,0 +1,47 @@
+namespace orbita
+
+test "Foundation strings, bytes, dictionaries and retained references cross native pools" {
+    provide { std.Unsafe } { provide { Mac } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let object = Obj {}
+        let pool = Mac.pool()
+        let dictionary = dict()
+        let data = [1u8, 0, 3, 5]
+        dictionary.set("a", ns("È la 4ª battuta – 🎼"))
+        dictionary.set("b", data_ref(data))
+        let list = objects([number(47), decimal(1.25)])
+        dictionary.set("c", list)
+        object.replace(dictionary)
+        Mac.pop(pool)
+        assert object.item("a").text() == "È la 4ª battuta – 🎼"
+        assert object.item("b").bytes() == data
+        assert object.item("c").at(1).double(c"doubleValue") == 1.25
+        assert object.item("c").at(0).word(c"unsignedIntegerValue") == 47
+        assert object.item("c").at(2).nil()
+        assert uuid().len() == 36
+        assert file_url("/tmp").child("brano 01.orbita").path().ends_with("/brano 01.orbita")
+        object.clear()
+        assert object.nil()
+    }
+} }
+
+test "macOS credential identity and isolated network requests require no account or network" {
+    provide { std.Unsafe } {
+        provide { Mac, Vault, Network } {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let keychain = key_record()
+            assert keychain.count() == 3
+            assert keychain.one(c"objectForKey:", Vault.service_name().read()).text() == KEY_SERVICE
+            assert keychain.one(c"objectForKey:", Vault.account().read()).text() == KEY_NAME
+            let request = message_request("isolated", "test-only", "some-session")
+            assert request.get(c"URL").get(c"absoluteString").text() == "https://ai-gateway.vercel.sh/v1/messages"
+            assert request.one(c"valueForHTTPHeaderField:", ns("Authorization")).text() == "Bearer test-only"
+            assert request.one(c"valueForHTTPHeaderField:", ns("x-session-affinity")).text() == "some-session"
+            assert request.get(c"HTTPMethod").text() == "POST"
+            let bytes = request.get(c"HTTPBody").bytes()
+            assert (std.text.from_utf8_slice(bytes) ?? "") == "isolated"
+        }
+    }
+}

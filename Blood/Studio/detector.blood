@@ -1,0 +1,40 @@
+namespace orbita
+
+priv const BAD_MODEL: str = "The application is missing the local voice models."
+priv const BAD_PITCH: str = "The pitch detector could not analyze this recording."
+priv const BAD_ACTIVITY: str = "The speech detector returned an incomplete result."
+
+// One recurrent state per microphone. A new listening session cannot
+// inherit the preceding session's hidden state, PCM or resampler history.
+priv struct Detector {
+    model: Option<neural.Silero> = .None
+    memory: neural.State = neural.state()
+    pending: Vec<f32> = []
+    past: Vec<f32> = []
+    taps: Vec<f32> = []
+}
+
+priv fn new_detector(folder: Obj) -> Detector needs { Mac, MacMath } fails { Problem } {
+    let weights = contents(folder.child("Silero.f32")).bytes()
+    let .Ok(model) = try neural.silero(weights) else { fail .Notice(BAD_MODEL) }
+    Detector { model: .Some(move model), past: history(), taps: voice_filter() }
+}
+
+priv struct SpeechFrame { pcm: Vec<f32>, probability: f32 }
+
+priv fn detect_speech(mut d: Detector, block: [f32]) -> Vec<SpeechFrame> fails { Problem } {
+    let .Some(model) = d.model else { fail .Notice(BAD_MODEL) }
+    d.pending.reserve(block.len())
+    for x in block { d.pending.push(x) }
+    let packets: Vec<SpeechFrame> = []
+    let offset = 0u64
+    while d.pending.len() >= offset + VAD_FRAME {
+        let samples = d.pending.slice(offset, offset + VAD_FRAME)
+        let values = decimated(samples, d.taps, mut d.past)
+        let p = neural.probability(model,mut d.memory,values) ?? fail .Notice(BAD_ACTIVITY)
+        packets.push(SpeechFrame { pcm: move samples, probability: p })
+        offset += VAD_FRAME
+    }
+    if offset > 0 { d.pending = d.pending.slice(offset, d.pending.len()) }
+    packets
+}

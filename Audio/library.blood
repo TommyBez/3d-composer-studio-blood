@@ -1,0 +1,116 @@
+namespace audio
+
+// One immutable set of samples for all devices. A slot can only be loaded
+// while the host still owns the sole reference to the library.
+@repr(C) @derive(Copy)
+pub struct Zone {
+    pub key: u32, pub velocity: u32
+    pub offset: u32, pub length: u32, pub loop_at: u32, pub cents: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct Samples {
+    zones: std.ffi.MutPtr<Zone>
+    count: u64
+    pcm: std.ffi.MutPtr<i16>
+    channels: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct Slot {
+    samples: std.ffi.MutPtr<Samples>
+    shares: bool
+}
+
+@repr(C) @derive(Copy)
+pub struct Library {
+    refs: Owners
+    slots: std.ffi.MutPtr<Slot>
+}
+
+priv fn empty_library() -> std.ffi.MutPtr<Library> needs { Heap, std.Unsafe } {
+    let slots = reserve<Slot>(SOUNDS.len())
+    owned(Library { refs: Owners.new(), slots })
+}
+
+priv fn drop_samples(handle: std.ffi.MutPtr<Samples>) needs { Heap, std.Unsafe } {
+    if handle.is_null() { return }
+    let data = handle.read()
+    dispose(data.pcm)
+    dispose(data.zones)
+    dispose(handle)
+}
+
+priv fn drop_library(handle: std.ffi.MutPtr<Library>) needs { Heap, Words, std.Unsafe } {
+    if handle.is_null() { return }
+    let bank = handle.read()
+    if bank.refs.last() {
+        for i in 0..SOUNDS.len() {
+            let slot = bank.slots.read_at(i)
+            if !slot.shares { drop_samples(slot.samples) }
+        }
+        dispose(bank.slots)
+        dispose(handle)
+    }
+}
+
+pub fn bank_create() -> std.ffi.MutPtr<Library> needs { Heap, std.Unsafe } { empty_library() }
+
+pub fn bank_free(handle: std.ffi.MutPtr<Library>) needs { Heap, Words, std.Unsafe } { drop_library(handle) }
+
+// The catalogue can route multiple patches to the same recording.
+// Validate the full set before populating slots. The first owns the PCM.
+pub fn bank_add(handle: std.ffi.MutPtr<Library>, sounds: [u32], data: InstrumentPCM,
+                zones: [Zone]) -> bool needs { Heap, Words, std.Unsafe } {
+    if handle.is_null() || (data.channels != 1 && data.channels != 2) ||
+       zones.is_empty() || zones.len() > 512 || sounds.is_empty() || sounds.len() > SOUNDS.len() { return false }
+    let stride = data.channels*2
+    let n = data.bytes.len()/stride
+    if n == 0 || n > 60000000 || data.bytes.len()%stride != 0 { return false }
+    let frames = n.to_u32()
+    let bank = handle.read()
+    if !bank.refs.unique() { return false }
+    for i in 0..sounds.len() {
+        let slot = sounds[i].to_u64()
+        if slot >= SOUNDS.len() || !bank.slots.read_at(slot).samples.is_null() { return false }
+        for j in 0..i { if sounds[j] == sounds[i] { return false } }
+    }
+    for z in zones {
+        if z.offset > frames || z.length > frames - z.offset || z.length < 8 || z.key > 127 ||
+            z.loop_at >= z.length - 4 || !z.cents.is_finite() { return false }
+    }
+    let regions = reserve<Zone>(zones.len())
+    for i in 0..zones.len() { regions.write_at(i, zones[i]) }
+    // Apple Silicon is little-endian. Keep the two channels together for
+    // adjacent reads by each sample voice. Only this allocation survives.
+    let pcm = reserve<i16>(n*data.channels)
+    let _ = Heap.bytes(pcm.raw(),data.bytes,data.bytes.len())
+    let entry = owned(Samples { zones: regions, count: zones.len(), pcm, channels: data.channels })
+    for i in 0..sounds.len() {
+        bank.slots.write_at(sounds[i].to_u64(), Slot { samples: entry, shares: i != 0 })
+    }
+    true
+}
+
+priv fn distance(a: u32, b: u32) -> u32 { if a >= b { a - b } else { b - a } }
+
+pub fn Samples.choose(data: Samples, pitch: u32, velocity: u32, seed: u32, fixed: bool) -> Option<Zone> needs { std.Unsafe } {
+    let best = 0xffffffffu32
+    let choice: Option<Zone> = .None
+    let matches = 0u32
+    for i in 0..data.count {
+        let zone = data.zones.read_at(i)
+        let gap = distance(zone.key, pitch)
+        if fixed && gap != 0 { continue }
+        let score = (gap * 256).saturating_add(distance(zone.velocity, velocity))
+        if score < best {
+            best = score
+            choice = .Some(zone)
+            matches = 1
+        } else if score == best {
+            matches += 1
+            if seed % matches == 0 { choice = .Some(zone) }
+        }
+    }
+    choice
+}

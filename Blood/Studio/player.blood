@@ -1,0 +1,108 @@
+namespace orbita
+
+priv struct Player {
+    device: std.ffi.MutPtr<audio.Device>
+    previous: std.ffi.MutPtr<audio.Song> = std.ffi.MutPtr.null<audio.Song>()
+    session: Score = Score {}
+    parts_revision: u64 = 0
+}
+
+priv fn open_player(bank: std.ffi.MutPtr<audio.Library>) -> Player
+    needs { audio.Math, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    let device = audio.device_create(bank)
+    if device.is_null() { fail .Notice("Could not start the audio engine.") }
+    Player { device }
+}
+
+priv fn close_player(mut player: Player) needs { audio.Heap, audio.Words, std.Unsafe } {
+    audio.score_free(player.previous)
+    audio.device_free(player.device)
+    player.previous = std.ffi.MutPtr.null<audio.Song>()
+    player.device = std.ffi.MutPtr.null<audio.Device>()
+}
+
+priv fn strip_settings(t: Track, patch: Instrument, audible: bool) -> audio.Strip needs { MacMath } {
+    let flags = if t.samples { 1u32 } else { 0u32 }
+    if patch.family == "Drum kits" { flags |= 2 }
+    if patch.family == "Basses" { flags |= 4 }
+    let trim = 1.0f64
+    if t.take is .Some(clip) { trim = MacMath.pow(10.0, (clip.trim ?? 0.0) / 20.0) }
+    audio.Strip {
+        identity: strip_identity(t.id), sound: patch.index.to_u32(), flags
+        level: if audible { (t.level * t.level * 1.25 * trim).to_f32() } else { 0.0f32 }
+        pan: t.pan.to_f32(), tone: t.tone.to_f32(), reverb: t.reverb.to_f32(), delay: t.delay.to_f32()
+        attack: t.attack.to_f32(), release: t.release.to_f32(), touch: t.touch.to_f32(), motion: t.motion.to_f32()
+        rotary: t.rotary.to_f32(), phaser: t.phaser.to_f32(), low: t.low.to_f32(), high: t.high.to_f32()
+        width: t.width.to_f32(), drive: t.drive.to_f32()
+    }
+}
+
+priv fn play_part(song: Score, t: Track, strip: audio.Strip, handle: std.ffi.MutPtr<audio.Song>,
+                  clip: Option<std.ffi.MutPtr<audio.Clip>>) -> bool needs { audio.Heap, audio.Words, std.Unsafe } {
+    let .Ok(order) = try playing_order(song, t, (strip.flags & 2) != 0) else { return false }
+    let events = Vec.with_capacity<audio.Event>(order.len())
+    let points: Vec<audio.Pressure> = []
+    for value in order {
+        let note = t.notes[value.index.to_u64()]
+        let start = points.len().to_u32()
+        if note.expression is .Some(path) {
+            for p in path { points.push(audio.Pressure { cents: p.cents, pressure: p.pressure }) }
+        }
+        events.push(audio.Event {
+            frame: value.frame, length: value.length, pitch: note.pitch.to_u32(), seed: value.seed
+            velocity: value.velocity, point_start: start, point_count: points.len().to_u32() - start
+        })
+    }
+    audio.score_append(handle, strip, events, points, clip)
+}
+
+// The writer publishes a whole plan, never half a set of mix changes.
+// Unchanged parts share their already sorted notes with the live renderer.
+priv fn update_player(mut player: Player, song: Score, catalog: [Instrument], clips: Obj)
+    needs { Mac, MacMath, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    publish_parts(mut player, song, catalog, clips, 0)?
+}
+
+// Revisions belong to the main document and increase even on undo or open.
+// Standalone renders pass zero and compare the actual tracks.
+priv fn publish_parts(mut player: Player, song: Score, catalog: [Instrument], clips: Obj, parts_revision: u64)
+    needs { Mac, MacMath, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    let info = audio.Timeline {
+        length: frame_count(song), numerator: song.meter.numerator.to_u32(), denominator: song.meter.denominator.to_u32()
+        bpm: song.bpm.to_f32(), master: song.master.to_f32(), duck: song.duck.to_f32()
+    }
+    let handle = audio.score_create(info)
+    if handle.is_null() { fail .Notice("Cannot prepare the transport.") }
+    let reusable = !player.previous.is_null() && same_timing(player.session, song)
+    let controls = reusable && parts_revision != 0 && parts_revision == player.parts_revision
+    let solo = has_solo(song)
+    for i in 0..song.tracks.len() {
+        let t = song.tracks[i]
+        let .Ok(patch) = try instrument(catalog, t.sound) else {
+            audio.score_free(handle)
+            fail .Notice(ASSET_ERROR)
+        }
+        let strip = strip_settings(t, patch, !t.mute && (!solo || t.solo))
+        let clip = raw_clip(clips.item(t.id))
+        if reusable && i < player.session.tracks.len() {
+            let old = player.session.tracks[i]
+            if old.id == t.id && old.sound == t.sound && (controls || old.notes == t.notes) &&
+                audio.score_reuse(handle, strip, player.previous, i.to_u32(), clip) { continue }
+        }
+        if !play_part(song, t, strip, handle, clip) {
+            audio.score_free(handle)
+            fail .Notice("Cannot play ${t.name}.")
+        }
+    }
+    audio.score_free(player.previous)
+    player.previous = audio.score_snapshot(handle)
+    if !controls { player.session = song.clone() }
+    player.parts_revision = parts_revision
+    audio.publish_score(player.device, handle)
+}
+
+priv fn play_key(player: Player, pitch: i64, velocity: i64, patch: Instrument, samples: bool)
+    needs { audio.Words, std.Unsafe } {
+    audio.key(player.device, patch.index.to_u32(), std.num.clamp(pitch, 0, 127).to_u32(),
+              std.num.clamp(velocity, 0, 127).to_u32(), samples)
+}

@@ -1,0 +1,109 @@
+namespace orbita
+
+priv fn file_kind(url: Obj) -> str needs { Mac } {
+    file_manager().two(c"attributesOfItemAtPath:error:",url.get(c"path"),Obj {}).item("NSFileType").text()
+}
+
+priv fn regular_asset(url: Obj) needs { Mac } fails { Problem } {
+    let attributes = file_manager().two(c"attributesOfItemAtPath:error:",url.get(c"path"),Obj {})
+    if attributes.item("NSFileType").text() != "NSFileTypeRegular" || attributes.item("NSFileSize").as_int() == 0 {
+        fail .Notice("Missing or unsafe file at ${url.path()}.")
+    }
+}
+
+priv fn names_in(folder: Obj) -> Vec<str> needs { Mac } fails { Problem } {
+    if file_kind(folder) != "NSFileTypeDirectory" { fail .Notice("Expected a folder at ${folder.path()}.") }
+    let entries = file_manager().two(c"contentsOfDirectoryAtPath:error:",folder.get(c"path"),Obj {})
+    if entries.nil() { fail .Notice("Cannot read ${folder.path()}.") }
+    let names = [entries.at(i).text() for i in 0..entries.count()]
+    names.sort()
+    names
+}
+
+priv fn stem_names(dir: Obj, expected: u64) -> Vec<str> needs { Mac } fails { Problem } {
+    let names = names_in(dir)?
+    names.retain { file => file.ends_with(".wav") }
+    if names.len() != expected || names.is_empty() || !names[names.len()-1].ends_with("Shared FX.wav") {
+        fail .Notice("Check the exported stems at ${dir.path()}.")
+    }
+    names
+}
+
+priv fn copy_example(src: Obj, stage: Obj, name: str, mut paths: Vec<str>) needs { Mac, Disk } fails { Problem } {
+    regular_asset(src)?
+    let m = file_manager()
+    let s = sel(c"copyItemAtURL:toURL:error:")
+    if !Disk.move_item(imp(m,s),m,s,src,stage.child(name),0) { fail .Notice("Cannot copy $name.") }
+    paths.push(name.clone())
+}
+
+priv fn checksum(url: Obj) -> str needs { Mac } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    regular_asset(url)?
+    let bytes = contents(url).bytes()
+    if bytes.is_empty() { fail .Notice("Cannot read ${url.path()}.") }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn move_folder(from: Obj, to: Obj) -> bool needs { Mac, Disk } {
+    let m = file_manager()
+    let s = sel(c"moveItemAtURL:toURL:error:")
+    Disk.move_item(imp(m,s),m,s,from,to,0)
+}
+
+// Save the previous edition even when it started as generated content.
+// Users can have changed their arrangements or added files to the folder.
+priv fn install_examples(stage: Obj, target: Obj) needs { Mac, Disk } fails { Problem } {
+    let exists = !file_kind(target).is_empty()
+    let previous = target.parent().child("Examples ${uuid()}")
+    if exists && (file_kind(target) != "NSFileTypeDirectory" || !move_folder(target,previous)) {
+        fail .Notice("Cannot preserve the previous examples at ${target.path()}.")
+    }
+    if !move_folder(stage,target) {
+        if exists && !move_folder(previous,target) { fail .Notice("Previous projects are safe in ${previous.path()}.") }
+        fail .Notice("Could not install the new examples.")
+    }
+    if exists { report("Previous examples retained in ${previous.path()}") }
+}
+
+priv fn package_examples(lab: Lab) needs { Engine, std.Unsafe } fails { Problem } {
+    let dist = file_url("dist")
+    folder_at(dist,true)?
+    let target = dist.child("Examples")
+    let stage = staging_file(target)
+    folder_at(stage,false)?
+    defer discard_stage(stage)
+    let titles = example_titles(lab.library)
+    let paths: Vec<str> = []
+    let variants = [0u64,4,5]
+    for i in 0..titles.len() {
+        let title = titles[i]
+        if safe_name(title) != title { fail .Notice("Unexpected example name.") }
+        for ext in ["orbita","mid","wav","mp4"] {
+            if i >= 3 && ext == "mp4" { continue }
+            let name = "$title.$ext"
+            copy_example(lab.out.child(name),stage,name,mut paths)?
+        }
+        if i >= 3 { continue }
+        let dir = lab.out.child("Stems-${variants[i]}")
+        let folder = "$title Stems"
+        folder_at(stage.child(folder),false)?
+        for name in stem_names(dir,if i == 2 { 10u64 } else { 9u64 })? {
+            copy_example(dir.child(name),stage,"$folder/$name",mut paths)?
+        }
+    }
+    let credits = "Benchmarks/Fixtures/README.md"
+    let guide = lab_text(file_url("docs/Examples.md"))?.replace("../$credits","Backlit%20credits.md")
+    write_file(stage.child("Examples.md"),guide,true)?
+    paths.push("Examples.md")
+    copy_example(file_url(credits),stage,"Backlit credits.md",mut paths)?
+    verify_examples(lab,stage)?
+    if paths.len() != 51 { fail .Notice("Incomplete example set.") }
+    paths.sort()
+    let hashes = ""
+    for path in paths { hashes.push("${checksum(stage.child(path))?}  $path\n") }
+    write_file(stage.child("SHA256SUMS"),hashes,true)?
+    install_examples(stage,target)?
+    report("Verified ${paths.len()} files for ${titles.len()} sessions in ${target.path()}.")
+}

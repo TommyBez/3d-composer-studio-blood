@@ -1,0 +1,115 @@
+namespace orbita
+
+priv fn scroll_panel(mut ui: Interface, point: XY, dy: f64) {
+    let key = match ui.panel.kind {
+        "guide" => "scrollGuide"
+        "harmony" => "scrollChords"
+        "instrument" | "library" => if category_area(ui.panel).contains(point) { "scrollGroups" } else { "scrollItems" }
+        _ => return
+    }
+    scroll_by(mut ui,key,dy)
+}
+
+priv fn zoom_stage(mut ui: Interface, x: f64, y: f64, magnification: f64) {
+    if magnification != 0.0 { ui.lens.zoom = (ui.lens.zoom*(1.0+magnification.to_f32())).clamp(0.5,2.0) }
+    else if x.abs() > y.abs() { ui.lens.roll += x.to_f32()*0.003 }
+    else { ui.lens.zoom = (ui.lens.zoom+y.to_f32()*0.003).clamp(0.5,2.0) }
+    ui.frame_due = true
+    if ui.panel.kind == "stageOptions" { invalidate(mut ui,TILE_PANEL) }
+}
+
+priv fn scroll_workspace(mut ui: Interface, mut st: Studio, p: XY, dx: f64, dy: f64, mag: f64, projection: bool) {
+    let l = ui.layout
+    if projection { zoom_stage(mut ui,dx,dy,mag); return }
+    if ui.drag.target.action.is_empty() {
+        ui.mouse = p
+        ui.scrolled = true
+    }
+    if !ui.panel.kind.is_empty() { scroll_panel(mut ui,p,-dy); return }
+    if l.stage.contains(p) { zoom_stage(mut ui,dx,dy,mag) }
+    else if l.list.contains(p) { scroll_by(mut ui,"scrollTracks",-dy) }
+    else if l.controls.contains(p) { scroll_by(mut ui,"scrollInspector",-dy) }
+    else if l.editor.contains(p) {
+        if st.book.workspace.tab == "mixer" {
+            let delta = if dx.abs() > dy.abs() { dx } else { dy }
+            scroll_by(mut ui,"scrollMixer",-delta)
+        } else if mag != 0.0 {
+            let zoom = st.book.workspace.zoom*(1.0+mag)
+            zoom_grid(mut ui,mut st.book,zoom)
+        } else { scroll_grid(mut ui,-dx,-dy) }
+    }
+}
+
+priv fn pointer_cursor(ui: Interface) needs { Mac } {
+    let item = ui.highlighted
+    let shape = match item.action {
+        "resizeEditor" | "tempo" => c"resizeUpDownCursor"
+        "fader" | "panelFader" | "scrollbar" => if item.vertical { c"resizeUpDownCursor" } else { c"resizeLeftRightCursor" }
+        "composer" | "secret" | "trackName" | "search" | "projectName" | "bpmField" | "chords" => c"IBeamCursor"
+        "grid" | "curve" => c"crosshairCursor"
+        "stage" => if ui.hover.is_some() { c"pointingHandCursor" } else { c"openHandCursor" }
+        "" | "noop" | "guidePage" | "dismiss" => c"arrowCursor"
+        _ => c"pointingHandCursor"
+    }
+    cls(c"NSCursor").get(shape).send(c"set")
+}
+
+priv fn press_workspace(mut ui: Interface, mut st: Studio, click: Click, projection: bool)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let p = click.point
+    let t = if projection { Target { action: "stage" } } else { target_at(ui,p) }
+    ui.drag = Drag {}
+    if typing(ui) && ui.field.kind != "secret" && t.action != "scrollbar" && t.action != ui.field.kind {
+        end_field(mut ui,mut st,true)?
+    }
+    if click.right && t.action != "stage" && t.action != "grid" && t.action != "ruler" {
+        if ui.panel.kind.is_empty() && track_index(st.book.song,t.id).is_some() {
+            popup(ui,st,Target { box: rect(p.x,p.y,1.0,1.0), action: "trackMenu", id: t.id.clone() })
+        }
+        return
+    }
+    match t.action {
+        "fader" | "panelFader" => start_fader(mut ui,mut st,t,click)?
+        "scrollbar" => { show_indicators(mut ui,scroll_tile(t.key)); ui.drag = start_drag(t,click) }
+        "stage" => touch_stage(mut ui,mut st,click,projection)
+        "grid" | "ruler" => {
+            let drag = begin_grid(mut st,ui.grid,click)?
+            if drag.target.action == "harmony" { open_panel(mut ui,mut st,"harmony",drag.target)? }
+            else { ui.drag = move drag }
+            invalidate_all(mut ui)
+        }
+        "curve" => {
+            ui.drag = start_drag(t,click)
+            draw_curve(mut ui,p)
+        }
+        "project" | "meter" | "gridSize" | "noteLength" | "loudness" | "rootChoices" | "qualityChoices" |
+        "vocalEffect" | "microphones" | "extract" | "importOptions" => popup(ui,st,t)
+        "noop" | "" => {}
+        _ => ui.drag = start_drag(t,click)
+    }
+    invalidate(mut ui,TILE_HINT)
+}
+
+priv fn release_workspace(mut ui: Interface, mut st: Studio, click: Click)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let drag = std.mem.replace(mut ui.drag,Drag {})
+    let t = drag.target
+    match t.action {
+        "stage" => {
+            if !drag.moved { stage_selected(mut st,t,drag.alt); invalidate_all(mut ui) }
+            cls(c"NSCursor").get(c"arrowCursor").send(c"set")
+        }
+        "fader" | "panelFader" => {
+            // Clear the enlarged thumb even when the final value didn't change.
+            for tile in mut ui.tiles { if tile.bounds.contains(drag.start) { tile.dirty = true } }
+        }
+        "scrollbar" => show_indicators(mut ui,scroll_tile(t.key))
+        "resizeEditor" | "seek" | "notes" | "marquee" => invalidate(mut ui,TILE_LOWER)
+        "curve" => { apply_expression(mut st,ui.panel)?; invalidate(mut ui,TILE_PANEL) }
+        "" => {}
+        _ => if !drag.moved && t.box.contains(click.point) {
+            handle_action(mut ui,mut st,t,click.twice,drag.alt)?
+        }
+    }
+}
+

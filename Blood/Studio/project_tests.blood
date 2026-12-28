@@ -1,0 +1,121 @@
+namespace orbita
+
+test "project format passes all 86 starting points through Blood and Foundation" {
+    provide { std.Unsafe } { provide { Mac, Disk } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let library = open_library(test_resources())?
+        assert library.catalog.items.len() == 142 && library.examples.len() == 86
+        assert library.hits.len() == 128 && library.hits[82] == 70
+        assert library.examples[0].song.title == "Night Drive"
+        let media = dict()
+        for item in library.examples {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let data = encode_project(item.song, media, .None, library.catalog.items)?
+            let classic = system_plist(data_ref(data))
+            assert classic.item("format").text() == PROJECT_FORMAT && classic.item("version").as_int() == 1
+            assert classic.item("recoveryModified").nil()
+            assert classic.item("session").item("title").text() == item.song.title
+            let restored = decode_project(move data, "", library.catalog.items)?
+            assert restored.song == item.song && restored.recovery.is_none() && !restored.imported
+        }
+    } }
+}
+
+test "project format preserves Unicode, negative bends and raw PCM, rejects invalid media" {
+    provide { std.Unsafe } { provide { Mac, Disk, SoundFile } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let catalog = test_catalog()
+        let song = Score { title: "L’estate 雪 🎼" }
+        let keys = channel("p", catalog[0], 0)
+        let n = placed(0.125, 62, 0.875, 100)
+        n.expression = .Some([Point { cents: -129, pressure: 99 }, Point { cents: 99, pressure: 95 }])
+        keys.notes.push(move n)
+        song.tracks.push(move keys)
+        let voice = channel("v", catalog[0], 1)
+        let id = uuid()
+        voice.take = .Some(Recording { id: id.clone(), bpm: 98.1, style: "choir", trim: .Some(-3.75), peaks: [0.19f32] })
+        song.tracks.push(move voice)
+        identify(mut song)
+        let media = dict()
+        assert (try encode_project(song, media, .None, catalog)).is_err()
+        let pcm = [0.125f32, -0.75, 0.3333, -0.0]
+        media.set(id, sound_data(pcm))
+        let data = encode_project(song, media, .Some(true), catalog)?
+        let classic = system_plist(data_ref(data))
+        let point = classic.item("session").item("tracks").at(0).item("notes").at(0).item("expression").at(0)
+        assert point.item("cents").word(c"longLongValue").to_i64() == -129
+        let restored = decode_project(data.clone(), "", catalog)?
+        assert restored.song == song && restored.recovery == .Some(true)
+        assert samples_of(restored.media.item(id)) == pcm
+        for n in [0u64, 10, 32, 63, 180, data.len() - 3] {
+            assert (try decode_project(data.slice(0, n), "", catalog)).is_err()
+        }
+        let corrupt = data.clone()
+        let trailer = corrupt.len() - 32
+        corrupt.put_u64_be(trailer + 8, std.u64.MAX)
+        assert (try decode_project(move corrupt, "", catalog)).is_err()
+        media.set(id, sound_data([std.f32.NAN, 1.0f32]))
+        let invalid = encode_project(song, media, .None, catalog)?
+        assert (try decode_project(move invalid, "", catalog)).is_err()
+    } }
+}
+
+test "project format atomically installs only the latest recovery save" {
+    provide { std.Unsafe } { provide { Mac, Disk } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let folder = file_url(".build").child("recovery-${uuid()}")
+        let destination = folder.child("Last Session.orbita")
+        let gate = dict()
+        let old = reserve_save(gate)
+        let catalog = test_catalog()
+        let initial = encode_project(Score { title: "First" }, dict(), .Some(true), catalog)?
+        assert recover_to(gate, old, destination, initial)?
+        defer discard_stage(folder)
+        let new = reserve_save(gate)
+        let updated = encode_project(Score { title: "Last" }, dict(), .Some(false), catalog)?
+        assert recover_to(gate, new, destination, updated)?
+        assert !recover_to(gate, old, destination, initial)?
+        let restored = open_project(destination, catalog)?
+        assert restored.song.title == "Last" && restored.recovery == .Some(false)
+        assert recovery_url().path().ends_with("/Orbita Blood/Last Session.orbita")
+        assert safe_name("../ ...") == "..- ..." && safe_name(" ...") == "Untitled"
+        assert safe_name("À🎶:B/C") == "À🎶-B-C"
+    } }
+}
+
+// The desktop's original writer (8fc5a9b) produced this document. Never
+// regenerate the fixture from the encoder that it is intended to check.
+test "A first-release Orbita file survives a Blood round trip with every field intact" {
+    provide { std.Unsafe } { provide { Mac, Disk, SoundFile } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let url = file_url("Benchmarks/Fixtures/Saved.orbita")
+        let data = cls(c"NSData").one(c"dataWithContentsOfURL:",url)
+        let hash = std.enc.hex_32(std.crypto.sha256(data.bytes()))
+        assert hash == "15bb69f4172ffd8e8d3facb822fbc6d40951c5fea5d5e887791db17840f3b1cd"
+        let catalog = open_library(test_resources())?.catalog.items
+        let p = open_project(url,catalog)?
+        assert !p.imported && p.recovery == .Some(true)
+        assert p.song.title == "Città" && p.song.bpm == 97.5
+        assert p.song.meter == Meter { numerator: 7, denominator: 8 }
+        assert p.song.chords == ["Dm9","G13"] && p.song.swing_grid == 8
+        let lead = p.song.tracks[0]
+        assert lead.id == "lead" && !lead.samples && lead.solo && lead.sound == "flute"
+        assert lead.low == -4.5 && lead.high == 3.5 && lead.width == 1.4
+        let .Some(curve) = lead.notes[0].expression else { assert false; return }
+        assert curve[0].cents == -35 && curve[1].pressure == 131
+        let .Some(take) = p.song.tracks[1].take else { assert false; return }
+        assert take.trim == .Some(-3.5) && take.start == 1.5 && take.style == "choir"
+        assert samples_of(p.media.item(take.id)) == [0.0f32,0.5,-0.25,0.125]
+        let .Some(plain) = p.song.tracks[2].take else { assert false; return }
+        assert plain.trim.is_none() && samples_of(p.media.item(plain.id)) == [0.75f32]
+        let bytes = encode_project(p.song,p.media,p.recovery,catalog)?
+        // Independent, structural comparison includes IDs, every mix value
+        // and the PCM blobs. Binary object order and offsets can differ.
+        assert system_plist(data).query(c"isEqual:",system_plist(data_ref(bytes)))
+    } }
+}

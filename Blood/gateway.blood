@@ -1,0 +1,161 @@
+namespace orbita
+
+// The network adapter is only responsible for TLS, I/O and cancellation.
+// These values are also used by the local replay and the response decoder.
+priv const COMPOSER: str = "anthropic/claude-sonnet-5.6"
+priv const EFFORT: str = "low"
+priv const KEY_NAME: str = "AI_GATEWAY_API_KEY"
+priv const KEY_SERVICE: str = "studio.orbita.blood.ai-gateway"
+priv const GATEWAY: str = "https://ai-gateway.vercel.sh/v1/"
+priv const SPEECH_URL: str = "wss://ai-gateway.vercel.sh/v4/ai/transcription-model?ai-model-id=google/gemini-transcribe-live-1"
+priv const SPEECH_PROTOCOL: str = "ai-gateway-transcription.v1"
+priv const SPEECH_AUTH: str = "ai-gateway-auth."
+priv const SPEECH_START: str = r#"{"type":"transcription-stream.start","inputAudioFormat":{"type":"audio/pcm","rate":16000}}"#
+priv const SPEECH_DONE: str = r#"{"type":"transcription-stream.audio-done"}"#
+priv const SPEECH_CHUNK: u64 = 32000
+priv const SPEECH_MAX: u64 = 1048576
+priv const SPEECH_TIMEOUT: u64 = 55
+priv const GATEWAY_MAX: u64 = 4000000
+priv const NO_ANSWER: str = "The composer returned no score. Your project is unchanged."
+priv const INCOMPLETE: str = "The composer returned an incomplete change. Your project is unchanged."
+priv const BUSY: str = "The composer is busy. Try again in a moment."
+priv const NO_SPEECH: str = "Voice recognition is unavailable. Type the command or try again."
+
+priv enum Problem { Notice(str) }
+priv fn explanation(e: Problem) -> str {
+    match e { .Notice(text) => text.clone() }
+}
+
+priv fn check_gateway(code: i64, size: u64) fails { Problem } {
+    if code == 401 || code == 403 { fail .Notice("AI Gateway rejected the key. Check Settings.") }
+    if code == 402 { fail .Notice("There is no credit available on AI Gateway.") }
+    if code == 429 { fail .Notice(BUSY) }
+    if code < 200 || code >= 300 { fail .Notice("The composer is unavailable. Try again in a moment.") }
+    if size >= GATEWAY_MAX { fail .Notice("Try a shorter arrangement.") }
+}
+
+// A credential must fit in both an Authorization header and a WebSocket
+// subprotocol token. No credential appears in an error or in a project.
+priv fn clean_key(text: str) -> Option<str> {
+    let key = text.trim()
+    if key.is_empty() || key.len() >= 1024 { return .None }
+    let bytes: [u8] = key
+    for c in bytes {
+        if c < 33 || c > 126 || c == ',' { return .None }
+    }
+    .Some(move key)
+}
+
+priv fn key_in_file(raw: [u8]) -> Option<str> {
+    if raw.len() >= 65536 { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(raw) else { return .None }
+    for row in text.lines() {
+        let .Ok(i) = try row.find("=") else { continue }
+        if row[..i].trim() != KEY_NAME { continue }
+        let value = std.text.trim_bytes(row[i + 1..], { c => c == '"' || c == 39 || std.text.is_ascii_space(c) })
+        if clean_key(value) is .Some(k) { return .Some(k.clone()) }
+    }
+    .None
+}
+
+priv fn families(catalog: [Instrument]) -> Vec<str> {
+    let result: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for patch in catalog {
+        if !seen.contains(patch.family) {
+            let _ = seen.insert(patch.family.clone())
+            result.push(patch.family.clone())
+        }
+    }
+    result
+}
+
+priv fn composer_rules(template: str, catalog: [Instrument]) -> str {
+    let groups: Vec<str> = []
+    for family in families(catalog) {
+        let entries: Vec<str> = []
+        for patch in catalog {
+            if patch.family != family { continue }
+            let name = patch.id.clone()
+            if patch.range is .Some(keys) {
+                let list = std.text.join(["$k" for k in keys], "-")
+                name.push("($list)")
+            } else if family != "Drum kits" && patch.hits is .Some(keys) {
+                let list = std.text.join(["$k" for k in keys], ",")
+                name.push("($list)")
+            }
+            entries.push(move name)
+        }
+        let names = std.text.join(entries, " ")
+        groups.push("$family: $names")
+    }
+    template.replace("{{catalog}}", std.text.join(groups, "\n"))
+}
+
+@derive(std.Json)
+priv struct MessageBlock {
+    @std.Json(rename: "type")
+    kind: str
+    text: Option<str> = .None
+}
+@derive(std.Json)
+priv struct Completion {
+    content: Vec<MessageBlock>
+    stop_reason: Option<str> = .None
+}
+@derive(std.Json)
+priv struct Answer { edits: Vec<str> }
+
+// Never treat provider metadata, tool output, reasoning or non-text content
+// as editor input. Reject a truncated response even if its prefix parses.
+priv fn response_text(data: [u8]) -> str fails { Problem } {
+    if data.len() >= GATEWAY_MAX { fail .Notice("Try a shorter arrangement.") }
+    let .Ok(message) = try std.json.decode_bytes<Completion>(data) else { fail .Notice(NO_ANSWER) }
+    if message.stop_reason is .Some(stop) && stop == "max_tokens" {
+        fail .Notice("Try composing one section at a time.")
+    }
+    let text = ""
+    for block in message.content {
+        if block.kind == "text" && block.text is .Some(t) { text.push(t) }
+    }
+    text
+}
+
+priv fn answer_lines(data: [u8]) -> Vec<str> fails { Problem } {
+    let .Ok(answer) = try std.json.decode_bytes<Answer>(data) else { fail .Notice(INCOMPLETE) }
+    move answer.edits
+}
+
+@derive(std.Json)
+priv struct SpeechEvent {
+    @std.Json(rename: "type")
+    kind: str = ""
+    delta: Option<str> = .None
+    text: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Transcript { text: str, finished: bool, updated: bool }
+
+priv fn receive_speech(prior: str, data: [u8]) -> Transcript fails { Problem } {
+    if data.len() > SPEECH_MAX { fail .Notice(NO_SPEECH) }
+    let .Ok(event) = try std.json.decode_bytes<SpeechEvent>(data) else { fail .Notice(NO_SPEECH) }
+    let result = Transcript { text: prior.clone(), finished: false, updated: false }
+    match event.kind {
+        "finish" => {
+            result.text = (event.text ?? prior.clone()).trim()
+            result.finished = true
+        }
+        "error" => fail .Notice(NO_SPEECH)
+        "text-delta" | "transcript.text.delta" => {
+            let part = event.delta ?? (event.text ?? "")
+            if !part.is_empty() {
+                if part.len() + prior.len() > SPEECH_MAX { fail .Notice(NO_SPEECH) }
+                result.text.push(part)
+                result.updated = true
+            }
+        }
+        _ => {}
+    }
+    result
+}

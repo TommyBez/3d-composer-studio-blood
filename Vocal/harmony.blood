@@ -1,0 +1,58 @@
+namespace vocal
+
+pub struct Lines { pub lead: Vec<f32> = [], pub harmony: Vec<f32> = [] }
+
+// The two harmonies share one analysis. Each synthesis line warps the
+// spectral envelope separately, leaving fricatives and consonants dry.
+priv fn render_line(x: [f64], source: [f64], target: [f64], formant: f32, spec: [f64],
+                    noise: [f64]) -> Vec<f32> needs { World } {
+    let n = source.len()
+    let pitch = zeros(n)
+    let shifted = zeros(n * BINS)
+    for i in 0..n {
+        let f = if source[i] > 0.0 && target[i] > 0.0 && target[i].is_finite() {
+            target[i].clamp(30.0, 1920.0)
+        } else { source[i] }
+        pitch[i] = f
+        let base = i * BINS
+        if f <= 0.0 || (formant - 1.0).abs() < 0.001 {
+            for j in 0..BINS { shifted[base + j] = spec[base + j] }
+            continue
+        }
+        for j in 0..BINS {
+            let at = j.to_f64() / formant.to_f64()
+            let a = std.num.min(BINS - 2, at.to_u64())
+            let t = (at - a.to_f64()).clamp(0.0, 1.0)
+            shifted[base + j] = std.f64.fma(1.0 - t, spec[base + a], t * spec[base + a + 1]).max(1.0e-16)
+        }
+    }
+    let processed = synthesize(pitch, shifted, noise, x.len())
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() {
+        let p = i.to_f64() * (1.0 / 240.0)
+        let a = std.num.min(n - 2, p.to_u64())
+        let blend = (if pitch[a] > 0.0 { 1.0 - (p - a.to_f64()) } else { 0.0 })
+            + (if pitch[a + 1] > 0.0 { p - a.to_f64() } else { 0.0 })
+        let v = if processed[i].is_finite() { processed[i].clamp(-4.0, 4.0) } else { 0.0 }
+        out[i] = std.f64.fma(blend.clamp(0.0, 1.0), v - x[i], x[i]).to_f32()
+    }
+    out
+}
+
+pub fn harmonize(input: [f32], source: [f64], target: [f64], formant: f32, second: [f64],
+                 shift: f32) -> Lines needs { World } {
+    let n = source.len()
+    if input.len() < 2048 || input.len() > 576000 || n != input.len() / HOP + 1 || target.len() != n ||
+        !(formant > 0.5 && formant < 2.0) || (!second.is_empty() && (second.len() != n ||
+        !(shift > 0.5 && shift < 2.0))) { return Lines {} }
+    for f in source { if !(0.0 <= f && f <= 1920.0) { return Lines {} } }
+    let signal = [v.to_f64() for v in input]
+    let spectrum = zeros(n * BINS)
+    let noise = zeros(n * BINS)
+    let tiles = std.num.min(4u64, (n + 95) / 96)
+    envelopes(signal, source, (tiles + 1) / 2, mut spectrum)
+    aperiodicity(signal, source, tiles, mut noise)
+    let lead = render_line(signal, source, target, formant, spectrum, noise)
+    let other = if second.is_empty() { [] } else { render_line(signal, source, second, shift, spectrum, noise) }
+    Lines { lead: move lead, harmony: move other }
+}

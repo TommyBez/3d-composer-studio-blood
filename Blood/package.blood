@@ -1,0 +1,23 @@
+Package {
+    name: "orbita"
+    entry: "orbita.main"
+    caps: []
+    deps: [Dep { name: "pcm" }, Dep { name: "audio", allow_ffi: true }, Dep { name: "neural" }, Dep { name: "objc", allow_ffi: true }, Dep { name: "vocal", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "orb_*", "atan2", "sin", "cos", "log", "exp", "sinf", "__sincosf_stret", "expf", "logf", "powf", "log2", "pow", "log10f", "log10",
+            "objc_*", "@indirect", "object_getClass", "class_getMethodImplementation", "class_addMethod", "sel_registerName", "_Block_copy",
+            "dispatch_*", "_dispatch_main_q", "CF*", "kCF*", "NS*", "CG*", "kCG*", "CA*", "MTL*", "SecItem*", "kSec*",
+            "Audio*", "ExtAudioFile*", "MIDI*", "kMIDIPropertyPrivate", "AV*", "CM*", "CV*", "kCV*", "kCM*",
+            "mach_*", "memcpy", "memset", "calloc", "free", "puts", "exit"
+        ]
+        macos: Link {
+            frameworks: [
+                "Foundation", "AppKit", "UniformTypeIdentifiers", "CoreFoundation", "QuartzCore", "CoreGraphics", "CoreText",
+                "Metal", "MetalPerformanceShaders", "AVFoundation", "AVFAudio", "CoreAudio",
+                "AudioToolbox", "CoreMIDI", "CoreMedia", "CoreVideo", "Security", "VideoToolbox"
+            ]
+            libs: ["objc"]
+        }
+    }
+}

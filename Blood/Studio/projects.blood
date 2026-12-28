@@ -1,0 +1,164 @@
+namespace orbita
+
+priv fn queue_recovery(mut st: Studio) needs { Mac } {
+    st.jobs.recovery.revision = st.book.revision
+    if st.jobs.recovery.blocked || st.jobs.recovery.url.nil() { return }
+    st.jobs.recovery.saved = false
+    st.jobs.recovery.ticket = reserve_save(st.jobs.recovery.gate)
+    st.jobs.recovery.due = Mac.now() + 0.85
+}
+
+priv fn check_recovery(mut st: Studio, now: f64) needs { Engine, std.Unsafe } {
+    if st.jobs.recovery.revision != st.book.revision { queue_recovery(mut st) }
+    if st.jobs.recovery.due <= 0.0 || now < st.jobs.recovery.due { return }
+    st.jobs.recovery.due = 0.0
+    let item = work_item(mut st, "recovery", true)
+    item.set("gate", st.jobs.recovery.gate)
+    item.set("ticket", number(st.jobs.recovery.ticket))
+    item.set("url", st.jobs.recovery.url)
+    item.set("modified", number(if st.book.dirty { 1 } else { 0 }))
+    start_work(st.inbox, item)
+}
+
+priv fn did_recover(mut st: Studio, item: Obj) needs { Mac } fails { Problem } {
+    if st.jobs.recovery.ticket != item.item("ticket").as_int() { return }
+    job_error(item)?
+    st.jobs.recovery.saved = true
+}
+
+priv fn flush_recovery(mut st: Studio) needs { Mac, Disk } fails { Problem } {
+    if st.jobs.recovery.revision != st.book.revision { queue_recovery(mut st) }
+    if st.jobs.recovery.blocked { fail .Notice("The automatic recovery file is unavailable.") }
+    if st.jobs.recovery.saved || st.jobs.recovery.url.nil() { return }
+    st.jobs.recovery.ticket = reserve_save(st.jobs.recovery.gate)
+    st.jobs.recovery.due = 0.0
+    let bytes = encode_project(st.book.song, st.book.media, .Some(st.book.dirty), st.library.catalog.items)?
+    st.jobs.recovery.saved = recover_to(st.jobs.recovery.gate, st.jobs.recovery.ticket, st.jobs.recovery.url, bytes)?
+}
+
+priv fn note_recent(url: Obj) needs { Mac } {
+    cls(c"NSDocumentController").get(c"sharedDocumentController").put(c"noteNewRecentDocumentURL:", url)
+}
+
+priv fn save_book(mut st: Studio, url: Obj) needs { Mac, Disk, audio.Words, std.Unsafe } fails { Problem } {
+    release_keys(mut st)
+    let bytes = encode_project(st.book.song, st.book.media, .None, st.library.catalog.items)?
+    write_file(url, bytes, false)?
+    st.book.document.replace(url)
+    st.book.dirty = false
+    st.book.pristine = .Some(st.book.song.clone())
+    queue_recovery(mut st)
+    if !st.testing { note_recent(url) }
+    let name = url.get(c"lastPathComponent").text()
+    show(mut st, "Saved $name", false)
+}
+
+priv fn load_book(mut st: Studio, song: Score, media: Obj, url: Obj, restored: bool, modified: bool)
+    needs { StudioServices, std.Unsafe } fails { Problem } {
+    validate(song, st.library.catalog.items)?
+    cancel_requests(mut st)
+    supersede(mut st.jobs.pending_file)
+    supersede(mut st.equipment.clip_job)
+    halt(mut st)
+    st.jobs.generation += 1
+    st.jobs.last_take.clear()
+    st.ai.prompt = ""
+    st.banner = Banner {}
+    let next = new_book(song, media, url, modified)
+    next.revision = st.book.revision + 1
+    next.parts_revision = next.revision
+    next.clipboard = std.mem.replace(mut st.book.clipboard, [])
+    next.workspace.quantize = st.book.workspace.quantize
+    next.workspace.snap = st.book.workspace.snap
+    next.workspace.length = st.book.workspace.length
+    next.workspace.follow = st.book.workspace.follow
+    next.workspace.height = st.book.workspace.height
+    close_book(mut st.book)
+    st.book = move next
+    st.equipment.signatures = Map.new()
+    st.equipment.preparing = Map.new()
+    st.equipment.clips.clear()
+    move_cursor(mut st, 0.0)
+    if restored {
+        st.jobs.recovery.revision = st.book.revision
+        st.jobs.recovery.saved = true
+    } else { queue_recovery(mut st) }
+    if !clip_map(st.book.song, st.book.media).is_empty() {
+        // Immediately retire all material from the last project.
+        publish(mut st, Obj {})?
+    }
+    schedule_score(mut st)?
+}
+
+priv fn restore_session(mut st: Studio) needs { StudioServices, std.Unsafe } fails { Problem } {
+    st.jobs.recovery.revision = st.book.revision
+    let url = st.jobs.recovery.url
+    if url.nil() || !has_file(url) { return }
+    if (try open_project(url, st.library.catalog.items)) is .Ok(saved) {
+        load_book(mut st, saved.song, saved.media, Obj {}, true, saved.recovery ?? true)?
+        return
+    }
+    let manager = file_manager()
+    let destination = url.parent().child("Unopened ${uuid()}.orbita")
+    let s = sel(c"copyItemAtURL:toURL:error:")
+    if Disk.move_item(imp(manager, s), manager, s, url, destination, 0) {
+        show(mut st, "The last session could not be opened. A recovery copy was kept.", true)
+    } else {
+        st.jobs.recovery.blocked = true
+        show(mut st, "Cannot back up the previous recovery file. Use Save As to keep new edits.", true)
+    }
+}
+
+priv fn read_book(mut st: Studio, url: Obj) needs { Engine, std.Unsafe } {
+    if url.nil() || !st.jobs.pending_file.nil() { return }
+    let item = work_item(mut st, "open", false)
+    item.set("url", url)
+    st.jobs.pending_file.replace(item.item("status"))
+    start_work(st.inbox, item)
+    st.refresh += 1
+}
+
+priv fn still_current(st: Studio, item: Obj) -> bool needs { Mac } {
+    item.item("status") == st.jobs.pending_file && item.item("generation").as_int() == st.jobs.generation
+}
+
+priv fn complete_read(mut st: Studio, item: Obj, replace: bool) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !still_current(st, item) { return }
+    st.jobs.pending_file.clear()
+    job_error(item)?
+    if st.book.revision != item.item("revision").as_int() && !replace { return }
+    let url = item.item("url")
+    let imported = item.item("imported").as_int() != 0
+    let project = !imported && std.text.ascii_lower_str(url.get(c"pathExtension").text()) == "orbita"
+    let source = if project { url } else { Obj {} }
+    load_book(mut st, work_score(item)?, item.item("media"), source, false, false)?
+    if !st.testing { note_recent(url) }
+}
+
+priv fn import_recording(mut st: Studio, file: Obj, mode: str) needs { Engine, std.Unsafe } {
+    let name = limit_text(file.get(c"URLByDeletingPathExtension").get(c"lastPathComponent").text(), 100)
+    let options = TakeRequest {
+        mode: mode.clone(), name: move name, expand: true, selected: st.book.selected.clone(),
+        quantize: note_grid(st.book), follow: st.book.workspace.follow
+    }
+    begin_analysis(mut st, options, Obj {}, file, "import")
+    show(mut st, "Reading audio…", false)
+}
+
+priv fn extract_notes(mut st: Studio, id: str, mode: str) needs { Engine, std.Unsafe } {
+    let .Some(i) = track_index(st.book.song, id) else { return }
+    let .Some(clip) = st.book.song.tracks[i].take else { return }
+    let options = TakeRequest {
+        mode: mode.clone(), offset: clip.start, tempo: .Some(clip.bpm), quantize: note_grid(st.book), follow: st.book.workspace.follow
+    }
+    let dry = st.book.media.item(clip.id)
+    begin_analysis(mut st, options, dry, Obj {}, "extract")
+    show(mut st, "Analyzing the original take…", false)
+}
+
+priv fn recover_take(mut st: Studio) needs { Engine, std.Unsafe } {
+    let saved = st.jobs.last_take
+    if saved.nil() || working(st) { return }
+    let options = TakeRequest { mode: "vocal", expand: true, tempo: .Some(saved.item("bpm").double(c"doubleValue")) }
+    begin_analysis(mut st, options, saved.item("pcm"), Obj {}, "recover")
+}

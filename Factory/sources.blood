@@ -1,0 +1,93 @@
+namespace factory
+
+// The selection is frozen in play order. This also fixes the variant
+// numbers for drum rolls and alternate strings, including sparse takes.
+@derive(std.Json)
+priv struct Sample {
+    sound: str
+    key: u64
+    velocity: u64
+    repo: str
+    path: str
+    file: str
+    size: u64
+}
+
+priv fn upstream(code: str) -> str fails { Failure } {
+    match code {
+        "meta" => "facebookincubator/Meta-open-sound/a35af6ccc89efbb119778d41d12db03ecafb3889"
+        "drums" => "sfzinstruments/karoryfer.big-rusty-drums/f07ce00df34a46b6b08375be56fe116cf15782bc"
+        "vsco" => "sgossner/VSCO-2-CE/440300901dfe9275fd84e0b7763af1f8443ae62e"
+        "vcsl" => "sgossner/VCSL/c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
+        _ => fail .Message("Unknown sample collection $code.")
+    }
+}
+
+priv fn asset_url(sample: Sample) -> str fails { Failure } {
+    let source = upstream(sample.repo)?
+    let encoded = sample.path.replace(" ","%20").replace("#","%23")
+    "https://raw.githubusercontent.com/$source/$encoded"
+}
+
+priv fn valid_part(name: [u8]) -> bool {
+    if name.is_empty() { return false }
+    for ch in name { if ch < 'a' || ch > 'z' { return false } }
+    true
+}
+
+priv fn valid_hash(hash: [u8]) -> bool {
+    for c in hash { if !std.text.is_ascii_hexdigit(c) { return false } }
+    hash.len() == 40
+}
+
+priv fn sources() -> Vec<Sample> needs { std.sys.Fs } fails { Failure } {
+    let bytes = read_file("Factory/samples.json")?
+    let .Ok(items) = try std.json.decode_bytes<Vec<Sample>>(bytes) else { fail .Message("Invalid source list.") }
+    let names = Set.new<str>()
+    for sample in items {
+        let _ = upstream(sample.repo)?
+        require(valid_part(sample.sound) && sample.key <= 127 && sample.velocity <= 127,
+                "Invalid sound in sample list.")?
+        require(sample.size > 0 && sample.size < 5000000 && sample.file.len() >= 44 &&
+                !sample.path.contains("..") && !sample.path.starts_with("/"),"Invalid sample path.")?
+        let .Ok(parts) = try sample.file.split_once(".") else { fail .Message("Invalid sample name.") }
+        require(valid_hash(parts.before) && (parts.after == "flac" || parts.after == "ogg" || parts.after == "wav") &&
+                !names.contains(sample.file),
+                "Invalid or duplicate sample name.")?
+        if sample.sound == "violin" || sample.sound == "harp" { require(sample.key >= 12,"Invalid octave.")? }
+        let _ = names.insert(sample.file.clone())
+    }
+    move items
+}
+
+priv fn verify_source(cache: str, item: Sample) needs { std.sys.Fs } fails { Failure } {
+    let bytes = read_file("$cache/${item.file}")?
+    require(bytes.len() == item.size,"Wrong size for ${item.path}.")?
+    let blob: Vec<u8> = []
+    blob.push_str("blob ${item.size}")
+    blob.push_byte(0)
+    blob.push_bytes(bytes)
+    require(item.file.starts_with(std.enc.hex_str(std.crypto.sha1(blob))),"Different source ${item.path}.")?
+}
+
+// Only "bank" downloads missing files. Each response is staged in a
+// private directory and matched to its Git blob before entering the cache.
+priv fn fetch_missing(items: [Sample], cache: str, scratch: str) needs { Build } fails { Failure } {
+    ensure_dir(cache)?
+    for item in items {
+        let path = "$cache/${item.file}"
+        if std.sys.Fs.exists(path) ?? false { continue }
+        let url = asset_url(item)?
+        let tmp = "$scratch/${item.file}"
+        let cmd = std.sys.command("/usr/bin/curl")
+        cmd.args = ["-q","--proto","=https","-fsS","--max-filesize","${item.size}",
+                    "--max-time","45","--retry","3","-o",tmp.clone(),url.clone()]
+        cmd.timeout_ns = 200000000000
+        std.sys.Stdio.eprintln("Fetching ${item.path}")
+        let .Ok(out) = try std.sys.Process.run_status(cmd) else { fail .Message("Cannot download $url.") }
+        if !(out.status is .Code { code: 0 }) { fail .Message("Download failed for $url.") }
+        verify_source(scratch,item)?
+        store(path,read_file(tmp)?)?
+        if (try std.sys.Fs.remove(tmp)).is_err() { fail .Message("Cannot clear $tmp.") }
+    }
+}

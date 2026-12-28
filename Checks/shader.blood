@@ -1,0 +1,156 @@
+namespace checks
+
+// The device compiler takes Metal source. Generate only at build time,
+// from the same functions exercised on the CPU by the lighting tests.
+priv struct DeviceCode {
+    output: str = "#include <metal_stdlib>\nusing namespace metal;\n"
+    fields: Map<str,Vec<str>> = Map.new()
+    entries: Set<str> = Set.new()
+}
+
+priv fn structures(mut code: DeviceCode, mut s: Shader) fails { Issue } {
+    while s.at < s.tokens.len() {
+        expect(mut s,"pub")?
+        expect(mut s,"struct")?
+        let name = take_word(mut s)?
+        expect(mut s,"{")?
+        let fields: Vec<str> = []
+        let decl = "struct $name {\n"
+        while !accept(mut s,"}") {
+            expect(mut s,"pub")?
+            let field = take_word(mut s)?
+            expect(mut s,":")?
+            let ty = shader_type(mut s)?
+            let modifier = if field == "clip" { " [[position]]" } else { "" }
+            decl.push("    $ty $field$modifier;\n")
+            fields.push(move field)
+            if !accept(mut s,",") { let _ = accept(mut s,";") }
+        }
+        let _ = accept(mut s,";")
+        if name != "V4" && name != "Pixel" {
+            code.output.push("$decl};\n")
+            let _ = code.fields.insert(move name,move fields)
+        }
+    }
+}
+
+priv fn shader_block(code: DeviceCode, mut s: Shader, indent: str) -> str fails { Issue } {
+    expect(mut s,"{")?
+    let block = ""
+    while !accept(mut s,"}") {
+        let start = take_word(mut s)?
+        block.push(indent)
+        if start == "if" || start == "while" {
+            expect(mut s,"(")?
+            let condition = shader_expression(mut s)?
+            expect(mut s,")")?
+            block.push("$start ($condition) {\n")
+            let lines = shader_block(code,mut s,"$indent    ")?
+            block.push("$lines$indent}\n")
+        } else if start == "return" && code.fields.contains(peek(s)) {
+            let name = take_word(mut s)?
+            expect(mut s,"{")?
+            let values: Vec<str> = []
+            while !accept(mut s,"}") {
+                values.push(take_word(mut s)?)
+                let _ = accept(mut s,",")
+            }
+            // Blood permits named fields in any order. Metal's aggregate
+            // initialiser is positional, so use declaration order.
+            let .Ok(fields) = try code.fields.get(name) else { fail .Message("Unknown varying $name.") }
+            require(fields.len() == values.len(),"Invalid $name in ${s.file}.")?
+            for field in fields { require(values.contains(field),"Missing $field in $name.")? }
+            block.push("return $name { ${std.text.join(fields,", ")} };\n")
+            expect(mut s,";")?
+        } else {
+            if start == "let" {
+                let name = take_word(mut s)?
+                expect(mut s,"=")?
+                block.push("auto $name = ")
+            } else if start == "return" {
+                block.push("return ")
+            } else {
+                let op = take_word(mut s)?
+                require(op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=",
+                        "Unsupported statement '$start $op' in ${s.file}.")?
+                block.push("$start $op ")
+            }
+            let expression = shader_expression(mut s)?
+            expect(mut s,";")?
+            block.push("$expression;\n")
+        }
+    }
+    move block
+}
+
+priv fn shader_function(mut code: DeviceCode, mut s: Shader) fails { Issue } {
+    let exported = accept(mut s,"pub")
+    if !exported { expect(mut s,"priv")? }
+    expect(mut s,"fn")?
+    let name = take_word(mut s)?
+    expect(mut s,"(")?
+    let args: Vec<str> = []
+    let setup = ""
+    let texture = 0u64
+    let entry = exported && name != "nebula"
+    while !accept(mut s,")") {
+        let arg = take_word(mut s)?
+        expect(mut s,":")?
+        let ty = shader_type(mut s)?
+        if !entry {
+            args.push("$ty $arg")
+        } else {
+            // Fixed binding slots are shared with the host's render encoder.
+            match ty {
+                "Camera" => args.push("constant Camera& $arg [[buffer(0)]]")
+                "uint" => args.push("uint $arg [[vertex_id]]")
+                "Vertex" => {
+                    args.push("uint vertexID [[vertex_id]]")
+                    args.push("device const Vertex* grid [[buffer(1)]]")
+                    setup.push("    Vertex $arg = grid[vertexID];\n")
+                }
+                "Particle" => {
+                    args.push("uint instanceID [[instance_id]]")
+                    args.push("device const Particle* notes [[buffer(2)]]")
+                    setup.push("    Particle $arg = notes[instanceID];\n")
+                }
+                "Plane" | "Solid" | "Hit" => args.push("$ty $arg [[stage_in]]")
+                "texture2d<half>" => {
+                    args.push("$ty $arg [[texture($texture)]]")
+                    texture += 1
+                }
+                _ => fail .Message("Cannot bind shader parameter $name.$arg.")
+            }
+        }
+        if !accept(mut s,",") { expect(mut s,")")?; break }
+    }
+    expect(mut s,"->")?
+    let ty = shader_type(mut s)?
+    let kind = if !entry { "inline" } else if ty == "half4" { "fragment" } else { "vertex" }
+    let body = shader_block(code,mut s,"    ")?
+    code.output.push("\n$kind $ty $name(${std.text.join(args,", ")}) {\n$setup$body}\n")
+    if exported { require(code.entries.insert(name.clone()),"Duplicate pass $name.")? }
+}
+
+priv fn metal_source() -> str needs { std.sys.Fs } fails { Issue } {
+    let code = DeviceCode {}
+    code.output.push("constexpr sampler linearSample(coord::normalized, address::clamp_to_edge, filter::linear);\n")
+    let types = scan_shader("types",source("Lighting/types.blood")?)?
+    structures(mut code,mut types)?
+    for file in ["sky","orbit","notes","finish"] {
+        let s = scan_shader(file,source("Lighting/$file.blood")?)?
+        while s.at < s.tokens.len() { shader_function(mut code,mut s)? }
+    }
+    for entry in ["nebula","screen_vertex","backdrop","note_vertex","shade_note",
+                  "flash_vertex","shade_flash","bloom_pass","resolve"] {
+        require(code.entries.contains(entry),"Missing graphics pass $entry.")?
+    }
+    // Only the texture write and thread coordinates require a kernel adapter.
+    code.output.push(r#"
+kernel void paint_sky(texture2d<half,access::write> sky [[texture(0)]], uint2 id [[thread_position_in_grid]]) {
+    uint2 size(sky.get_width(), sky.get_height());
+    if (all(id < size)) sky.write(nebula(float2(id), float2(size)), id);
+}
+"#)
+    move code.output
+}

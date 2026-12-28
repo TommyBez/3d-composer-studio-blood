@@ -1,0 +1,98 @@
+namespace orbita
+
+priv fn sync_display(mut d: Display, box: Box, playing: bool) needs { Mac, AppKit } {
+    let desired = d.window.get(c"screen").word(c"maximumFramesPerSecond")
+    let hz = if desired < 24 { 60u64 } else { desired }
+    let idle = hz / std.num.max(1u64, (hz.to_f64() / 25.0).round().to_u64())
+    let target = if playing { hz } else { idle }
+    if !d.clock.nil() && d.screen_hz != target {
+        d.screen_hz = target
+        let rate = target.to_f32()
+        let s = sel(c"setPreferredFrameRateRange:")
+        AppKit.rate(imp(d.clock, s), d.clock, s, RefreshRate { low: rate, high: rate, preferred: rate })
+    }
+    let hidden = !box.valid()
+    d.surface.set_flag(c"setHidden:", hidden)
+    d.clock.set_flag(c"setPaused:", hidden)
+    if d.bounds != box || d.needs_frame {
+        d.bounds = box
+        d.needs_frame = true
+        if hidden { return }
+        d.surface.set_box(c"setFrame:", box.flipped(d.height))
+        d.surface.set_float(c"setContentsScale:", d.scale)
+        d.surface.set_pair(c"setDrawableSize:", xy((box.w * d.scale).round(), (box.h * d.scale).round()))
+    }
+}
+
+priv fn visual_beat(mut d: Display, st: Studio, now: f64) -> f64 needs { audio.Words, std.Unsafe } {
+    if !st.equipment.transport.playing || !available(st.equipment) {
+        d.was_playing = false
+        d.anchor_beat = st.book.position
+        return st.book.position
+    }
+    let frame = audio.position(st.equipment.player.device)
+    let rate = frames_per_beat(st.book.song)
+    let beat = frame.to_f64() / rate
+    let estimate = d.anchor_beat + (now - d.anchor) * RATE / rate
+    if !d.was_playing || (estimate-beat).abs() > 0.08 || now-d.anchor > 0.3 {
+        d.anchor_beat = beat
+        d.anchor = now
+    } else if frame != d.last_frame { d.anchor_beat += (beat-estimate)*0.13 }
+    d.was_playing = true
+    d.last_frame = frame
+    let current = d.anchor_beat + (now - d.anchor) * RATE / rate
+    let span = beats(st.book.song)
+    current - (current/span).floor() * span
+}
+
+// Poll without blocking the AppKit thread. Under GPU load, re-evaluate
+// the music clock at the next display pulse instead of queuing an old beat.
+priv fn can_present(mut r: Renderer) -> bool needs { Mac } fails { Problem } {
+    let available = false
+    for i in 0..2u64 {
+        if !r.pending[i].nil() && r.pending[i].word(c"status") >= 4 {
+            let error = r.pending[i].get(c"error")
+            if !error.nil() {
+                let reason = error.get(c"localizedDescription").text()
+                r.pending[i].clear()
+                fail .Notice(reason)
+            }
+            r.pending[i].clear()
+        }
+        if r.pending[i].nil() { available = true }
+    }
+    available
+}
+
+priv fn draw_live(mut d: Display, st: Studio, now: f64, lens: Lens, focus: str)
+    needs { Mac, Metal, MacMath, audio.Words, std.Unsafe } fails { Problem } {
+    if !d.bounds.valid() || !d.window.flag(c"isVisible") || d.window.flag(c"isMiniaturized") { return }
+    if !st.testing && (d.window.word(c"occlusionState") & 2) == 0 { return }
+    let changed = d.renderer.scene.revision != st.book.revision
+    if !changed && !d.needs_frame && d.lens == lens && d.focus == focus && !st.equipment.transport.playing {
+        if now - d.last < 0.03 || (!d.was_playing && lens.motion == 0.0 && d.anchor_beat == st.book.position) { return }
+    }
+    if !can_present(mut d.renderer)? { return }
+    if changed { sync_scene(mut d.renderer.scene, st.book, st.library.catalog.items) }
+    let start = if st.testing { Mac.now() } else { 0.0f64 }
+    let drawable = d.surface.get(c"nextDrawable")
+    if drawable.nil() { return }
+    let ready = if st.testing { Mac.now() } else { 0.0f64 }
+    let pos = visual_beat(mut d, st, now)
+    let _ = render_frame(mut d.renderer, drawable.get(c"texture"), drawable, pos, now-d.epoch, lens, focus, true, false)?
+    if st.testing {
+        d.wait_ms = (ready-start)*1000.0
+        d.encode_ms = (Mac.now()-ready)*1000.0
+    }
+    d.last = now
+    d.lens = lens
+    d.focus = focus.clone()
+    d.frame += 1
+    d.needs_frame = false
+}
+
+priv fn stage_hit(d: Display, point: XY) -> Option<StageHit> needs { MacMath } {
+    let b = d.bounds
+    if !b.contains(point) { return .None }
+    find_hit(d.renderer.scene, (point.x - b.x) * 2.0 / b.w - 1.0, 1.0 - (point.y - b.y) * 2.0 / b.h)
+}

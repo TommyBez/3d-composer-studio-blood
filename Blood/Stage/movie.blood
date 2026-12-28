@@ -1,0 +1,107 @@
+namespace orbita
+
+priv fn append_sound(movie: Movie, mix: Stereo, position: u64, count: u64, format: Obj)
+    needs { Mac, Media } fails { Problem } {
+    let interleaved = Vec.filled(count * 2, 0.0f32)
+    for i in 0..count {
+        interleaved[i * 2] = mix.left[position + i]
+        interleaved[i * 2 + 1] = mix.right[position + i]
+    }
+    let sample = media_block(format, interleaved, 2, position.to_i64())?
+    defer Media.free(sample)
+    if !movie.audio.query(c"appendSampleBuffer:", sample) { fail writer_error(movie.writer) }
+}
+
+priv fn append_frame(movie: Movie, cache: Obj, mut r: Renderer, lens: Lens, index: u64, duration: f64, bpm: f64)
+    needs { Mac, MacMath, Video, Media, Metal, std.Unsafe } fails { Problem } {
+    let buffer = Obj {}
+    if Video.allocate(0, movie.pool, mut buffer) != 0 || buffer.nil() { fail .Notice(MEDIA_FAILURE) }
+    defer Media.free(buffer)
+    if Video.format(buffer) != BGRA_PIXEL_FORMAT { fail .Notice("The video surface is not BGRA.") }
+    let metal = Obj {}
+    let attributes = dict()
+    attributes.put2(c"setObject:forKey:", number(4), Video.texture_usage().read())
+    if Video.associate(0, cache, buffer, attributes, BGRA8, movie.width, movie.height, 0, mut metal) != 0 || metal.nil() {
+        fail .Notice(MEDIA_FAILURE)
+    }
+    defer Media.free(metal)
+    let texture = Video.texture(metal)
+    if texture.nil() { fail .Notice(MEDIA_FAILURE) }
+    // Ambient drift closes its arc on the last beat. Attacks and strikes
+    // are always positioned from the exact audio clock.
+    let time = index.to_f64() / movie.fps.to_f64()
+    let cycle = duration / std.f64.TAU
+    let drift = MacMath.sin(time / cycle) * cycle
+    let _ = render_frame(mut r, texture, Obj {}, time * bpm / 60.0, drift, lens, "", false, true)?
+    let s = sel(c"appendPixelBuffer:withPresentationTime:")
+    let tick = Timecode { value: index.to_i64(), scale: movie.fps.to_i32() }
+    if !Video.append(imp(movie.adaptor, s), movie.adaptor, s, buffer, tick) { fail writer_error(movie.writer) }
+}
+
+priv fn finish_movie(writer: Obj, frames: u64) needs { Mac, Input, Video, Workers, objc.BlockRuntime } fails { Problem } {
+    let end = sel(c"endSessionAtSourceTime:")
+    Video.stamp(imp(writer, end), writer, end, Timecode { value: frames.to_i64(), scale: 48000 })
+    let gate = Video.semaphore(0)
+    defer Input.release(gate)
+    let block = Workers.task() { let _ = Video.signal(gate) }
+    defer objc.once_block_release(move block)
+    let finish = sel(c"finishWritingWithCompletionHandler:")
+    Video.finish(imp(writer, finish), writer, finish, block)
+    let _ = Video.wait(gate, std.u64.MAX)
+    if writer.word(c"status") != 2 { fail writer_error(writer) }
+}
+
+// Pull whichever media track is ready, without allowing the video encoder
+// to block the application or the audio device. The caller owns staging.
+priv fn render_movie(song: Score, media: Obj, catalog: [Instrument], mix: Stereo, lens: Lens, root: Obj,
+                     url: Obj, width: u64, fps: u64, job: Obj)
+    needs { Mac, Input, Media, Video, Workers, objc.BlockRuntime, Metal, MacMath, std.Unsafe } fails { Problem } {
+    if (width != 1280 && width != 1920 && width != 3840) || (fps != 24 && fps != 30 && fps != 60) ||
+        mix.left.is_empty() || mix.left.len() != mix.right.len() { fail .Notice(MEDIA_FAILURE) }
+    check_job(job)?
+    let renderer = new_renderer(root)?
+    defer close_renderer(mut renderer)
+    update_scene(mut renderer.scene, song, media, catalog, 1)
+    let cache = Obj {}
+    if Video.cache(0, Obj {}, renderer.device, Obj {}, mut cache) != 0 || cache.nil() { fail .Notice(MEDIA_FAILURE) }
+    defer Media.free(cache)
+    let format = pcm_description(2)?
+    defer Media.free(format)
+    let movie = begin_movie(url, width, fps, format)?
+    defer Media.free(movie.pool)
+    defer { if movie.writer.word(c"status") == 1 { movie.writer.send(c"cancelWriting") } }
+    let samples = mix.left.len()
+    let duration = samples.to_f64() / RATE
+    let frames = (samples * fps + 47999) / 48000
+    let frame = 0u64
+    let position = 0u64
+    let idle = 0u64
+    while frame < frames || position < samples {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        check_job(job)?
+        if movie.writer.word(c"status") != 1 { fail writer_error(movie.writer) }
+        let wrote = false
+        if position < samples && movie.audio.flag(c"isReadyForMoreMediaData") {
+            let count = std.num.min(2048u64, samples - position)
+            append_sound(movie, mix, position, count, format)?
+            position += count
+            if position == samples { movie.audio.send(c"markAsFinished") }
+            wrote = true
+        }
+        if frame < frames && movie.video.flag(c"isReadyForMoreMediaData") {
+            append_frame(movie, cache, mut renderer, lens, frame, duration, song.bpm)?
+            frame += 1
+            if frame % 5 == 1 { set_progress(job, 0.6 + 0.39 * frame.to_f64() / frames.to_f64()) }
+            if frame == frames { movie.video.send(c"markAsFinished") }
+            wrote = true
+        }
+        if wrote { idle = 0 } else {
+            idle += 1
+            if idle > 8000 { fail writer_error(movie.writer) }
+            cls(c"NSThread").set_float(c"sleepForTimeInterval:", 0.002)
+        }
+    }
+    finish_movie(movie.writer, samples)?
+    set_progress(job, 1.0)
+}

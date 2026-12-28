@@ -1,0 +1,70 @@
+namespace orbita
+
+// The desktop reference writes a little-endian count, the light intensity,
+// then four float4 vectors per instance in GPU upload order, for each frame.
+// This checks the entire animation before any device-specific rasterization.
+priv fn geometry_digest(mut scene: Scene, mode: u64) -> str needs { MacMath } {
+    let lens = Lens { mode }
+    let bytes: Vec<u8> = []
+    let hash = std.crypto.Sha256.new()
+    for i in 0..1200u64 {
+        let beat = i.to_f64() * (if i < 10 { 0.672f64 } else { 0.02667f64 })
+        let seconds = (beat * 60.0 / scene.previous.bpm).to_f32()
+        let n = populate(mut scene,beat.to_f32(),seconds,lens,"",false,1.0,1.0)
+        bytes.clear()
+        bytes.reserve(8+n*64)
+        bytes.push_u32_le(n.to_u32())
+        bytes.push_u32_le(scene.light.to_bits())
+        for v in scene.vertices[..n] {
+            let fields: [f32;16] = [
+                v.x,v.y,v.z,v.twist, v.w,v.h,v.d,v.bevel,
+                v.r,v.g,v.b,v.gain, v.kind,v.accent,v.tilt,v.seed
+            ]
+            for x in fields { bytes.push_u32_le(x.to_bits()) }
+        }
+        hash.update(bytes)
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn pick_digest(mut scene: Scene) -> str needs { MacMath } {
+    let results = ""
+    for frame in 0..32u64 {
+        let lens = Lens { mode: frame%4, roll: frame.to_f32()*0.19, x: 0.12, y: -0.09 }
+        let sx = 0.53f32+0.07f32*(frame%7).to_f32()
+        let sy = 1.07f32+0.11f32*(frame%5).to_f32()
+        let beat = (frame.to_f64()*beats(scene.previous)/32.0).to_f32()
+        let seconds = beat*60.0/scene.previous.bpm.to_f32()
+        let focus = if frame%2 == 0 { "" } else { scene.previous.tracks[0].id.clone() }
+        let _ = populate(mut scene,beat,seconds,lens,focus,true,sx,sy)
+        for x in 0..53u64 {
+            for y in 0..38u64 {
+                let hit = find_hit(scene,-1.0+x.to_f64()/26.0,-1.0+y.to_f64()/18.5)
+                if hit is .Some(target) { results.push("${target.id} ${target.pitch} ${target.bar}\n") }
+                else { results.push("-\n") }
+            }
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(results))
+}
+
+priv fn verify_geometry(lab: Lab) needs { Mac, Disk, MacMath } fails { Problem } {
+    let reference = lab_text(lab.records.child("desktop-geometry.sha256"))?
+    let actual = ""
+    for name in ["default","64","tour"] {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let project = scene_project(lab,name)?
+        let scene = Scene {}
+        update_scene(mut scene,project.song,project.media,lab.library.catalog.items,1)
+        for mode in [0u64,3] {
+            let digest = geometry_digest(mut scene,mode)
+            actual.push("$digest  $name/$mode\n")
+        }
+        let digest = pick_digest(mut scene)
+        actual.push("$digest  $name/hits\n")
+    }
+    write_file(lab.out.child("geometry.sha256"),actual,false)?
+    if actual != reference { fail .Notice("The scene geometry or picks changed. Check geometry.sha256.") }
+    report("Matched 7200 frames of geometry and lighting and 193344 pointer positions.")
+}

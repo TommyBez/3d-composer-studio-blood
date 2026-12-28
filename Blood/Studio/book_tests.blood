@@ -1,0 +1,132 @@
+namespace orbita
+
+test "editor retains note identity through selection, gestures, undo, redo and branching" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = test_catalog()
+        let b = new_book(Score {}, Obj {}, Obj {}, false)
+        defer close_book(mut b)
+        choose_sound(mut b, "piano", "", catalog)?
+        assert b.selected == "t1" && b.dirty
+        open_editor(mut b, "t1")
+        assert b.workspace.tab == "piano" && b.workspace.editor
+        place_notes(mut b, "t1", [placed(0.13, 61, 0.5, 90), placed(1.37, 60, 0.5, 82)], "add", "", catalog)?
+        assert b.selection.len() == 2 && b.before.len() == 2
+        let first = b.song.tracks[0].notes[0].id.clone()
+        transform_notes(mut b, "quantize", 0, 0, false, "", catalog)?
+        assert b.song.tracks[0].notes[0].at == 0.25
+        b.clipboard = chosen_notes(b)
+        let lanes = [63i32, 62, 61, 60]
+        let origin = b.clipboard.clone()
+        drag_notes(mut b, origin, lanes, 0.23, 1, false, 0.25, "drag", catalog)?
+        drag_notes(mut b, origin, lanes, 0.47, 2, false, 0.25, "drag", catalog)?
+        assert b.before.len() == 4 && b.song.tracks[0].notes[0].at == 0.75
+        assert b.song.tracks[0].notes[0].pitch == 63 && b.selection.contains(first)
+        let _ = history_step(mut b, false)?
+        assert chosen_notes(b) == origin
+        let _ = history_step(mut b, true)?
+        assert b.song.tracks[0].notes[0].pitch == 63
+        paste_notes(mut b, true, catalog)?
+        assert b.selection.len() == 2 && !b.selection.contains(first)
+        transform_notes(mut b, "slide", 0, 0, false, "", catalog)?
+        assert chosen_notes(b)[0].expression.is_some()
+        delete_notes(mut b, "", catalog)?
+        assert b.song.tracks[0].notes.len() == 2 && b.selection.is_empty()
+        b.position = 5.01
+        paste_notes(mut b, false, catalog)?
+        assert chosen_notes(b)[0].at == 5.0
+        all_notes(mut b)
+        assert b.selection.len() == 4
+        duplicate_track(mut b, "t1", catalog)?
+        assert b.selection.is_empty() && b.selected == "t2"
+        assert b.song.tracks[1].notes[0].id != first
+        choose_sound(mut b, "live", "t2", catalog)?
+        assert b.song.tracks[1].name == "Grand piano copy"
+        let _ = history_step(mut b, false)?
+        remove_track(mut b, "t2", catalog)?
+        assert b.selected == "t1" && b.after.is_empty()
+        while !b.before.is_empty() { let _ = history_step(mut b, false)? }
+        assert !b.dirty && b.song.tracks.is_empty()
+    } }
+}
+
+test "editor prevents timing mutations during capture and rejects conflicting composer edits" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = test_catalog()
+        let b = new_book(Score {}, Obj {}, Obj {}, false)
+        defer close_book(mut b)
+        choose_sound(mut b, "piano", "", catalog)?
+        choose_sound(mut b, "organ", "", catalog)?
+        let base = b.song.clone()
+        let changed = base.clone()
+        changed.bpm = 112.0
+        b.recording = true
+        assert (try commit_change(mut b, changed.clone(), "tempo", "", catalog)).is_err()
+        b.recording = false
+        commit_change(mut b, move changed, "tempo", "", catalog)?
+        b.record_midi = true
+        assert (try history_step(mut b, false)).is_err()
+        assert b.song.bpm == 112.0 && b.after.is_empty()
+        b.record_midi = false
+        assert (try merge_changes(base, b.song, catalog, "", [], ["bpm 138"])).is_err()
+        b.song.tracks[0].level = 0.123
+        let merged = merge_changes(base, b.song, catalog, "t1", [], ["rotary t2 65"])?
+        assert merged.session.bpm == 112.0 && merged.session.tracks[0].level == 0.123
+        assert merged.session.tracks[1].rotary == 0.65
+        assert (try merge_changes(base, b.song, catalog, "", [], ["level t1 78"])).is_err()
+        b.song = base.clone()
+        b.song.tracks[0].solo = true
+        assert (try merge_changes(base, b.song, catalog, "", [], ["unsolo all"])).is_err()
+    } }
+}
+
+test "mix snapshots preserve note lists and validate gestures across score and tempo edits" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = test_catalog()
+        let b = new_book(Score {}, Obj {}, Obj {}, false)
+        defer close_book(mut b)
+        choose_sound(mut b, "organ", "", catalog)?
+        place_notes(mut b, "t1", [placed(1.0, 60, 0.5, 90)], "add", "", catalog)?
+        let initial = b.song.clone()
+        b.pristine = .Some(initial.clone())
+        let part = b.parts_revision
+        let count = b.before.len()
+        mix_value(mut b,"t1","level",0.0,catalog)?
+        mix_value(mut b,"t1","level",0.75,catalog)?
+        assert b.before.len() == count+1 && b.before[count].controls && b.before[count].song.tracks[0].notes.is_empty()
+        assert b.parts_revision == part && b.song.tracks[0].notes == initial.tracks[0].notes
+        let mixed = b.song.clone()
+        assert (try mix_value(mut b,"t1","level",4.0,catalog)).is_err()
+        let bad = controls_only(mut b.song)
+        bad.tracks[0].sound = "rhodes"
+        assert (try commit_controls(mut b,move bad,"invalid","",catalog)).is_err()
+        assert b.song == mixed && b.before.len() == count+1
+        b.recording = true
+        assert (try mix_value(mut b,"","bpm",136.0,catalog)).is_err()
+        b.recording = false
+        place_notes(mut b,"t1",[placed(2.0,64,0.5,80)],"second","",catalog)?
+        let second = b.song.clone()
+        mix_value(mut b,"","bpm",136.0,catalog)?
+        assert b.parts_revision == b.revision && b.parts_revision > part
+        toggle_channel(mut b,"t1",true,false,catalog)?
+        let final = b.song.clone()
+        let _ = history_step(mut b,false)?
+        assert !b.song.tracks[0].mute && b.song.bpm == 136.0
+        let _ = history_step(mut b,false)?
+        assert b.parts_revision == b.revision && b.song == second
+        let _ = history_step(mut b,false)?
+        assert b.song == mixed
+        let _ = history_step(mut b,false)?
+        assert b.song == initial && !b.dirty
+        for _ in 0..4u64 { let _ = history_step(mut b,true)? }
+        assert b.song == final && b.after.is_empty()
+        let _ = history_step(mut b,false)?
+        mix_value(mut b,"t1","pan",0.25,catalog)?
+        assert b.after.is_empty() && b.song.tracks[0].notes == second.tracks[0].notes
+    } }
+}

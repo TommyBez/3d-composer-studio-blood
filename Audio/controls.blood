@@ -1,0 +1,110 @@
+namespace audio
+
+// One host writer publishes immutable snapshots, one callback consumes them.
+// The device itself is immutable. A render pass owns the mixer exclusively,
+// and only the host destroys snapshots returned through the retired slot.
+@repr(C) @derive(Copy)
+pub struct Device {
+    words: u64
+    mixer: u64
+}
+
+priv const INBOX: u64 = 0
+priv const RETIRED: u64 = 1
+priv const PLAYING: u64 = 2
+priv const LOOPING: u64 = 3
+priv const CLICK: u64 = 4
+priv const POSITION: u64 = 5
+priv const SEEK: u64 = 6
+priv const HOST: u64 = 7
+priv const METERS: u64 = 8
+priv const KEYS: u64 = METERS + SLOTS + 2
+priv const WORD_COUNT: u64 = KEYS + 128
+
+pub fn Device.load(d: Device, index: u64) -> u64 needs { Words } {
+    Words.load(d.words + 8*index, ACQUIRE)
+}
+
+pub fn Device.store(d: Device, index: u64, value: u64) needs { Words } {
+    Words.store(d.words + 8*index, value, RELEASE)
+}
+
+pub fn Device.swap(d: Device, index: u64, value: u64) -> u64 needs { Words } {
+    Words.swap(d.words + 8*index, value, ACQ_REL)
+}
+
+priv fn release_song(addr: u64) needs { Heap, Words, std.Unsafe } {
+    if addr != 0 { drop_song(std.ffi.MutPtr.from_raw<Song>(addr)) }
+}
+
+priv fn collect(d: Device) needs { Heap, Words, std.Unsafe } {
+    release_song(d.swap(RETIRED, 0))
+}
+
+priv fn publish(d: Device, next: std.ffi.MutPtr<Song>) needs { Heap, Words, std.Unsafe } {
+    release_song(d.swap(INBOX, next.raw()))
+    collect(d)
+}
+
+pub fn publish_score(handle: std.ffi.MutPtr<Device>, score: std.ffi.MutPtr<Song>) needs { Heap, Words, std.Unsafe } {
+    if !score.is_null() { publish(handle.read(), score) }
+}
+
+pub fn collect_retired(handle: std.ffi.MutPtr<Device>) needs { Heap, Words, std.Unsafe } { collect(handle.read()) }
+
+pub fn play(handle: std.ffi.MutPtr<Device>, value: bool) needs { Words, std.Unsafe } {
+    handle.read().store(PLAYING, if value { 1 } else { 0 })
+}
+
+pub fn playing(handle: std.ffi.MutPtr<Device>) -> bool needs { Words, std.Unsafe } { handle.read().load(PLAYING) != 0 }
+
+pub fn looping(handle: std.ffi.MutPtr<Device>, value: bool) needs { Words, std.Unsafe } {
+    handle.read().store(LOOPING, if value { 1 } else { 0 })
+}
+
+pub fn metronome(handle: std.ffi.MutPtr<Device>, value: bool) needs { Words, std.Unsafe } {
+    handle.read().store(CLICK, if value { 1 } else { 0 })
+}
+
+pub fn seek(handle: std.ffi.MutPtr<Device>, frame: u32) needs { Words, std.Unsafe } {
+    let d = handle.read()
+    d.store(HOST, 0)
+    d.store(SEEK, frame.to_u64())
+}
+
+pub fn transport_host(handle: std.ffi.MutPtr<Device>) -> u64 needs { Words, std.Unsafe } { handle.read().load(HOST) }
+
+pub fn position(handle: std.ffi.MutPtr<Device>) -> u32 needs { Words, std.Unsafe } {
+    let d = handle.read()
+    let next = d.load(SEEK).to_u32()
+    if next == NO_SEEK { d.load(POSITION).to_u32() } else { next }
+}
+
+pub fn meter(handle: std.ffi.MutPtr<Device>, index: u32) -> f32 needs { Words, std.Unsafe } {
+    if index.to_u64() >= SLOTS + 2 { return 0.0 }
+    f32.from_bits(handle.read().swap(METERS + index.to_u64(), 0).to_u32())
+}
+
+pub fn Device.meters(d: Device, peaks: [f32; 66]) needs { Words } {
+    // Only the callback raises a peak. The sole other operation is a read
+    // and reset to zero, which can never overwrite a larger pending peak.
+    for i in 0..peaks.len() {
+        let bits = peaks[i].to_bits().to_u64()
+        if bits == 0 { continue }
+        let addr = d.words + (METERS+i)*8
+        if bits > Words.load(addr, RELAXED) { Words.store(addr, bits, RELAXED) }
+    }
+}
+
+priv fn key_event(d: Device, sound: u32, key: u32, velocity: u32, samples: bool) needs { Words } {
+    if sound.to_u64() >= SOUNDS.len() || key >= 128 { return }
+    let source: u32 = if samples { 1 << 16 } else { 0 }
+    let event: u32 = if velocity == 0 { 1 } else {
+        (1 << 24) | (sound << 8) | std.num.min(velocity, 127) | source
+    }
+    d.store(KEYS + key.to_u64(), event.to_u64())
+}
+
+pub fn key(handle: std.ffi.MutPtr<Device>, sound: u32, pitch: u32, velocity: u32, samples: bool) needs { Words, std.Unsafe } {
+    key_event(handle.read(), sound, pitch, velocity, samples)
+}

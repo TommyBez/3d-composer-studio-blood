@@ -1,0 +1,146 @@
+namespace orbita
+
+priv struct Banner {
+    text: str = ""
+    error: bool = false
+    expires: f64 = 0.0
+}
+
+priv struct SoundDesk {
+    player: Player = Player { device: std.ffi.MutPtr.null<audio.Device>() }
+    bank: Obj = Obj {}
+    output: Obj = Obj {}
+    clips: Obj = Obj {}
+    loading: bool = false
+    signatures: Map<str, str> = Map.new()
+    preparing: Map<str, str> = Map.new()
+    clip_job: Obj = Obj {}
+    revision: u64 = 0
+    transport: Transport = Transport {}
+    repeat: bool = true
+    click: bool = false
+    taps: [f64; 6] = [0.0; 6]
+    levels: [f32; 66] = [0.0; 66]
+    keys: Keyboard = Keyboard {}
+    midi: MidiPort = MidiPort {}
+    last_route_check: f64 = 0.0
+}
+
+priv struct RecordingState {
+    mode: str = ""
+    token: u64 = 0
+    receiver: Obj = Obj {}
+    deadline: f64 = 0.0
+    received: bool = false
+    count: Option<CountIn> = .None
+    latency: i64 = 0
+    limit: u64 = 0
+    track: str = ""
+    credential: str = ""
+    input_id: str = ""
+    take: Vec<f32> = []
+    meter: InputMeter = InputMeter {}
+    peaks: [f32; 14] = [0.0; 14]
+    gate: SpeechGate = SpeechGate {}
+    detector: Detector = Detector {}
+}
+
+@derive(Copy)
+priv struct Recovery {
+    url: Obj = Obj {}
+    gate: Obj = Obj {}
+    ticket: u64 = 0
+    saved: bool = true
+    blocked: bool = false
+    due: f64 = 0.0
+    revision: u64 = 0
+}
+
+priv struct Jobs {
+    serial: u64 = 1
+    generation: u64 = 1
+    analysis: Obj = Obj {}
+    pending_file: Obj = Obj {}
+    export_task: Obj = Obj {}
+    export_label: str = ""
+    last_take: Obj = Obj {}
+    recovery: Recovery = Recovery {}
+}
+
+// One main-thread owner. All asynchronous work returns an inbox event.
+// The GPU, AVAudioEngine and file exporters never borrow the mutable book.
+priv struct Studio {
+    library: Library
+    book: Book
+    inbox: Obj
+    ai: Conductor
+    equipment: SoundDesk = SoundDesk {}
+    mic: RecordingState = RecordingState {}
+    jobs: Jobs = Jobs {}
+    banner: Banner = Banner {}
+    input: str = ""
+    correction: f64 = 0.0
+    testing: bool = false
+    refresh: u64 = 1
+}
+
+priv fn settings() -> Obj needs { Mac } { cls(c"NSUserDefaults").get(c"standardUserDefaults") }
+
+priv fn new_studio(root: Obj, session: Obj, testing: bool) -> Studio needs { Mac } fails { Problem } {
+    let library = open_library(root)?
+    let inbox = array().keep()
+    let book = new_book(library.examples[0].song, Obj {}, Obj {}, false)
+    let ai = new_conductor(session, inbox)
+    let studio = Studio { library: move library, book: move book, inbox, ai: move ai, testing }
+    studio.library.root = root.keep()
+    studio.jobs.recovery.gate = dict().keep()
+    if !testing {
+        studio.jobs.recovery.url = recovery_url().keep()
+        studio.input = settings().one(c"stringForKey:", ns("microphone")).text()
+        studio.correction = settings().one(c"objectForKey:", ns("inputCorrection")).double(c"doubleValue").clamp(-250.0, 250.0)
+    }
+    studio
+}
+
+priv fn show(mut st: Studio, text: str, error: bool) needs { Mac } {
+    if text.is_empty() { return }
+    st.banner = Banner { text: text.clone(), error, expires: Mac.now() + (if error { 7.0 } else { 2.7 }) }
+    st.refresh += 1
+}
+
+priv fn job_error(event: Obj) needs { Mac } fails { Problem } {
+    let error = event.item("error")
+    if !error.nil() { fail .Notice(error.text()) }
+}
+
+priv fn available(d: SoundDesk) -> bool { !d.player.device.is_null() && !d.output.nil() }
+priv fn processing(st: Studio) -> bool { !st.jobs.analysis.nil() || !st.equipment.clip_job.nil() }
+priv fn active(st: Studio) -> bool { st.equipment.transport.playing || st.equipment.transport.pending }
+priv fn working(st: Studio) -> bool { st.book.recording || !st.jobs.analysis.nil() || composing(st.ai) || !st.ai.voices.is_empty() }
+
+priv fn supersede(mut job: Obj) needs { Mac } {
+    cancel_job(job)
+    job.clear()
+}
+
+priv fn release_studio(mut st: Studio) needs { StudioServices, std.Unsafe } {
+    close_input(st.mic.receiver)
+    st.mic.receiver.clear()
+    close_conductor(mut st.ai)
+    close_midi(mut st.equipment.midi)
+    supersede(mut st.equipment.clip_job)
+    supersede(mut st.jobs.analysis)
+    supersede(mut st.jobs.pending_file)
+    supersede(mut st.jobs.export_task)
+    st.equipment.output.send(c"stop")
+    st.equipment.output.clear()
+    close_player(mut st.equipment.player)
+    st.equipment.clips.clear()
+    st.equipment.bank.clear()
+    st.jobs.last_take.clear()
+    st.jobs.recovery.url.clear()
+    st.jobs.recovery.gate.clear()
+    close_book(mut st.book)
+    st.inbox.clear()
+    st.library.root.clear()
+}

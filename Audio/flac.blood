@@ -1,0 +1,22 @@
+namespace audio
+
+// The bank is interleaved signed PCM16. Keep that representation until
+// playback instead of expanding all 112 million samples to f32 on launch.
+pub struct InstrumentPCM {
+    pub bytes: Vec<u8>
+    pub channels: u64
+}
+
+pub fn decode_instrument(bytes: [u8]) -> Option<InstrumentPCM> {
+    let .Ok(info) = try flac.probe(bytes) else { return .None }
+    let frames = info.samples_per_channel
+    let format = info.format
+    if frames < 8 || frames > 60000000 || format.sample_rate != 44100 || format.bits_per_sample != 16 ||
+       (format.channels != 1 && format.channels != 2) { return .None }
+    let channels = format.channels.to_u64()
+    let length = frames*channels*2
+    let pcm = Vec.with_capacity<u8>(length)
+    let .Ok(actual) = try flac.decode_into(bytes,length,mut pcm) else { return .None }
+    if pcm.len() != length || actual != format { return .None }
+    .Some(InstrumentPCM { bytes: move pcm, channels })
+}

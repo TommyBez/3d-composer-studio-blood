@@ -1,0 +1,50 @@
+namespace audio
+
+priv fn splat(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+priv fn quad(v: [f32; 4]) -> simd<f32, 4> { std.simd.f32x4.from_array(v) }
+priv fn lanes(v: simd<f32, 4>) -> [f32; 4] { std.simd.f32x4.to_array(v) }
+priv fn lane(v: simd<f32, 4>, index: u64) -> f32 { std.simd.f32x4.lane(v, index) }
+priv fn load4(samples: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(samples, at) }
+priv fn store4(x: simd<f32, 4>, mut samples: [f32], at: u64) { std.simd.f32x4.store_slice(x, mut samples, at) }
+priv fn floor4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = lanes(v)
+    quad([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+priv fn step4(mut p: simd<f32, 4>, dx: simd<f32, 4>) -> simd<f32, 4> {
+    let next = p + dx
+    let one = splat(1.0)
+    p = std.simd.f32x4.select(next >= one, next - one, next)
+    p
+}
+priv fn sums(a: simd<f32, 4>, b: simd<f32, 4>) -> (f32, f32) {
+    let x = lanes(a)
+    let y = lanes(b)
+    ((x[0] + x[2]) + (x[1] + x[3]), (y[0] + y[2]) + (y[1] + y[3]))
+}
+
+priv fn transpose(src: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    let a = lanes(src[0])
+    let b = lanes(src[1])
+    let c = lanes(src[2])
+    let d = lanes(src[3])
+    [quad([a[0], b[0], c[0], d[0]]), quad([a[1], b[1], c[1], d[1]]),
+     quad([a[2], b[2], c[2], d[2]]), quad([a[3], b[3], c[3], d[3]])]
+}
+
+priv fn sines(phase: simd<f32, 4>) -> simd<f32, 4> {
+    let quarter = splat(0.25)
+    let fold = std.simd.f32x4.abs(phase - floor4(phase + quarter) - quarter)
+    let x = splat(TAU) * (quarter - fold)
+    let xx = x * x
+    let tail = splat(-0.00019809) + splat(0.000002606) * xx
+    let mid = splat(-0.16666657) + xx * (splat(0.00833296) + xx * tail)
+    x * (splat(1.0) + xx * mid)
+}
+
+priv fn saws(phase: simd<f32, 4>, dx: simd<f32, 4>) -> simd<f32, 4> {
+    let one = splat(1.0)
+    let slope = one / dx
+    let after = std.simd.f32x4.min(phase * slope - one, splat(0.0))
+    let before = std.simd.f32x4.max((phase - one) * slope + one, splat(0.0))
+    phase + phase - one + after * after - before * before
+}

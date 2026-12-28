@@ -1,0 +1,123 @@
+namespace orbita
+
+// NSURLSession delivers completions asynchronously. There is only one
+// in-flight send per socket, including the initial and final JSON frames.
+priv fn flush_voice(mut r: Recognition, inbox: Obj) needs { Mac, Network, objc.BlockRuntime } {
+    if r.sending || r.socket.nil() || r.outgoing.count() == 0 { return }
+    r.sending = true
+    let packet = dequeue(r.outgoing)
+    send_packet(r.socket, packet, inbox, r.token)
+}
+
+priv fn open_voice(mut c: Conductor, key: str) needs { Mac, Network, MacMath, objc.BlockRuntime } fails { Problem } {
+    if c.voices.len() >= 5 {
+        c.hands_free = false
+        fail .Notice("Five requests queued. Listening paused.")
+    }
+    let socket = speech_socket(c.session, key)
+    if socket.nil() { fail .Notice(NO_SPEECH) }
+    c.serial += 1
+    let r = Recognition {
+        token: c.serial, until: Mac.now() + SPEECH_TIMEOUT.to_f64(), socket: socket.keep(), outgoing: array().keep(),
+        taps: voice_filter(), past: history()
+    }
+    socket.send(c"resume")
+    r.outgoing.add(ns(SPEECH_START))
+    flush_voice(mut r, c.inbox)
+    await_message(socket, c.inbox, r.token)
+    c.voices.push(move r)
+}
+
+priv fn stream_voice(mut c: Conductor, input: [f32]) needs { Mac, Network, objc.BlockRuntime } {
+    if c.voices.is_empty() || input.is_empty() { return }
+    let i = c.voices.len() - 1
+    if c.voices[i].closed || c.voices[i].ready { return }
+    let packet = speech_bytes(input, c.voices[i].taps, mut c.voices[i].past)
+    let offset = 0u64
+    while offset < packet.len() {
+        let end = std.num.min(offset + SPEECH_CHUNK, packet.len())
+        c.voices[i].outgoing.add(data_ref(packet[offset..end]))
+        offset = end
+    }
+    flush_voice(mut c.voices[i], c.inbox)
+}
+
+priv fn end_voice(mut c: Conductor, move pcm: Vec<f32>) needs { Mac, Network, objc.BlockRuntime } {
+    if c.voices.is_empty() { return }
+    let i = c.voices.len() - 1
+    if c.voices[i].closed { return }
+    c.voices[i].closed = true
+    c.voices[i].utterance = move pcm
+    if !c.voices[i].ready {
+        c.voices[i].outgoing.add(ns(SPEECH_DONE))
+        flush_voice(mut c.voices[i], c.inbox)
+    }
+}
+
+priv fn speech_event(mut c: Conductor, event: Obj) needs { Mac, Network, objc.BlockRuntime } fails { Problem } {
+    let token = event.token()
+    for i in 0..c.voices.len() {
+        if c.voices[i].token != token || c.voices[i].ready { continue }
+        if event.kind() == "voiceSent" {
+            c.voices[i].sending = false
+            flush_voice(mut c.voices[i], c.inbox)
+            return
+        }
+        let bytes = event.item("data")
+        if bytes.nil() || bytes.word(c"length") > SPEECH_MAX { fail .Notice(NO_SPEECH) }
+        let result = receive_speech(c.voices[i].text, bytes.bytes())?
+        if !composing(c) && i == 0 && result.updated { c.transcript = result.text.clone() }
+        c.voices[i].text = move result.text
+        if result.finished {
+            c.voices[i].ready = true
+            finish_recognition(mut c.voices[i], true)
+        } else { await_message(c.voices[i].socket, c.inbox, token) }
+        return
+    }
+}
+
+priv fn check_speech(c: Conductor, now: f64) fails { Problem } {
+    for voice in c.voices {
+        if !voice.ready && now > voice.until { fail .Notice("Speech recognition timed out.") }
+    }
+}
+
+priv fn voice_ready(c: Conductor) -> bool {
+    !composing(c) && !c.voices.is_empty() && c.voices[0].closed && c.voices[0].ready
+}
+
+// Transcription may run in parallel. Composition always runs in the order
+// captured so that "make it an organ" sees the track just created.
+priv fn dispatch_voice(mut c: Conductor, book: Book, rules: str, key: str) -> str
+    needs { Mac, Network, objc.BlockRuntime } fails { Problem } {
+    if !voice_ready(c) { return "" }
+    let .Ok(request) = try c.voices.remove(0) else { return "" }
+    c.transcript = ""
+    if request.text.is_empty() {
+        if c.hands_free { return "" }
+        return "No command detected"
+    }
+    compose(mut c, book, rules, request.text, key, move request.utterance)?
+    ""
+}
+
+@derive(Copy)
+priv enum ListenResult { Waiting, Timeout, Detected }
+
+priv fn command_samples(mut c: Conductor, mut gate: SpeechGate, mut detector: Detector, key: str, pcm: [f32])
+    -> ListenResult needs { Mac, MacMath, Network, objc.BlockRuntime, std.Unsafe } fails { Problem } {
+    let frames = detect_speech(mut detector, pcm)?
+    let result: ListenResult = .Waiting
+    for frame in frames {
+        let packet = gate_voice(mut gate, frame.pcm, frame.probability, c.hands_free)
+        if packet.timed_out { return .Timeout }
+        if packet.opening { open_voice(mut c, key)? }
+        if !packet.data.is_empty() { stream_voice(mut c, packet.data) }
+        if packet.finished {
+            end_voice(mut c, finish_phrase(mut gate))
+            result = .Detected
+            if !c.hands_free { break }
+        }
+    }
+    result
+}

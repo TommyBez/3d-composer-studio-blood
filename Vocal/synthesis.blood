@@ -1,0 +1,144 @@
+namespace vocal
+
+// WORLD pulse-synchronous synthesis, M. Morise (see LICENSE.txt).
+@derive(Copy)
+priv struct Pulse { at: u64, shift: f64, voiced: bool }
+
+priv fn pulse_train(f0: [f64], size: u64) -> Vec<Pulse> needs { World } {
+    let n = f0.len()
+    let pitch = zeros(n + 1)
+    let activity = zeros(n + 1)
+    for i in 0..n {
+        if f0[i] >= FS / LENGTH.to_f64() + 1.0 {
+            pitch[i] = f0[i]
+            activity[i] = 1.0
+        }
+    }
+    pitch[n] = 2.0 * pitch[n - 1] - pitch[n - 2]
+    activity[n] = 2.0 * activity[n - 1] - activity[n - 2]
+    let pulses: Vec<Pulse> = []
+    let phase = 0.0f64
+    let previous = 0.0f64
+    let last_voiced = false
+    let j = 0u64
+    for i in 0..size {
+        let time = i.to_f64() / FS
+        while j + 1 < n && (j + 1).to_f64() * 0.005 <= time { j += 1 }
+        let x = j.to_f64() * 0.005
+        let ratio = (time - x) / ((j + 1).to_f64() * 0.005 - x)
+        let active = activity[j] + ratio * (activity[j + 1] - activity[j]) > 0.5
+        let hz = if active { std.f64.fma(ratio, pitch[j + 1] - pitch[j], pitch[j]) } else { 500.0 }
+        phase += TAU * hz / FS
+        let now = World.modulo(phase, TAU)
+        if i > 0 && (now - previous).abs() > PI {
+            let y = previous - TAU
+            pulses.push(Pulse { at: i - 1, shift: (-y / (now - y)) / FS, voiced: last_voiced })
+        }
+        previous = now
+        last_voiced = active
+    }
+    pulses
+}
+
+priv fn dc_remover() -> Vec<f64> needs { World } {
+    let out = zeros(LENGTH)
+    let sum = 0.0f64
+    for i in 0..LENGTH / 2 {
+        out[i] = 0.5 - 0.5 * World.cos(TAU * (i + 1).to_f64() / (1.0 + LENGTH.to_f64()))
+        sum += 2.0 * out[i]
+    }
+    for i in 0..LENGTH / 2 {
+        out[i] /= sum
+        out[LENGTH - i - 1] = out[i]
+    }
+    out
+}
+
+priv fn periodic_response(mut p: Transform, spectrum: [f64], ratio: [f64], pulse: Pulse,
+                          remover: [f64]) -> Vec<f64> needs { World } {
+    let out = zeros(LENGTH)
+    if !pulse.voiced || ratio[0] > 0.999 { return out }
+    let log_values = [World.log(std.f64.fma(spectrum[i], 1.0 - ratio[i], GUARD)) / 2.0 for i in 0..BINS]
+    let z = bins(LENGTH)
+    minimum_phase(mut p, log_values, mut z)
+    let coefficient = TAU * pulse.shift * FS / LENGTH.to_f64()
+    for i in 0..BINS {
+        let re = World.cos(coefficient * i.to_f64())
+        let im = std.f64.fma(-re, re, 1.0).max(0.0).sqrt()
+        let bin = z[i]
+        z[i] = Complex { re: std.f64.fma(bin.re, re, bin.im * im), im: std.f64.fma(bin.im, re, -bin.re * im) }
+    }
+    let wave = zeros(LENGTH)
+    inverse(mut p, z, mut wave)
+    let sum = 0.0f64
+    for i in 0..LENGTH / 2 { sum += wave[i] }
+    for i in 0..LENGTH / 2 {
+        out[i] = -sum * remover[i]
+        out[i + LENGTH / 2] = std.f64.fma(-sum, remover[i + LENGTH / 2], wave[i])
+    }
+    out
+}
+
+priv fn noise_response(mut p: Transform, spectrum: [f64], ratio: [f64], voiced_now: bool,
+                       size: u64, mut rng: Noise) -> Vec<f64> needs { World } {
+    if size == 0 { return zeros(LENGTH) }
+    let noise = zeros(std.num.min(size, LENGTH))
+    let mean = 0.0f64
+    for v in mut noise {
+        v = normal(mut rng)
+        mean += v
+    }
+    mean /= noise.len().to_f64()
+    for v in mut noise { v -= mean }
+    let source = bins(LENGTH)
+    forward(mut p, noise, mut source)
+    let logs = zeros(BINS)
+    for i in 0..BINS {
+        let value = if voiced_now { spectrum[i] * ratio[i] } else { spectrum[i] }
+        logs[i] = World.log(value) / 2.0
+    }
+    let response = bins(LENGTH)
+    minimum_phase(mut p, logs, mut response)
+    for i in 0..BINS { response[i] = product(response[i], source[i]) }
+    let wave = zeros(LENGTH)
+    inverse(mut p, response, mut wave)
+    wave
+}
+
+priv fn synthesize(pitch: [f64], spectrum: [f64], noise: [f64], size: u64) -> Vec<f64> needs { World } {
+    let rng = Noise {}
+    let result = zeros(size)
+    let train = pulse_train(pitch, size)
+    if train.len() < 2 { return result }
+    let p = transform(LENGTH)
+    let remover = dc_remover()
+    let energy = zeros(BINS)
+    let ratio = zeros(BINS)
+    // The final pulse has zero noise samples and hence zero contribution.
+    for i in 0..train.len() - 1 {
+        let pulse = train[i]
+        let count = train[i + 1].at - pulse.at
+        let position = (pulse.at.to_f64() / FS) / 0.005
+        let a = std.num.min(pitch.len() - 1, position.floor().to_u64())
+        let b = std.num.min(pitch.len() - 1, position.ceil().to_u64())
+        let t = if a == b { 0.0 } else { position - a.to_f64() }
+        for j in 0..BINS {
+            let lo = a * BINS + j
+            let hi = b * BINS + j
+            energy[j] = std.f64.fma(1.0 - t, spectrum[lo].abs(), t * spectrum[hi].abs())
+            let ap = std.f64.fma(1.0 - t, noise[lo].clamp(0.001, 1.0 - GUARD), t * noise[hi].clamp(0.001, 1.0 - GUARD))
+            ratio[j] = ap * ap
+        }
+        let periodic = periodic_response(mut p, energy, ratio, pulse, remover)
+        let random = noise_response(mut p, energy, ratio, pulse.voiced, count, mut rng)
+        let gain = count.to_f64().sqrt()
+        let offset = pulse.at.to_i64() - (LENGTH / 2).to_i64() + 1
+        let first = std.num.max(0i64, -offset).to_u64()
+        let end = std.num.min(LENGTH, (size.to_i64() - offset).to_u64())
+        for j in first..end {
+            let value = std.f64.fma(periodic[j], gain, random[(j + LENGTH / 2) % LENGTH])
+            result[(offset + j.to_i64()).to_u64()] += value / LENGTH.to_f64()
+        }
+    }
+    result
+}

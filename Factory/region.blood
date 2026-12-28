@@ -1,0 +1,159 @@
+namespace factory
+
+@derive(std.Json, Eq, Copy)
+priv struct Region {
+    key: u64
+    cents: f64
+    velocity: u64
+    length: u64
+    @std.Json(rename: "loop")
+    seam: u64
+    offset: u64
+}
+
+@derive(std.Json, Eq)
+priv struct Instrument {
+    sound: str
+    regions: Vec<Region> = []
+}
+
+priv fn samples(seconds: f64) -> u64 { std.f64.round_ties_even(seconds*RATE.to_f64()).to_u64() }
+
+priv fn stereo_bank(sound: str) -> bool {
+    sustains(sound) || sound == "vibraphone" || sound == "harp"
+}
+
+priv fn max_length(sound: str, key: u64) -> u64 {
+    if sustains(sound) { return samples(3.85) }
+    if sound == "piano" || sound == "vibraphone" || sound == "harp" { return samples(5.6) }
+    if sound != "live" { return samples(3.6) }
+    let duration = match key {
+        42 => 0.50f64
+        44 => 0.48
+        46 => 1.55
+        36 => 1.05
+        38 => 1.08
+        37 => 0.70
+        _ => 3.80
+    }
+    samples(duration)
+}
+
+priv fn level_at(data: [f64], stride: u64, frame: u64) -> f64 {
+    let v = data[frame*stride].abs()
+    if stride > 1 { v.max(data[frame*stride+1].abs()) } else { v }
+}
+
+// Start fractionally before the attack and retain a short natural decay.
+priv fn trim(data: [f64], item: Sample, stride: u64) -> Vec<f64> fails { Failure } {
+    let peak = 0.0f64
+    for s in data { peak = peak.max(s.abs()) }
+    require(peak.is_finite() && peak > 0.0,"Silent sample ${item.path}.")?
+    let held = sustains(item.sound)
+    let threshold = peak*(if held { 0.04f64 } else { 0.012f64 })
+    let start = 0u64
+    let frames = data.len()/stride
+    while start < frames && level_at(data,stride,start) <= threshold { start += 1 }
+    let lead = if held { samples(0.012) } else { samples(0.002) }
+    start = if start > lead { start-lead } else { 0 }
+    let last = frames-1
+    while last > 0 && level_at(data,stride,last) <= peak*0.002 { last -= 1 }
+    let end = std.num.min(start+max_length(item.sound,root_note(item)),std.num.min(frames,last+samples(0.08)))
+    let block = 1543*stride
+    require(end > start && (end-start)*stride >= block,"Short sample ${item.path}.")?
+    let src = data[start*stride..end*stride]
+    // 35 ms RMS blocks spanning all microphones. The sampler handles the
+    // loudness difference between velocity layers at play time.
+    let loudest = 0.0f64
+    for i in 0..src.len()/block {
+        let power = 0.0f64
+        for j in 0..block { let v = src[i*block+j]; power += v*v }
+        loudest = loudest.max(power)
+    }
+    let gain = (0.9/peak).min(0.205/(loudest/block.to_f64()).sqrt())
+    [v*gain for v in src]
+}
+
+priv fn fades(mut audio: [f64], stride: u64, drum: bool) {
+    let len = audio.len()/stride
+    let intro = std.num.min(samples(0.001),len/8)
+    let outro = std.num.min(samples(if drum { 0.035 } else { 0.24 }),len/4)
+    for i in 0..intro {
+        let gain = i.to_f64()/(intro-1).to_f64()
+        for k in 0..stride { audio[i*stride+k] *= gain }
+    }
+    for i in 0..outro {
+        let gain = std.f64.cos(i.to_f64()*(PI*0.5)/(outro-1).to_f64())
+        for k in 0..stride { audio[(len-outro+i)*stride+k] *= gain*gain }
+    }
+}
+
+priv fn sustain_loop(mut audio: Vec<f64>, stride: u64) -> u64 {
+    let frames = audio.len()/stride
+    if frames <= RATE { return 0 }
+    let link = std.num.min(samples(0.275),frames/6)
+    let from = std.num.max(samples(0.36),frames/3)
+    let end = frames-samples(0.34)
+    audio.truncate(end*stride)
+    for i in 0..link {
+        let phase = i.to_f64()*(PI*0.5)/(link-1).to_f64()
+        let a = std.f64.cos(phase)
+        let b = std.f64.sin(phase)
+        for k in 0..stride {
+            let at = (end-link+i)*stride+k
+            audio[at] = audio[at]*a+audio[(from+i)*stride+k]*b
+        }
+    }
+    from+link
+}
+
+priv fn append_region(mut pcm: Vec<i16>, item: Sample, move source: pcm.Sound, taps: [f64])
+    -> Region needs { vocal.World } fails { Failure } {
+    let cents = tuning(source,item)
+    let stereo = stereo_bank(item.sound)
+    let stride = if stereo { 2u64 } else { 1u64 }
+    require(!stereo || source.channels == 2,"Expected two microphones for ${item.path}.")?
+    let resampled = clean(move source,stereo,taps)
+    let audio = trim(resampled,item,stride)?
+    fades(mut audio,stride,percussion(item.sound))
+    let seam = if sustains(item.sound) { sustain_loop(mut audio,stride) } else { 0u64 }
+    let length = audio.len()/stride
+    let offset = pcm.len()/stride
+    pcm.reserve(audio.len())
+    for v in audio {
+        if !(v.abs() < 1.01) { fail .Message("Invalid level in ${item.path}.") }
+        // Match the source bank's full PCM16 range and round to nearest
+        // even at half a step. Only the FLAC compression is left to the codec.
+        let sample = std.f32.round_ties_even(v.to_f32()*32768.0).clamp(-32768.0,32767.0)
+        pcm.push(sample.to_i16())
+    }
+    Region { key: root_note(item), cents, velocity: item.velocity, length, seam, offset }
+}
+
+priv fn write_banks(items: [Sample], lib: Codec, cache: str, folder: str)
+    needs { Build, FileCodec, vocal.World } fails { Failure } {
+    let taps = resampling_kernel()
+    let sets: Vec<Instrument> = []
+    let i = 0u64
+    while i < items.len() {
+        let sound = items[i].sound
+        let bank = Instrument { sound: sound.clone() }
+        let pcm: Vec<i16> = []
+        let channels = if stereo_bank(sound) { 2u64 } else { 1u64 }
+        while i < items.len() && items[i].sound == sound {
+            let item = items[i]
+            verify_source(cache,item)?
+            let raw = decode(lib,"$cache/${item.file}")?
+            bank.regions.push(append_region(mut pcm,item,move raw,taps)?)
+            i += 1
+        }
+        let path = "$folder/$sound.flac"
+        encode(lib,path,pcm,channels)?
+        std.sys.Stdio.eprintln("$sound · ${bank.regions.len()} regions · ${pcm.len()/channels} frames")
+        sets.push(move bank)
+    }
+    require(sets.len() == 22,"Expected 22 instruments.")?
+    // The original manifest uses an integer sentinel for an untuned take.
+    let json = std.json.encode(sets).replace(r#""cents":0.0,"#,r#""cents":0,"#)
+    store("$folder/Bank.json","$json\n")?
+}

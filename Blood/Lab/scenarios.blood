@@ -1,0 +1,155 @@
+namespace orbita
+
+// Same musical tasks and acceptance criteria as the published desktop
+// comparison. Conflicts and invalid instructions count as failures.
+priv fn initial_score(task: str, catalog: [Instrument]) -> Score needs { Mac } fails { Problem } {
+    if task == "harmony" || task == "song" || task == "odd" || task == "duet" {
+        return Score { bpm: 100.0, chords: ["Am","F","C","G"] }
+    }
+    let base = propose(Score {},catalog,"",[],[
+        "bpm 122","chords Dm7 Dm7 Fmaj7 G","track a synth","level a 63","reverb a 12",
+        "part a 0:*:14@81","track b electric","level b 81","part b 0:R:3@95 6:R:2@82 10:R:4@96"
+    ])?.session
+    if task == "exact" {
+        base = propose(base,catalog,"",[],[
+            "track c live",
+            "part c 0:36:1@100 2:42:1@51 4:38:1@95 6:42:1@62 8:36:1@100 10:42:1@57 12:38:1@93 14:42:1@67"
+        ])?.session
+    }
+    if task == "shift" {
+        let v = channel("v",catalog[patch_number(catalog,"aahs")],3)
+        v.take = .Some(Recording { id: uuid(), bpm: 122.0, style: "natural" })
+        base.tracks.push(move v)
+    }
+    identify(mut base)
+    base
+}
+
+priv fn sound_index(s: Score, patch: str) -> Option<u64> {
+    for i in 0..s.tracks.len() { if s.tracks[i].sound == patch { return .Some(i) } }
+    .None
+}
+
+priv fn in_span(track: Track, start: f64, end: f64) -> bool {
+    for n in track.notes { if n.at >= start && n.at < end { return true } }
+    false
+}
+
+priv fn rhythm_answer(t: Track, live: bool) -> bool {
+    if live {
+        let hats: Vec<f64> = []
+        let fill = false
+        let ghost = false
+        for n in t.notes {
+            if (n.pitch == 42 || n.pitch == 46) && n.at-n.at.floor() == 0.5 { hats.push(n.at) }
+            if (n.pitch == 41 || n.pitch == 45 || n.pitch == 48) && n.at >= 12.0 { fill = true }
+            if n.pitch == 38 && n.velocity < 60 { ghost = true }
+        }
+        return t.sound == "live" && hats == [i.to_f64()+0.5 for i in 0..15] && fill && ghost
+    }
+    if t.sound != "machine" { return false }
+    for pitch in [36i64,39,46] {
+        let expected: Vec<f64> = []
+        for i in 0..16 {
+            if pitch == 39 && i%2 == 0 { continue }
+            expected.push(i.to_f64()+(if pitch == 46 { 0.5f64 } else { 0.0f64 }))
+        }
+        if [n.at for n in t.notes if n.pitch == pitch] != expected { return false }
+    }
+    true
+}
+
+priv fn odd_answer(s: Score) -> bool {
+    if s.chords.len() != 8 || meter_name(s.meter) != "7/8" || s.bpm != 116.0 || s.tracks.len() != 3 { return false }
+    let .Some(a) = sound_index(s,"flute") else { return false }
+    let .Some(b) = sound_index(s,"nylon") else { return false }
+    let .Some(c) = sound_index(s,"upright") else { return false }
+    let flute = s.tracks[a]
+    let p = [n.pitch for n in flute.notes if n.at >= 7.0 && n.at < 10.5]
+    let q = [n.pitch for n in flute.notes if n.at >= 21.0 && n.at < 24.5]
+    if p.len() < 3 || q.len() < 3 { return false }
+    for i in 0..3u64 { if q[i] != p[i]+5 { return false } }
+    p[1]-p[0] == 3 && p[2]-p[1] == 2 && !in_span(s.tracks[b],14.0,17.5)
+        && !in_span(flute,14.0,17.5) && in_span(s.tracks[c],14.0,17.5)
+}
+
+priv fn song_answer(s: Score) -> bool {
+    if meter_name(s.meter) != "3/4" || s.chords.len() != 8 || s.bpm != 97.0 || s.tracks.len() != 3 { return false }
+    let .Some(i) = sound_index(s,"clarinet") else { return false }
+    let c = s.tracks[i]
+    sound_index(s,"vibraphone").is_some() && (sound_index(s,"upright").is_some() || sound_index(s,"contrabass").is_some())
+        && !c.notes.is_empty() && c.notes[0].at >= 6.0 && c.notes[0].at < 9.0 && in_span(c,18.0,21.0)
+}
+
+priv fn duet_answer(s: Score) -> bool {
+    if s.bpm != 88.0 || s.chords.len() != 8 || s.tracks.len() != 2 || song_key(s) != "Fm" { return false }
+    let .Some(a) = sound_index(s,"piano") else { return false }
+    let .Some(b) = sound_index(s,"cello") else { return false }
+    let p = s.tracks[a].notes
+    let c = s.tracks[b].notes
+    !p.is_empty() && !c.is_empty() && p[p.len()-1].pitch < c[c.len()-1].pitch &&
+        p[p.len()-1].at >= 16.0 && c[c.len()-1].at >= 16.0
+}
+
+
+priv fn conforms(task: str, initial: Score, result: Draft, edits: [str], catalog: [Instrument]) -> bool {
+    let s = result.session
+    let parts = s.tracks
+    if (task == "fx" || task == "mix" || task == "spot") && parts.len() != 2 { return false }
+    match task {
+        "fx" => parts[0].sound == "organ" && parts[0].phaser > 0.0 && parts[0].rotary > 0.0 &&
+                parts[0].notes == initial.tracks[0].notes && parts[1] == initial.tracks[1]
+        "mix" => parts[1].level == 0.7 && parts[0].mute && parts[1].pan == 0.5
+        "record" => result.actions.len() == 1 && result.actions[0].kind == "record" &&
+                    result.actions[0].mode == "melody" && s == initial
+        "shift" => {
+            if parts.is_empty() { return false }
+            if parts[parts.len()-1].take is .Some(t) { return t.style == "bright" }
+            false
+        }
+        "silence" => edits.is_empty()
+        "harmony" => s.bpm == 122.0 && s.chords == ["Dm7","Dm7","Fmaj7","G"] &&
+                     parts.len() == 1 && parts[0].sound == "synth" && !parts[0].notes.is_empty()
+        "spot" => {
+            let at: Vec<f64> = []
+            for n in parts[1].notes {
+                if n.at < 8.0 || n.at >= 12.0 { continue }
+                if n.pitch != 41 || n.length != 1.0 { return false }
+                at.push(n.at)
+            }
+            at == [8.0,10.0] && [n.clone() for n in parts[1].notes if n.at < 8.0 || n.at >= 12.0] ==
+                [n.clone() for n in initial.tracks[1].notes if n.at < 8.0 || n.at >= 12.0]
+        }
+        "add" | "rhythm" | "context" => {
+            if parts.len() < 2 || parts[0] != initial.tracks[0] || parts[1] != initial.tracks[1] { return false }
+            if task == "add" {
+                if parts.len() < 4 || sound_index(s,"tamb").is_none() { return false }
+                for i in 2u64..parts.len() {
+                    if pitched(parts[i],catalog) && in_span(parts[i],12.0,beats(s)) { return true }
+                }
+            } else {
+                for t in parts {
+                    if catalog[patch_number(catalog,t.sound)].family == "Drum kits" { return rhythm_answer(t,task == "context") }
+                }
+            }
+            false
+        }
+        "exact" => {
+            if parts.len() != 3 { return false }
+            let old = initial.tracks[2].notes
+            let after = parts[2].notes
+            if after.len() != old.len()+2 { return false }
+            for n in old {
+                for m in after {
+                    if n.pitch == m.pitch && n.at == m.at && n.length == m.length && n.velocity == m.velocity { break }
+                } else { return false }
+            }
+            [n.at for n in after if n.pitch == 38 && n.velocity == 34] == [6.875,14.875]
+        }
+        "song" => song_answer(s)
+        "odd" => odd_answer(s)
+        "duet" => duet_answer(s)
+        _ => false
+    }
+}
+

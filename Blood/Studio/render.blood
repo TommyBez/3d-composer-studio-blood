@@ -1,0 +1,187 @@
+namespace orbita
+
+priv const EXPORT_BLOCK: u64 = 4096
+priv const CANCELLED: str = "Cancelled"
+priv const FILE_TIME: str = "Choose an export of 30 minutes or less."
+
+priv struct Stereo { left: Vec<f32>, right: Vec<f32> }
+priv fn stereo(n: u64) -> Stereo { Stereo { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) } }
+
+priv fn set_progress(job: Obj, value: f64) needs { Mac } {
+    if job.nil() { return }
+    let _ = Mac.enter(job)
+    job.set("progress", decimal(value.clamp(0.0, 1.0)))
+    let _ = Mac.leave(job)
+}
+
+priv fn progress_of(job: Obj) -> f64 needs { Mac } {
+    if job.nil() { return 0.0 }
+    let _ = Mac.enter(job)
+    defer { let _ = Mac.leave(job) }
+    job.item("progress").double(c"doubleValue")
+}
+
+priv fn cancel_job(job: Obj) needs { Mac } {
+    if job.nil() { return }
+    let _ = Mac.enter(job)
+    job.set("cancel", number(1))
+    let _ = Mac.leave(job)
+}
+
+priv fn check_job(job: Obj) needs { Mac } fails { Problem } {
+    if job.nil() { return }
+    let _ = Mac.enter(job)
+    defer { let _ = Mac.leave(job) }
+    if !job.item("cancel").nil() { fail .Notice(CANCELLED) }
+}
+
+priv fn export_plan(song: Score, loops: i64, seamless: bool) -> Timeline fails { Problem } {
+    let plan = timeline(frame_count(song).to_i64(), loops, audio.latency().to_i64(), seamless)
+    if plan.end <= 0 { fail .Notice(FILE_TIME) }
+    plan
+}
+
+priv fn start_render(mut player: Player, song: Score, catalog: [Instrument], clips: Obj, loops: i64, seamless: bool)
+    needs { Mac, MacMath, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    validate(song, catalog)?
+    update_player(mut player, song, catalog, clips)?
+    audio.looping(player.device, seamless || loops > 1)
+    audio.play(player.device, true)
+}
+
+priv fn pull_block(device: std.ffi.MutPtr<audio.Device>, work: u64, n: u64, mut block: Stereo)
+    needs { SoundFile, audio.Math, audio.Words, audio.Silence, std.Unsafe } {
+    let a = std.ffi.MutPtr.from_raw<f32>(work)
+    let b = a.add(EXPORT_BLOCK)
+    audio.render(device, a, b, n.to_u32())
+    let _ = SoundFile.load(mut block.left, a.raw(), n * 4)
+    let _ = SoundFile.load(mut block.right, b.raw(), n * 4)
+}
+
+priv fn bounce(song: Score, catalog: [Instrument], bank: std.ffi.MutPtr<audio.Library>, clips: Obj,
+               loops: i64, seamless: bool, job: Obj) -> Stereo
+    needs { Mac, MacMath, SoundFile, audio.Math, audio.Heap, audio.Words, audio.Silence, std.Unsafe } fails { Problem } {
+    let plan = export_plan(song, loops, seamless)?
+    let player = open_player(bank)?
+    defer close_player(mut player)
+    start_render(mut player, song, catalog, clips, loops, seamless)?
+    let work = audio.Heap.allocate(2 * EXPORT_BLOCK, 4)
+    if work == 0 { fail .Notice("Out of memory while rendering audio.") }
+    defer audio.Heap.release(work)
+    let block = stereo(EXPORT_BLOCK)
+    let edge = stereo(plan.overlap.to_u64())
+    let output = stereo((plan.end - plan.start).to_u64())
+    let frame = 0i64
+    let reported = -1i64
+    while frame < plan.end {
+        let w = render_window(plan, frame, EXPORT_BLOCK.to_i64())
+        let n = w.count.to_u64()
+        if w.stop_loop { audio.looping(player.device, false) }
+        pull_block(player.device, work, n, mut block)
+        let first = std.num.max(0i64, frame - plan.start).to_u64()
+        let end = first + n - w.skip.to_u64()
+        assert render_edge(plan, frame, block.left[..n], mut edge.left, mut output.left[first..end])
+        assert render_edge(plan, frame, block.right[..n], mut edge.right, mut output.right[first..end])
+        frame += w.count
+        let percent = frame * 100 / plan.end
+        if !job.nil() && reported != percent {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            check_job(job)?
+            set_progress(job, percent.to_f64() * 0.006)
+            reported = percent
+        }
+    }
+    output
+}
+
+priv fn write_wav(mix: Stereo, url: Obj, job: Obj) needs { Mac, Disk } fails { Problem } {
+    if mix.left.len() != mix.right.len() { fail .Notice(WAV_ERROR) }
+    let out = open_wav(url, mix.left.len(), false)?
+    defer close_writer(out)
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < mix.left.len() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        check_job(job)?
+        let end = std.num.min(mix.left.len(), i + 8192)
+        wave_samples(mix.left[i..end], mix.right[i..end], false, mut bytes)
+        append_wav(out, bytes)?
+        i = end
+    }
+}
+
+priv fn close_writers(writers: [Obj]) needs { Mac } {
+    for writer in writers { close_writer(writer) }
+}
+
+priv fn stem_name(song: Score, index: u64) -> str {
+    let n = index + 1
+    let label = if index == song.tracks.len() { "Shared FX" } else { safe_name(song.tracks[index].name) }
+    if n < 10 { "0$n $label.wav" } else { "$n $label.wav" }
+}
+
+// Write one block at a time for all tracks. Memory stays independent of
+// the number of loops, even with 64 long stems and a separate FX return.
+priv fn render_stems(song: Score, catalog: [Instrument], bank: std.ffi.MutPtr<audio.Library>, clips: Obj,
+                     loops: i64, seamless: bool, directory: Obj, job: Obj) -> Vec<str>
+    needs { Mac, MacMath, SoundFile, Disk, audio.Math, audio.Heap, audio.Words, audio.Silence, std.Unsafe } fails { Problem } {
+    let plan = export_plan(song, loops, seamless)?
+    let player = open_player(bank)?
+    defer close_player(mut player)
+    start_render(mut player, song, catalog, clips, loops, seamless)?
+    let indices: Vec<u64> = []
+    let solo = has_solo(song)
+    for i in 0..song.tracks.len() {
+        let t = song.tracks[i]
+        if !t.mute && (!solo || t.solo) { indices.push(i) }
+    }
+    if indices.is_empty() { fail .Notice("Unmute at least one track before exporting stems.") }
+    let tap = audio.stems_create(song.tracks.len().to_u32())
+    if tap.is_null() { fail .Notice("Cannot prepare the stems.") }
+    defer audio.stems_free(tap)
+    indices.push(song.tracks.len())
+    let names = [stem_name(song, i) for i in indices]
+    let writers: Vec<Obj> = []
+    defer close_writers(writers)
+    for label in names { writers.push(open_wav(directory.child(label), (plan.end - plan.start).to_u64(), true)?) }
+    let history = [stereo(plan.overlap.to_u64()) for _ in indices]
+    let output = stereo(EXPORT_BLOCK)
+    let input = Vec.filled(EXPORT_BLOCK, 0.0f32)
+    let bytes: Vec<u8> = []
+    let frame = 0i64
+    let reported = -1i64
+    while frame < plan.end {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        check_job(job)?
+        let w = render_window(plan, frame, EXPORT_BLOCK.to_i64())
+        if w.stop_loop { audio.looping(player.device, false) }
+        if !audio.stems_render(player.device, tap, w.count.to_u32()) { fail .Notice("The stem layout did not match the session.") }
+        let count = w.count.to_u64()
+        let length = count - w.skip.to_u64()
+        if frame + w.count > plan.start - plan.overlap {
+            for j in 0..indices.len() {
+                let left = audio.stems_channel(tap, indices[j].to_u32(), false)
+                let right = audio.stems_channel(tap, indices[j].to_u32(), true)
+                if left.is_null() || right.is_null() { fail .Notice("Missing a channel in the multitrack export.") }
+                let _ = SoundFile.load(mut input, left.raw(), 4 * count)
+                assert render_edge(plan, frame, input[..count], mut history[j].left, mut output.left[..length])
+                let _ = SoundFile.load(mut input, right.raw(), 4 * count)
+                assert render_edge(plan, frame, input[..count], mut history[j].right, mut output.right[..length])
+                if length > 0 {
+                    wave_samples(output.left[..length], output.right[..length], true, mut bytes)
+                    append_wav(writers[j], bytes)?
+                }
+            }
+        }
+        frame += w.count
+        let percent = frame * 100 / plan.end
+        if reported != percent {
+            set_progress(job, percent.to_f64() / 100.0)
+            reported = percent
+        }
+    }
+    names
+}

@@ -1,0 +1,64 @@
+namespace orbita
+
+test "final pass stops looping exactly at its own boundary and retains the tail" {
+    let t = timeline(97000, 3, 240, false)
+    assert t.start == 240
+    assert t.end == 240 + 3 * 97000 + 144000
+    let before = render_window(t, 193992, 4096)
+    assert before.count == 8 && !before.stop_loop
+    assert render_window(t, 194000, 4096).stop_loop
+    assert render_window(t, 0, 4096).skip == 240
+    assert timeline(86400000, 2, 0, false).end == 0
+    assert timeline(86400000, 1, 0, true).end > 0
+    assert timeline(48000, 0, 0, true).end == 0
+}
+
+test "seamless edge reuses the actual pre-roll across irregular block boundaries" {
+    let t = timeline(16, 1, 0, true)
+    let history = Vec.filled(4, 0.0f32)
+    let empty: Vec<f32> = []
+    assert render_edge(t, 0, Vec.filled(10, 0.0f32), mut history, mut empty)
+    assert render_edge(t, 10, [0.0, 0.0, 0.1, 0.2], mut history, mut empty)
+    let start = Vec.filled(1, 0.0f32)
+    assert render_edge(t, 14, [0.3, 0.4, 0.5], mut history, mut start)
+    assert start[0] == 0.5
+    assert history[0] == 0.1 && history[3] == 0.4
+    let tail = Vec.filled(4, 0.0f32)
+    assert render_edge(t, 28, [1.0, 1.0, 1.0, 1.0], mut history, mut tail)
+    assert tail[0] == 1.0 && tail[3] == 0.4
+    assert tail[1] < 1.0 && tail[2] > 0.3
+}
+
+test "K weighting spans blocks and the relative gate excludes a quiet tail" {
+    provide { MacMath } {
+        let state = Weighting {}
+        let zero = Vec.filled(4800, 0.0f32)
+        let loud = [if i % 48 < 24 { 0.2f32 } else { -0.2f32 } for i in 0..4800u64]
+        let hops = Vec.filled(4, 0.0f64)
+        assert energy(mut state, zero, zero, mut hops)
+        assert !integrated(hops).is_finite()
+        for i in 0..4u64 {
+            assert energy(mut state, loud, loud, mut hops[i..i+1])
+        }
+        let level = integrated(hops)
+        assert level > -15.0 && level < -8.0
+        let tail = Vec.filled(4, 0.0f64)
+        assert energy(mut state, zero, zero, mut tail)
+        assert tail[0] > 0.0
+        assert !energy(mut state, [std.f32.NAN], [0.0], mut tail)
+    }
+}
+
+test "stereo limiting protects a partial millisecond and uses a shared gain" {
+    provide { MacMath } {
+        let peaks = [0.2f32, 0.2, 1.0]
+        let gains = Vec.filled(4, 0.0f32)
+        assert gain_envelope(peaks, 97, true, -1.05, 2.0, mut gains)
+        assert gains[3] == gains[0] && gains[2] == gains[3] && gains[2] < 1.0
+        let left = Vec.filled(97, 1.0f32)
+        let right = Vec.filled(97, -0.5f32)
+        assert apply_gain(mut left, mut right, gains, [])
+        assert right[96] == -0.5 * left[96]
+        assert !apply_gain(mut left, mut right, gains[..3], [])
+    }
+}

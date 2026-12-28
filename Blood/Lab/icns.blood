@@ -1,0 +1,82 @@
+namespace orbita
+
+// ICNS uses planar, run-length encoded ARGB for the native 16 and 32
+// pixel slots. Retina and large representations carry complete PNG files.
+priv fn icon_encode(mut bytes: Vec<u8>, lane: [u8]) {
+    let i = 0u64
+    while i < lane.len() {
+        let j = i+1
+        while j < lane.len() && j < i+130 && lane[j] == lane[i] { j += 1 }
+        if j-i >= 3 {
+            bytes.push_byte((j-i+125).to_u8())
+            bytes.push_byte(lane[i])
+        } else {
+            j = i+1
+            while j < lane.len() && j < i+128 {
+                if j+2 < lane.len() && lane[j] == lane[j+1] && lane[j] == lane[j+2] { break }
+                j += 1
+            }
+            bytes.push_byte((j-i-1).to_u8())
+            bytes.push_bytes(lane[i..j])
+        }
+        i = j
+    }
+}
+
+priv fn small_icon(data: Obj, size: u64) -> Vec<u8> needs { Mac, std.Unsafe } fails { Problem } {
+    let rep = cls(c"NSBitmapImageRep").one(c"imageRepWithData:",data)
+    let stride = rep.word(c"bytesPerRow")
+    let format = rep.word(c"bitmapFormat")
+    let base = rep.word(c"bitmapData")
+    if rep.word(c"pixelsWide") != size || rep.word(c"pixelsHigh") != size ||
+        rep.word(c"bitsPerPixel") != 32 || base == 0 || stride < size*4 {
+        fail .Notice("Invalid small icon.")
+    }
+    // NSBitmapFormatAlphaNonpremultiplied, with alpha last.
+    if format != 2 || rep.word(c"bitsPerSample") != 8 { fail .Notice("Expected 8-bit straight RGBA.") }
+    let raw = std.ffi.Ptr.from_raw<u8>(base)
+    let encoded: Vec<u8> = []
+    encoded.push_str("ARGB")
+    let lane = Vec.filled(size*size,0u8)
+    for channel in [3u64,0,1,2] {
+        for y in 0..size {
+            for x in 0..size { lane[y*size+x] = raw.read_at(y*stride+x*4+channel) }
+        }
+        icon_encode(mut encoded,lane)
+    }
+    move encoded
+}
+
+priv fn icon_section(mut bytes: Vec<u8>, code: str, data: [u8]) {
+    bytes.push_str(code)
+    bytes.push_u32_be((8+data.len()).to_u32())
+    bytes.push_bytes(data)
+}
+
+priv fn icon_archive(folder: Obj) -> Vec<u8> needs { Mac, IconDrawing, std.Unsafe } fails { Problem } {
+    let bytes: Vec<u8> = []
+    bytes.push_str("icns")
+    bytes.push_u32_be(0)
+    let types = ["ic12","ic07","ic13","ic08","ic04","ic14","ic09","ic05","ic10","ic11"]
+    let sizes = [32u64,128,128,256,16,256,512,32,512,16]
+    for i in 0..types.len() {
+        let side = sizes[i]
+        let suffix = if types[i].starts_with("ic1") { "@2x" } else { "" }
+        let png = contents(folder.child("icon_${side}x$side$suffix.png"))
+        if png.nil() { fail .Notice("Missing icon ${types[i]}.") }
+        if suffix.is_empty() && side <= 32 {
+            icon_section(mut bytes,types[i],small_icon(png,side)?)
+        } else { icon_section(mut bytes,types[i],png.bytes()) }
+    }
+    let metadata = dict()
+    metadata.set("name",ns("icon"))
+    metadata.set("assetcatalog-reference",cls(c"NSDictionary").get(c"dictionary"))
+    let archiver = cls(c"NSKeyedArchiver")
+    let method = sel(c"archivedDataWithRootObject:requiringSecureCoding:error:")
+    let info = IconDrawing.archive(imp(archiver,method),archiver,method,metadata.get(c"copy").auto(),true,0)
+    if info.nil() { fail .Notice("Cannot archive icon metadata.") }
+    icon_section(mut bytes,"info",info.bytes())
+    let count = bytes.len().to_u32()
+    bytes.put_u32_be(4,count)
+    move bytes
+}

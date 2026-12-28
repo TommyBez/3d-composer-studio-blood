@@ -1,0 +1,141 @@
+namespace orbita
+
+// Only known keys and repeated scalar values are interned. Four-byte
+// references cover the entire 750 MB document. The larger integer width
+// is reserved for signed values, in particular negative pitch bends.
+priv struct Encoder {
+    bytes: Vec<u8> = []
+    offsets: Vec<u32> = []
+    keys: Map<str, u32>
+    numbers: Map<i64, u32>
+    values: Map<u64, u32>
+    sources: Map<str, u32>
+}
+
+priv fn plist_encoder() -> Encoder {
+    let w = Encoder { keys: Map.new(), numbers: Map.new(), values: Map.new(), sources: Map.new() }
+    w.bytes.push_str("bplist00")
+    w.offsets.push(8)
+    w.offsets.push(9)
+    w.bytes.push_byte(8)
+    w.bytes.push_byte(9)
+    w
+}
+
+priv fn record_offset(mut w: Encoder) -> u32 {
+    let index = w.offsets.len().to_u32()
+    w.offsets.push(w.bytes.len().to_u32())
+    index
+}
+
+priv fn sized_header(mut w: Encoder, kind: u8, count: u64) -> u32 {
+    let id = record_offset(mut w)
+    if count < 15 {
+        w.bytes.push_byte(kind | count.to_u8())
+    } else {
+        w.bytes.push_byte(kind | 15)
+        if count < 256 {
+            w.bytes.push_byte(0x10)
+            w.bytes.push_byte(count.to_u8())
+        } else {
+            w.bytes.push_byte(0x12)
+            w.bytes.push_u32_be(count.to_u32())
+        }
+    }
+    id
+}
+
+priv fn pack_text(mut w: Encoder, value: str) -> u32 {
+    if std.text.is_ascii(value) {
+        let id = sized_header(mut w, 0x50, value.len())
+        w.bytes.push_str(value)
+        return id
+    }
+    let utf = std.sys.utf8_to_utf16_nul(value)
+    let id = sized_header(mut w, 0x60, utf.len() - 1)
+    for i in 0..utf.len() - 1 { w.bytes.push_u16_be(utf[i]) }
+    id
+}
+
+priv fn pack_int(mut w: Encoder, n: i64) -> u32 {
+    if w.numbers.get_cloned(n) is .Some(id) { return id }
+    let id = record_offset(mut w)
+    if n >= 0 && n < 256 {
+        w.bytes.push_byte(0x10)
+        w.bytes.push_byte(n.to_u8())
+    } else {
+        w.bytes.push_byte(0x13)
+        w.bytes.push_u64_be(n.to_u64())
+    }
+    w.numbers.insert(n, id)
+    id
+}
+
+priv fn pack_num(mut w: Encoder, n: f64) -> u32 {
+    let bits = n.to_bits()
+    if w.values.get_cloned(bits) is .Some(id) { return id }
+    let id = record_offset(mut w)
+    w.bytes.push_byte(0x23)
+    w.bytes.push_u64_be(bits)
+    if w.values.len() < 65536 { w.values.insert(bits, id) }
+    id
+}
+
+priv fn pack_bool(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+priv fn pack_peak(mut w: Encoder, sample: f32) -> u32 {
+    let id = record_offset(mut w)
+    w.bytes.push_byte(0x22)
+    w.bytes.push_u32_be(sample.to_bits())
+    id
+}
+
+priv fn pack_array(mut w: Encoder, refs: [u32]) -> u32 {
+    let id = sized_header(mut w, 0xa0, refs.len())
+    for i in refs { w.bytes.push_u32_be(i) }
+    id
+}
+
+priv fn pack_fields(mut w: Encoder, fields: [(str, u32)]) -> u32 {
+    let keys: Vec<u32> = []
+    for field in fields {
+        if w.keys.get_cloned_str(field.0) is .Some(id) {
+            keys.push(id)
+        } else {
+            let id = pack_text(mut w, field.0)
+            w.keys.insert(field.0.clone(), id)
+            keys.push(id)
+        }
+    }
+    let id = sized_header(mut w, 0xd0, fields.len())
+    for k in keys { w.bytes.push_u32_be(k) }
+    for field in fields { w.bytes.push_u32_be(field.1) }
+    id
+}
+
+priv fn pack_pcm(mut w: Encoder, media: Obj, source: str) -> u32 needs { Mac } fails { Problem } {
+    if w.sources.get_cloned_str(source) is .Some(id) { return id }
+    let data = media.item(source)
+    let size = data.word(c"length")
+    if size < 4 || size % 4 != 0 || size > 115200000 { fail .Notice(BAD_CLIP) }
+    if w.bytes.len() + size > FILE_LIMIT { fail .Notice(LARGE_FILE) }
+    let id = sized_header(mut w, 0x40, size)
+    let start = w.bytes.len()
+    w.bytes.resize_u8(start + size, 0)
+    let s = sel(c"getBytes:length:")
+    Mac.read(imp(data, s), data, s, mut w.bytes[start..])
+    w.sources.insert(source.clone(), id)
+    id
+}
+
+priv fn plist_finish(move w: Encoder, root: u32) -> Vec<u8> fails { Problem } {
+    let table = w.bytes.len()
+    if table + w.offsets.len() * 4 + 32 > FILE_LIMIT { fail .Notice(LARGE_FILE) }
+    w.bytes.reserve_u8(w.offsets.len() * 4 + 32)
+    for offset in w.offsets { w.bytes.push_u32_be(offset) }
+    w.bytes.push_u64_be(0x0404)
+    w.bytes.push_u64_be(w.offsets.len())
+    w.bytes.push_u64_be(root.to_u64())
+    w.bytes.push_u64_be(table)
+    w.bytes
+}

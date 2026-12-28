@@ -1,0 +1,113 @@
+namespace orbita
+
+priv fn list_viewport(b: Box) -> Box { rect(b.x,b.y+53.0,b.w-1.0,b.h-150.0) }
+
+priv fn row_height(b: Box, n: u64) -> f64 {
+    ((b.h-10.0)/std.num.max(1u64,n).to_f64()).clamp(62.0,78.0)
+}
+
+priv fn max_list(b: Box, n: u64) -> f64 {
+    let v = list_viewport(b)
+    (row_height(v,n)*n.to_f64()+9.0-v.h).max(0.0)
+}
+
+priv fn reveal_item(current: f64, start: f64, length: f64, span: f64) -> f64 {
+    if start < current { return start.max(0.0) }
+    if start+length > current+span { return (start+length-span).max(0.0) }
+    current
+}
+
+priv fn channel_row(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface, b: Box, i: u64, solo: bool)
+    needs { Paint, MacMath } {
+    let t = st.book.song.tracks[i]
+    let selected = st.book.selected == t.id
+    let over = hot(ui,b)
+    let ink = tint(t.color)
+    let patch = st.library.catalog.items[patch_number(st.library.catalog.items,t.sound)]
+    let bg = b.inset(0.0,2.0)
+    if selected || over { round_box(c,bg,10.0,WHITE,if selected { 0.065 } else { 0.035 }) }
+    if selected { round_box(c,rect(b.x-1.0,b.cy()-14.0,3.0,28.0),1.5,ink,1.0) }
+    let y = b.cy()
+    let x = b.x + 10.0
+    specify(mut hits,b,"selectTrack",t.id,i,"Select ${t.name} · double-click for controls")
+    Graphics.save(c.ctx)
+    defer Graphics.restore(c.ctx)
+    if t.mute || (solo && !t.solo) { Graphics.alpha(c.ctx,0.58) }
+    let tile = rect(x,y-17.5,35.0,35.0)
+    round_box(c,tile,10.0,ink,if selected { 0.19 } else { 0.105 })
+    border(c,tile,10.0,ink,if over { 0.35 } else { 0.075 },1.0)
+    part_art(c,st.library.catalog,t,square(tile.cx(),y,20.0))
+    let vocal = t.take.is_some()
+    specify(mut hits,tile,if vocal { "inspectTrack" } else { "instrument" },t.id,i,
+        if vocal { "Vocal effects" } else { "Change instrument · ${patch.name}" })
+    let right = b.right() - 10.0
+    label(c,t.name,rect(x+46.0,y-19.0,right-x-97.0,20.0),13.3,MEDIUM,BRIGHT)
+    mute_solo(c,mut hits,ui,t,right-46.0,y-9.0)
+    let bar = rect(x+46.0,y+3.5,right-x-89.0,16.0)
+    let db = db_label(t.level,false)
+    fader(c,mut hits,ui,slider("level",t.id,bar,"${t.name} volume · $db dB",t.level,0.7,0.0,1.0,7.0),ink,false)
+    digits(c,db,rect(right-34.0,bar.y,34.0,16.0),10.0,MEDIUM,QUIET,1)
+}
+
+priv fn draw_master_strip(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface, b: Box) needs { Paint, MacMath } {
+    let y = b.y+26.0
+    let x = b.x+18.0
+    thin_rule(c,b.x,b.y,b.w)
+    icon(c,"speaker.wave.2",square(x+9.0,y,18.0),13.0,QUIET)
+    label(c,"Master",rect(x+28.0,y-10.0,80.0,20.0),13.5,SEMI,BRIGHT)
+    let level = st.book.song.master
+    let db = db_label(level,true)
+    digits(c,db,rect(b.right()-112.0,y-10.0,63.0,20.0),10.5,MEDIUM,QUIET,1)
+    let gear = square(b.right()-29.0,y,22.0)
+    let selected = st.book.workspace.master && st.book.workspace.inspector
+    icon(c,"slider.horizontal.3",gear,14.0,if selected { LIME } else { QUIET })
+    hit(mut hits,gear,"inspectMaster","Master effects")
+    gain_display(c,mut meters,rect(x,b.y+46.0,b.w-36.0,10.0),64,true,false,LIME)
+    let control = rect(x,b.y+65.0,b.w-36.0,16.0)
+    fader(c,mut hits,ui,slider("master","",control,"Master volume · $db",level,0.9,0.0,1.0,9.0),BRIGHT,false)
+}
+
+priv fn track_list(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let area = ui.layout.list
+    let b = rect(area.x,area.y,area.w-1.0,area.h)
+    let count = st.book.song.tracks.len()
+    let y = b.y+26.5
+    let w = st.book.workspace
+    fill(c,area,DESK,1.0)
+    divider(c,b.right(),b.cy(),b.h)
+    label(c,"Tracks",rect(18.0,b.y,54.0,53.0),15.0,SEMI,BRIGHT)
+    let tag = rect(74.0,y-8.5,if count < 10 { 19.0f64 } else { 25.0f64 },17.0)
+    round_box(c,tag,5.0,WHITE,0.055)
+    digits(c,"$count",tag,10.5,MEDIUM,QUIET,0)
+    let gear = square(b.right()-61.0,y,26.0)
+    if count > 0 {
+        icon(c,"slider.horizontal.3",gear,14.0,if w.inspector && !w.master { LIME } else { QUIET })
+        hit(mut hits,gear,"toggleControls","Track controls (I)")
+    } else { icon(c,"slider.horizontal.3",gear,14.0,0x44464c) }
+    let plus = square(b.right()-27.0,y,26.0)
+    round_box(c,plus,7.0,WHITE,0.055)
+    glyph(c,mut hits,ui,plus,"add","plus",16.0,BRIGHT)
+    let v = list_viewport(area)
+    if count == 0 {
+        let add = rect(b.x+14.0,v.y+14.0,b.w-28.0,42.0)
+        border(c,add,9.0,WHITE,HAIR,1.0)
+        icon(c,"plus",square(add.cx()-57.0,add.cy(),18.0),12.0,QUIET)
+        centered(c,"Add instrument",rect(add.x+16.0,add.y,add.w-16.0,42.0),13.0,REGULAR,QUIET)
+        hit(mut hits,add,"add",command_tip(ui,"add"))
+    } else {
+        crop(c,v)
+        let first = hits.len()
+        let solo = has_solo(st.book.song)
+        let height = row_height(v,count)
+        for i in 0..count {
+            let frame = rect(b.x+8.0,v.y+height*i.to_f64()-ui.scroll.list,b.w-16.0,height)
+            if frame.y < v.bottom() && frame.bottom() > v.y { channel_row(c,mut hits,st,ui,frame,i,solo) }
+        }
+        fit_hits(mut hits,first,v)
+        uncrop(c)
+        draw_scroll(c,mut hits,ui,Viewport {
+            key: "scrollTracks", label: "Track list", area: v, extra: max_list(area,count), step: height
+        })
+    }
+    draw_master_strip(c,mut hits,mut meters,st,ui,rect(b.x,b.bottom()-97.0,b.w,97.0))
+}

@@ -1,0 +1,67 @@
+namespace lighting
+
+// CPU equivalents of the vector constructors, conversions and math intrinsics
+// of the device. Keep the spare SIMD lane out of dot products and reductions.
+pub fn v2(a: f32, b: f32) -> simd<f32, 2> { std.simd.f32x2.from_array([a,b]) }
+pub fn v3(a: f32, b: f32, c: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a,b,c,0.0]) }
+pub fn v4(x: f32, y: f32, z: f32, w: f32) -> V4 { V4 { x, y, z, w } }
+priv fn xy(a: V4) -> simd<f32, 2> { v2(a.x,a.y) }
+priv fn zw(a: V4) -> simd<f32, 2> { v2(a.z,a.w) }
+priv fn xyz(a: V4) -> simd<f32, 4> { v3(a.x,a.y,a.z) }
+pub fn x(p: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(p,0) }
+pub fn y(p: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(p,1) }
+pub fn r(p: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(p,0) }
+pub fn g(p: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(p,1) }
+pub fn b(p: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(p,2) }
+priv fn clip_at(p: simd<f32, 2>, z: f32, w: f32) -> V4 { v4(x(p),y(p),z,w) }
+priv fn h(a: f32) -> f16 { a.to_f16() }
+priv fn real(a: u32) -> f32 { a.to_f32() }
+priv fn h3(a: simd<f32, 4>) -> simd<f16, 4> {
+    std.simd.f16x4.from_array([h(r(a)),h(g(a)),h(b(a)),h(0.0)])
+}
+pub fn rgb(a: Pixel) -> simd<f32, 4> {
+    let c = std.simd.f16x4.to_array(a.rgb)
+    v3(c[0].to_f32(),c[1].to_f32(),c[2].to_f32())
+}
+priv fn opacity(a: Pixel) -> f32 { a.alpha.to_f32() }
+priv fn pixel(rgb: simd<f16, 4>, alpha: f16) -> Pixel { Pixel { rgb, alpha } }
+pub fn rgba(c: simd<f32, 4>, a: f32) -> Pixel { pixel(h3(c),h(a)) }
+
+priv fn sin(a: f32) -> f32 { a.sin() }
+priv fn fast_sin(a: f32) -> f32 { a.sin() }
+priv fn cos(a: f32) -> f32 { a.cos() }
+priv fn abs(a: f32) -> f32 { a.abs() }
+priv fn exp(a: f32) -> f32 { a.exp() }
+priv fn log(a: f32) -> f32 { a.ln() }
+priv fn sqrt(a: f32) -> f32 { a.sqrt() }
+priv fn pow(a: f32, n: f32) -> f32 { a.pow(n) }
+priv fn atan2(a: f32, c: f32) -> f32 { a.atan2(c) }
+priv fn min(a: f32, c: f32) -> f32 { a.min(c) }
+priv fn max(a: f32, c: f32) -> f32 { a.max(c) }
+priv fn choose(t: bool, a: f32, c: f32) -> f32 { if t { a } else { c } }
+priv fn step(edge: f32, a: f32) -> f32 { choose(a < edge,0.0,1.0) }
+priv fn saturate(a: f32) -> f32 { a.clamp(0.0,1.0) }
+priv fn smoothstep(lo: f32, hi: f32, value: f32) -> f32 {
+    let t = saturate((value-lo)/(hi-lo))
+    t*t*(3.0-2.0*t)
+}
+priv fn mix(a: f32, c: f32, t: f32) -> f32 { a+(c-a)*t }
+priv fn mix3(a: simd<f32, 4>, c: simd<f32, 4>, t: f32) -> simd<f32, 4> { a+(c-a)*t }
+priv fn fract(a: f32) -> f32 { a-a.floor() }
+priv fn floor2(p: simd<f32, 2>) -> simd<f32, 2> { v2(x(p).floor(),y(p).floor()) }
+priv fn fract2(p: simd<f32, 2>) -> simd<f32, 2> { p-floor2(p) }
+priv fn fract3(p: simd<f32, 4>) -> simd<f32, 4> { v3(fract(r(p)),fract(g(p)),fract(b(p))) }
+priv fn pow3(p: simd<f32, 4>, n: f32) -> simd<f32, 4> { v3(pow(r(p),n),pow(g(p),n),pow(b(p),n)) }
+priv fn sqrt3(p: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sqrt(p) }
+priv fn max3(p: simd<f32, 4>, a: f32) -> simd<f32, 4> { std.simd.f32x4.max(p,std.simd.f32x4.splat(a)) }
+priv fn clamp3(p: simd<f32, 4>, lo: f32, hi: f32) -> simd<f32, 4> {
+    std.simd.f32x4.clamp(p,lo,hi)
+}
+priv fn dot2(a: simd<f32, 2>, c: simd<f32, 2>) -> f32 { x(a)*x(c)+y(a)*y(c) }
+priv fn dot3(a: simd<f32, 4>, c: simd<f32, 4>) -> f32 { r(a)*r(c)+g(a)*g(c)+b(a)*b(c) }
+priv fn length(a: simd<f32, 2>) -> f32 { sqrt(dot2(a,a)) }
+priv fn unit2(a: simd<f32, 2>) -> simd<f32, 2> { a/length(a) }
+priv fn unit3(a: simd<f32, 4>) -> simd<f32, 4> { a/sqrt(dot3(a,a)) }
+priv fn reflect(a: simd<f32, 4>, normal: simd<f32, 4>) -> simd<f32, 4> {
+    a-2.0*dot3(normal,a)*normal
+}

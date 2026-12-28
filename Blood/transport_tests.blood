@@ -1,0 +1,46 @@
+namespace orbita
+
+test "pending play waits for the current bank and pause cancels it" {
+    let pending = play(Transport {}, PlaybackRequest { requested: true, ready: false })
+    assert pending.pending && !pending.playing
+    assert play(pending, PlaybackRequest { requested: false, ready: false }).pending
+    let playing = play(pending, PlaybackRequest { requested: false, ready: true })
+    assert playing.playing && !playing.pending
+    assert !play(Transport {}, PlaybackRequest { requested: false, ready: true }).playing
+    assert seek(1.75, 4.0, 24000.0).frame == 42000
+    assert seek(-3.0, 4.0, 24000.0).frame == 0
+    assert seek(4.0, 4.0, 24000.0).frame < 96000
+}
+
+test "tap tempo resets after a gap and uses at most six taps" {
+    let taps = Vec.filled(6, 0.0f64)
+    assert tap_tempo(10.0, mut taps) == 0.0
+    assert tap_tempo(10.5, mut taps) == 120.0
+    assert tap_tempo(11.0, mut taps) == 120.0
+    assert tap_tempo(16.0, mut taps) == 0.0
+    assert tap_tempo(16.1, mut taps) == 260.0
+    assert tap_tempo(16.1, mut taps) == 0.0
+}
+
+test "count-in tolerates stale clocks and partial microphone packets" {
+    let clock = count_in(12000.0, 7, -10.0, 480)
+    assert clock.remaining == 84000 && beats_left(clock) == 7
+    assert skip_count(mut clock, 2400, 1.0, 50.0, 0) == 2400
+    assert !clock.anchored
+    assert skip_count(mut clock, 80000, 1.05, 1.0, 480) == 80000
+    assert clock.anchored && beats_left(clock) == 1
+    assert skip_count(mut clock, 2048, std.f64.NAN, std.f64.NAN, 480) == 1600
+    assert clock.ready && skip_count(mut clock, 1024, 1.9, 1.0, 0) == 0
+}
+
+test "peak bins keep a transient across packet boundaries" {
+    let meter = InputMeter {}
+    let peaks = Vec.filled(14, 0.0f32)
+    let samples = Vec.filled(1535, 0.1f32)
+    samples[3] = -1.0
+    assert !meter_input(mut meter, samples, mut peaks)
+    assert meter_input(mut meter, [0.0, 0.45], mut peaks)
+    assert peaks[13] == 1.0
+    assert meter.remaining == 1535
+    assert meter.peak == 0.45
+}

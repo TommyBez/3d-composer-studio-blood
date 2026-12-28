@@ -1,0 +1,237 @@
+namespace orbita
+
+// Test-only screen capture. Only windows owned by this process can be
+// enumerated. The exact window number must match the studio being tested.
+priv extern service WindowCapture {
+    @objc_block("once") fn ready(handler: (Obj, Obj) -> ()) -> objc.OnceBlock<fn(Obj, Obj) -> ()>
+    @indirect fn find(fp: u64, obj: Obj, cmd: u64, block: objc.OnceBlock<fn(Obj, Obj) -> ()>)
+    @indirect fn capture(fp: u64, obj: Obj, cmd: u64, filter: Obj, settings: Obj, block: objc.OnceBlock<fn(Obj, Obj) -> ()>)
+}
+
+priv fn pump_window(seconds: f64, inbox: Obj) -> Obj needs { Mac, AppKit, std.Unsafe } {
+    let end = AppKit.now()+seconds
+    let a = app()
+    while AppKit.now() < end {
+        if !inbox.nil() {
+            let item = dequeue(inbox)
+            if !item.nil() { return item }
+        }
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let e = next_event(a,0.008)
+        if !is_pulse(e) && !e.nil() { a.put(c"sendEvent:",e) }
+        a.send(c"updateWindows")
+    }
+    Obj {}
+}
+
+priv fn capture_window(win: Obj, url: Obj) needs { Paint, AppKit, Disk, WindowCapture, objc.BlockRuntime, std.Unsafe } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let _ = pump_window(0.16,Obj {})
+    win.get(c"contentView").send(c"layoutSubtreeIfNeeded")
+    let fw = cls(c"NSBundle").one(c"bundleWithPath:",ns("/System/Library/Frameworks/ScreenCaptureKit.framework"))
+    if !fw.flag(c"load") { fail .Notice("ScreenCaptureKit unavailable") }
+    let queue = array()
+    let results = queue.keep()
+    let first = WindowCapture.ready() { content,error =>
+        defer results.drop()
+        let event = dict()
+        if error.nil() { event.set("windows",content.get(c"windows")) }
+        enqueue(results,event)
+    }
+    defer objc.once_block_release(move first)
+    let target = cls(c"SCShareableContent")
+    let s = sel(c"getCurrentProcessShareableContentWithCompletionHandler:")
+    WindowCapture.find(imp(target,s),target,s,first)
+    let list = pump_window(4.0,queue).item("windows")
+    let window = Obj {}
+    for i in 0..list.count() {
+        let w = list.at(i)
+        if w.word(c"windowID") == win.word(c"windowNumber") { window = w; break }
+    }
+    if window.nil() { fail .Notice("The Orbita test window is not on screen.") }
+    let filter = alloc(c"SCContentFilter").one(c"initWithDesktopIndependentWindow:",window).auto()
+    let config = make(c"SCStreamConfiguration")
+    let frame = win.rect(c"frame")
+    let scale = win.double(c"backingScaleFactor").clamp(1.0,4.0)
+    config.set_int(c"setWidth:",(frame.w*scale).round().to_u64())
+    config.set_int(c"setHeight:",(frame.h*scale).round().to_u64())
+    config.set_flag(c"setShowsCursor:",false)
+    config.set_flag(c"setIgnoreShadowsSingleWindow:",true)
+    config.set_flag(c"setIgnoreGlobalClipSingleWindow:",true)
+    let images = queue.keep()
+    let second = WindowCapture.ready() { image,error =>
+        defer images.drop()
+        let event = dict()
+        if error.nil() { event.set("image",image) }
+        enqueue(images,event)
+    }
+    defer objc.once_block_release(move second)
+    let shot = cls(c"SCScreenshotManager")
+    let cmd = sel(c"captureImageWithFilter:configuration:completionHandler:")
+    WindowCapture.capture(imp(shot,cmd),shot,cmd,filter,config,second)
+    let cg = pump_window(4.0,queue).item("image")
+    if cg.nil() { fail .Notice("Failed to capture the test window.") }
+    let data = image_png(cg)
+    assert data.word(c"length") > 10000
+    write_file(url,data.bytes(),false)?
+}
+
+priv fn shot(mut ui: Interface, st: Studio, name: str) needs { Desktop, WindowCapture, std.Unsafe } fails { Problem } {
+    let folder = file_url(".build/Windows")
+    folder_at(folder,true)?
+    invalidate_all(mut ui)
+    ui.frame_due = true
+    ui.last_tick = AppKit.now()
+    let now = ui.last_tick
+    display_frame(mut ui,st,now)?
+    capture_window(ui.main.window,folder.child("$name.png"))?
+}
+
+test "Studio window draws the transport, voice prompt and live stage with native Blood layers" {
+    provide { std.Unsafe } { provide { Desktop, WindowCapture, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        let delegate = app_delegate(st.inbox,true)
+        defer a.put(c"setDelegate:",Obj {})
+        a.send(c"finishLaunching")
+        let ui = open_ui(st,delegate)?
+        defer close_ui(mut ui)
+        present_window(ui.main,true)
+        // Let the window finish its macOS opening animation.
+        let _ = pump_window(0.35,Obj {})
+        shot(mut ui,st,"Stage")?
+        let pos = ui.layout.composer
+        assert target_at(ui,xy(pos.cx(),pos.cy())).action == "composer"
+        assert target_at(ui,xy(pos.right()-45.0,pos.cy())).action == "voice"
+        assert target_at(ui,xy(40.0,98.0)).action == "stageOptions"
+        let tools = [
+            "project","tracks","editor","inspector","rewind","toggle","stop","record",
+            "loop","tempo","meter","harmony","click","library","settings","export"
+        ]
+        for name in tools {
+            let found = false
+            for button in ui.tiles[TILE_TOP].targets {
+                if button.action != name { continue }
+                assert target_at(ui,xy(button.box.cx(),button.box.cy())).action == name
+                found = true
+            }
+            assert found
+        }
+        assert ui.tiles[TILE_TOP].targets.len() == tools.len()
+        assert target_at(ui,xy(720.0,450.0)).action == "stage"
+        assert ui.main.frame >= 1
+        st.book.workspace.tracks = true
+        st.book.workspace.inspector = true
+        shot(mut ui,st,"Controls")?
+        assert target_at(ui,xy(37.0,159.0)).action == "instrument"
+        assert target_at(ui,xy(125.0,169.0)).key == "level"
+        assert target_at(ui,xy(1317.0,352.0)).key == "pan"
+        assert target_at(ui,xy(1412.0,146.0)).action == "solo"
+        reveal(mut st.book.workspace,"arrangement")
+        shot(mut ui,st,"Studio")?
+        assert !ui.grid.piano && ui.grid.box.valid()
+        reveal(mut st.book.workspace,"piano")
+        // Use the playback clock and the actual master meters for this
+        // view. The verification engine mutes the hardware output.
+        load_instruments(mut st)
+        let ready = wait_result(st.inbox,"instruments")?
+        session_event(mut st,ready)?
+        player_action(mut st,"play")?
+        let deadline = Mac.now()+4.0
+        while st.book.position < 2.0 && Mac.now() < deadline {
+            monitor(mut st,Mac.now())?
+            let _ = pump_window(0.008,Obj {})
+        }
+        assert active(st) && st.book.position >= 2.0 && st.equipment.levels[64] > 0.0
+        shot(mut ui,st,"Piano")?
+        pause_transport(mut st)
+        assert ui.grid.rows.len() == 128 && ui.grid.piano
+        assert target_at(ui,xy(458.0,587.0)).action == "piano"
+        assert target_at(ui,xy(515.0,700.0)).action == "grid"
+        assert target_at(ui,xy(465.0,623.0)).action == "ruler"
+        reveal(mut st.book.workspace,"mixer")
+        shot(mut ui,st,"Mixer")?
+        assert target_at(ui,xy(342.0,722.0)).key == "level"
+        assert !ui.tiles[TILE_HEAD].bounds.valid()
+        // Meter motion must not rasterize all the labels, faders or track
+        // controls again. Both orientations share the same -48 dB range.
+        assert ui.tiles[TILE_LEFT].meters.len() == 2 && ui.tiles[TILE_LOWER].meters.len() > 2
+        let image = ui.tiles[TILE_LOWER].layer.get(c"contents").keep()
+        defer image.drop()
+        let master = ui.tiles[TILE_LEFT].meters[0].clip.keep()
+        defer master.drop()
+        st.equipment.levels[64] = 0.1
+        st.equipment.levels[65] = 0.35
+        st.equipment.levels[0] = 1.0
+        st.equipment.levels[1] = 0.4
+        prepare_screen(mut ui,st,AppKit.now()+0.1)?
+        assert ui.tiles[TILE_LEFT].meters[0].clip == master && !master.flag(c"isHidden")
+        assert ui.tiles[TILE_LOWER].layer.get(c"contents") == image
+        let full = ui.tiles[TILE_LOWER].meters[0]
+        assert full.lit == full.bins && full.clip.rect(c"frame").h == full.box.h
+        let half = ui.tiles[TILE_LEFT].meters[0]
+        assert half.lit == (half.bins.to_f64()*28.0/48.0).ceil().to_u64()
+        assert master.rect(c"frame").w < half.box.w
+        capture_window(ui.main.window,file_url(".build/Windows/Meters.png"))?
+        st.equipment.levels = [0.0; 66]
+        prepare_screen(mut ui,st,AppKit.now()+0.2)?
+        assert master.flag(c"isHidden") && full.clip.flag(c"isHidden")
+        let modes = ["instrument","library","settings","harmony","record","export","guide","voiceOptions","stageOptions","tempo","rename","expression"]
+        let titles = ["Instruments","Examples","Settings","Harmony","Record","Export","Guide","Voice","Lens","Tempo","Rename","Curve"]
+        for i in 0..modes.len() {
+            let pool2 = Mac.pool()
+            defer Mac.pop(pool2)
+            let item = Target { box: rect(684.0,720.0,38.0,25.0) }
+            if modes[i] == "expression" {
+                item.id = st.book.song.tracks[0].notes[0].id.clone()
+                reveal(mut st.book.workspace,"piano")
+                let _ = st.book.selection.insert(item.id.clone())
+                item.box = rect(855.0,869.0,26.0,24.0)
+            }
+            if modes[i] == "tempo" { item.box = rect(883.0,18.0,80.0,32.0) }
+            if modes[i] == "stageOptions" { item.box = rect(293.0,83.0,108.0,30.0) }
+            present_panel(mut ui,st,modes[i],item)
+            shot(mut ui,st,titles[i])?
+            assert ui.tiles[TILE_PANEL].targets.len() >= 4
+            if modes[i] == "instrument" { assert ui.panel.items.len() == 142 }
+            if modes[i] == "harmony" { assert ui.panel.text.starts_with("Dm9") }
+        }
+        dismiss(mut ui)
+        ui.main.window.set_pair(c"setContentSize:",xy(1050.0,674.0))
+        let _ = pump_window(0.08,Obj {})
+        shot(mut ui,st,"Compact")?
+        assert ui.layout.area.w == 1050.0 && ui.layout.area.h == 674.0
+        assert ui.grid.piano && ui.layout.list.valid() && ui.layout.controls.valid()
+        for item in ui.tiles[TILE_TOP].targets {
+            assert target_at(ui,xy(item.box.cx(),item.box.cy())).action == item.action
+        }
+        let many = stacked(st.book.song,64)
+        load_book(mut st,many,Obj {},Obj {},false,false)?
+        st.book.workspace.tracks = true
+        st.book.workspace.inspector = true
+        reveal(mut st.book.workspace,"mixer")
+        shot(mut ui,st,"CompactMix")?
+        let mixer = ui.layout.editor
+        let tracks = ui.layout.list
+        scroll_workspace(mut ui,mut st,xy(mixer.cx(),mixer.cy()),-20000.0,0.0,0.0,false)
+        scroll_workspace(mut ui,mut st,xy(tracks.cx(),tracks.cy()),0.0,-20000.0,0.0,false)
+        shot(mut ui,st,"Mixer64")?
+        assert ui.scroll.mixer > 9000.0 && ui.scroll.list > 2000.0
+        let id = st.book.song.tracks[63].id
+        for num in [TILE_LEFT,TILE_LOWER] {
+            let last = false
+            for item in ui.tiles[num].targets {
+                if item.id != id || item.key != "level" { continue }
+                let actual = target_at(ui,xy(item.box.cx(),item.box.cy()))
+                assert actual.key == "level" && actual.id == id
+                last = true
+            }
+            assert last
+        }
+    } }
+}

@@ -1,0 +1,148 @@
+namespace orbita
+
+priv fn settings_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    panel_title(c,mut hits,p,"Settings")
+    let b = p.box.inset(23.0,23.0)
+    let y = b.y+41.0
+    subhead(c,"RECORDING",rect(b.x,y,b.w,13.0))
+    y += 28.0
+    label(c,"Microphone",rect(b.x,y,85.0,25.0),13.0,REGULAR,BRIGHT)
+    let selected = if st.input.is_empty() { "System default" } else { "Unavailable" }
+    for i in 0..p.identifiers.len() { if p.identifiers[i] == st.input { selected = p.names[i].clone(); break } }
+    dropdown(c,mut hits,selected,rect(b.x+89.0,y,b.w-89.0,25.0),"microphones","",true)
+    toggle_box(c,mut hits,rect(b.x,y+39.0,b.w,22.0),"Fit sung melodies to chord tones","guidePitch",st.book.workspace.follow)
+    y += 75.0
+    label(c,"Recording offset",rect(b.x,y,205.0,24.0),13.0,REGULAR,BRIGHT)
+    let ms = st.correction.to_i64()
+    let value = if ms >= 0 { "+$ms ms" } else { "$ms ms" }
+    digits(c,value,rect(b.right()-210.0,y,114.0,24.0),12.0,MEDIUM,QUIET,1)
+    stepper(c,mut hits,rect(b.right()-87.0,y,20.0,24.0),"offset","","recording offset")
+    modal_link(c,mut hits,rect(b.right()-59.0,y,59.0,24.0),"resetOffset","Reset","Reset recording offset")
+    thin_rule(c,b.x,y+39.0,b.w)
+    subhead(c,"PRIVACY",rect(b.x,y+55.0,b.w,13.0))
+    let copy = "Record keeps takes on this Mac. Voice commands are transcribed online, including background audio. Requests include the score, track names and mix."
+    let _ = paragraph(c,copy,rect(b.x,y+83.0,b.w,48.0),12.0,15.0,QUIET)
+    if !p.local_key {
+        y += 143.0
+        if p.stored_key {
+            modal_link(c,mut hits,rect(b.x,y,195.0,28.0),"removeKey","Remove key from Keychain","Remove key from Keychain")
+        } else {
+            panel_field(c,mut hits,ui,rect(b.x,y,b.w-145.0,30.0),"secret","Vercel AI Gateway key",13.0)
+            modal_link(c,mut hits,rect(b.right()-136.0,y,136.0,30.0),"saveKey","Save to Keychain","Save to Keychain")
+        }
+    }
+    alert_line(c,p)
+    action_button(c,mut hits,rect(b.right()-67.0,b.bottom()-34.0,67.0,34.0),"dismiss","Done",true)
+}
+
+priv fn record_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    let b = p.box.inset(23.0,23.0)
+    label(c,"Record a part",rect(b.x,b.y,b.w-30.0,20.0),16.0,SEMI,BRIGHT)
+    let close = square(b.right()-10.0,b.y+10.0,24.0)
+    icon(c,"xmark",close,11.0,QUIET)
+    hit(mut hits,close,"dismiss","Close (Esc)")
+    let hint = "Use headphones to keep the backing track out of the take. Recording starts after a one-bar count-in."
+    let _ = paragraph(c,hint,rect(b.x,b.y+31.0,b.w,65.0),12.0,15.0,QUIET)
+    thin_rule(c,b.x,b.y+93.0,b.w)
+    let kinds = ["vocal","melody","rhythm","bass"]
+    let icons = ["mic","waveform","rhythm.music.note","waveform"]
+    let y = b.y+104.0
+    for i in 0..kinds.len() {
+        let row = rect(b.x,y+i.to_f64()*38.0,b.w,27.0)
+        command_row(c,mut hits,ui,row,CaptureRow {
+            action: "listen", id: kinds[i].clone(), title: capture_label(kinds[i]), icon: icons[i].clone()
+            detail: if i == 0 { "Audio" } else { "MIDI" }
+        })
+    }
+    thin_rule(c,b.x,y+152.0,b.w)
+    y += 164.0
+    let count = st.equipment.midi.connected.len()
+    let pitched = if selected_index(st.book) is .Some(i) { st.book.song.tracks[i].take.is_none() } else { false }
+    command_row(c,mut hits,ui,rect(b.x,y,b.w,27.0),CaptureRow {
+        action: "arm", title: "Record MIDI", icon: "pianokeys", detail: "$count inputs", enabled: pitched
+    })
+    if p.alternate {
+        y += 38.0
+        command_row(c,mut hits,ui,rect(b.x,y,b.w,27.0),CaptureRow {
+            action: "recoverTake", title: "Add last take as audio", icon: "waveform", enabled: !working(st) && !st.jobs.last_take.nil()
+        })
+    }
+    dropdown(c,mut hits,"Import Audio",rect(b.x,y+42.0,b.w,26.0),"importOptions","",true)
+}
+
+priv fn format_detail(options: DeliveryOptions) -> str {
+    match options.kind {
+        "movie" => "H.264 video with the current stage and a stereo AAC mix at 48 kHz."
+        "stems" => "One 32-bit float WAV per audible track plus Shared FX. Keep all files at unity gain to recreate the mix at 48 kHz."
+        "midi" => "All instrumental tracks and chord markers. Original note positions, without playback timing adjustments."
+        "performed" => "All instrumental tracks and chords, with swing, loose timing and velocity variation printed into MIDI."
+        _ => if options.seamless { "24-bit / 48 kHz stereo, with effects wrapped across the loop point." }
+             else { "24-bit / 48 kHz stereo with three seconds of effect tails." }
+    }
+}
+
+priv fn export_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    let options = p.options
+    let b = p.box.inset(23.0,23.0)
+    let kind = options.kind
+    let y = b.y
+    label(c,"Export",rect(b.x,y,77.0,24.0),18.0,SEMI,BRIGHT)
+    right_label(c,st.book.song.title,rect(b.x+79.0,y,b.w-79.0,24.0),13.0,REGULAR,QUIET)
+    y += 38.0
+    let icons = ["waveform","square.stack.3d.up","pianokeys","pianokeys","film"]
+    for i in 0..5u64 {
+        let box = rect(b.x,y,b.w,26.0)
+        let active = kind == EXPORT_FORMATS[i]
+        let ink = if active { LIME } else { QUIET }
+        if box.contains(ui.mouse) { round_box(c,box,7.0,WHITE,0.06) }
+        icon(c,icons[i],square(box.x+10.0,box.cy(),19.0),14.0,ink)
+        let name = export_title(EXPORT_FORMATS[i])
+        label(c,name,rect(box.x+30.0,y,b.w-58.0,26.0),13.0,MEDIUM,ink)
+        icon(c,if active { "checkmark.circle.fill" } else { "circle" },square(box.right()-10.0,box.cy(),20.0),16.0,ink)
+        specify(mut hits,box,"exportKind",EXPORT_FORMATS[i],i,name)
+        y += 34.0
+    }
+    thin_rule(c,b.x,y+2.0,b.w)
+    y += 17.0
+    if kind == "movie" {
+        label(c,"Resolution",rect(b.x,y,73.0,24.0),12.0,REGULAR,BRIGHT)
+        let width = if options.width == 1280 { 0u64 } else if options.width == 1920 { 1u64 } else { 2u64 }
+        segmented(c,mut hits,rect(b.x+75.0,y,b.w-75.0,24.0),"dimensions",["720p","1080p","4K"],width)
+        y += 38.0
+        label(c,"Frame rate",rect(b.x,y,73.0,24.0),12.0,REGULAR,BRIGHT)
+        let f = if options.fps == 24 { 0u64 } else if options.fps == 30 { 1u64 } else { 2u64 }
+        segmented(c,mut hits,rect(b.x+75.0,y,b.w-75.0,24.0),"frameRate",["24 fps","30 fps","60 fps"],f)
+        y += 38.0
+    }
+    if kind == "movie" || kind == "stems" || kind == "wave" {
+        if kind != "movie" {
+            toggle_box(c,mut hits,rect(b.x,y,b.w,22.0),"Seamless loop","seamless",options.seamless)
+            y += 34.0
+        }
+        let seconds = frame_count(st.book.song).to_f64()*options.loops.to_f64()/RATE
+        if !options.seamless && kind != "movie" { seconds += 3.0 }
+        let unit = if options.loops == 1 { "pass" } else { "passes" }
+        label(c,"${options.loops} $unit · ${fixed_decimal(seconds,2)} s",rect(b.x,y,b.w-30.0,24.0),13.0,REGULAR,BRIGHT)
+        stepper(c,mut hits,rect(b.right()-20.0,y,20.0,24.0),"passes","","export length")
+        y += 38.0
+    }
+    if kind == "movie" || kind == "wave" {
+        label(c,"Loudness",rect(b.x,y,82.0,24.0),13.0,REGULAR,BRIGHT)
+        let level = if options.target is .Some(v) { "${v.to_i64()} LUFS" } else { "Keep mix" }
+        dropdown(c,mut hits,level,rect(b.x+98.0,y,b.w-98.0,24.0),"loudness","",true)
+        y += 39.0
+        if options.target.is_some() {
+            let text = if kind == "movie" { "Peak ceiling −2 dBTP before encoding." } else { "Peak ceiling −1 dBTP." }
+            label(c,text,rect(b.x,y,b.w,16.0),11.5,REGULAR,QUIET)
+            y += 30.0
+        }
+    }
+    let _ = paragraph(c,format_detail(options),rect(b.x,y,b.w,b.bottom()-y-43.0),12.0,15.0,QUIET)
+    let deliver = rect(b.x,b.bottom()-34.0,b.w,34.0)
+    let enabled = st.jobs.export_task.nil() && (available(st.equipment) || kind == "midi" || kind == "performed") && !st.book.song.tracks.is_empty()
+    if enabled { action_button(c,mut hits,deliver,"deliver","Choose destination…",true) }
+    else { round_box(c,deliver,9.0,LIME,0.25); centered(c,"Choose destination…",deliver,13.0,SEMI,WELL) }
+}

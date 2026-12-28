@@ -1,0 +1,10 @@
+// MIT, Anomaly, Blood v0.0.22, pkg/objc/{block,objc}.blood, unchanged.
+// Only these two files implement the compiler's Objective-C block owners.
+Package {
+    name: "objc"
+    caps: []
+    ffi: Ffi {
+        symbols: ["objc_*", "sel_registerName", "_Block_*"]
+        macos: Link { frameworks: ["Foundation"] }
+    }
+}

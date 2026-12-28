@@ -1,0 +1,263 @@
+namespace audio
+
+// Each partial rotates and decays independently. Keep the start of each chunk
+// in double precision and use short recurrences inside it.
+@derive(Copy)
+priv struct Mode {
+    state: (f64, f64)
+    turn: (f64, f64)
+    sin: [f32; 8] = [0.0; 8]
+    cos: [f32; 8] = [0.0; 8]
+    near: f32 = 0.0, far: f32 = 0.0
+    pan: f32 = 0.0, omega: f32 = 0.0
+    chunks: u32 = 0
+}
+
+@derive(Copy)
+pub struct Modes {
+    partials: [Mode; 40]
+    count: u64 = 0
+    rate: f32
+    elapsed: f32
+}
+
+priv fn rotate(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+pub fn Modes.new(rate: f32, elapsed: f32) -> Modes {
+    let zero = Mode { state: (0.0, 0.0), turn: (0.0, 0.0) }
+    Modes { partials: [zero; 40], rate, elapsed }
+}
+
+pub fn Modes.add(mut m: Modes, hz: f32, level: f32, decay: f32, pan: f32, phase: f32) needs { Math } {
+    if hz > m.rate * 0.45 || m.count >= 40 || level.abs() < 0.00005 { return }
+    let (sin, cos) = sin_cos(TAU * hz / m.rate)
+    let (im, re) = sin_cos(TAU * (phase + hz * m.elapsed))
+    let r = pole(decay, m.rate)
+    let volume = level * Math.exp(-m.elapsed / decay)
+    let one = ((cos * r).to_f64(), (sin * r).to_f64())
+    let power = one
+    let age = Math.ln(volume.abs() / INAUDIBLE) * decay * m.rate / CHUNK.to_f32()
+    let p = Mode {
+        state: ((re * volume).to_f64(), (im * volume).to_f64())
+        turn: (0.0, 0.0)
+        omega: TAU * hz / m.rate, pan
+        chunks: age.ceil().max(0.0).to_u32()
+    }
+    for i in 0..8u64 {
+        p.cos[i] = power.0.to_f32()
+        p.sin[i] = power.1.to_f32()
+        if i == 3 {
+            p.near = 2.0 * power.0.to_f32()
+            p.far = (power.0 * power.0 + power.1 * power.1).to_f32()
+        }
+        if i < 7 { power = rotate(power, one) }
+    }
+    let half = rotate(power, power)
+    p.turn = rotate(half, half)
+    m.partials[m.count] = p
+    m.count += 1
+}
+
+// The order of equal panners affects rounding in the four-way summation.
+// Keep the original grouping for existing projects, including the cyclic
+// swaps in the large-record partition used for 21 to 40 partials.
+pub fn Modes.arrange(mut m: Modes) {
+    for i in 1..m.count {
+        if m.partials[i].pan < m.partials[i - 1].pan {
+            order_modes(mut m, 0, m.count, .None, 20)
+            return
+        }
+    }
+}
+
+priv fn order_modes(mut m: Modes, lo: u64, hi: u64, previous: Option<f32>, threshold: u64) {
+    if hi <= lo + 1 { return }
+    if hi - lo > threshold {
+        let span = (hi - lo) / 8
+        let b = lo + span * 4
+        let c = lo + span * 7
+        let less = m.partials[lo].pan < m.partials[b].pan
+        let pivot = if less != (m.partials[lo].pan < m.partials[c].pan) { lo }
+            else if (m.partials[b].pan < m.partials[c].pan) != less { c } else { b }
+        let p = m.partials[pivot]
+        m.partials[pivot] = m.partials[lo]
+        let all_equal = if previous is .Some(x) { x >= p.pan } else { false }
+        let left = lo + 1
+        let right = hi
+        let gap = hi
+        while left < right {
+            let at = m.partials[left].pan
+            if at < p.pan || (all_equal && at == p.pan) {
+                left += 1
+                continue
+            }
+            right -= 1
+            if left >= right { break }
+            let other = m.partials[right].pan
+            if other > p.pan || (!all_equal && other == p.pan) { continue }
+            if gap == hi { m.partials[lo] = m.partials[left] }
+            else { m.partials[gap] = m.partials[left] }
+            m.partials[left] = m.partials[right]
+            gap = right
+            left += 1
+        }
+        if gap < hi { m.partials[gap] = m.partials[lo] }
+        m.partials[lo] = m.partials[left - 1]
+        m.partials[left - 1] = p
+        if all_equal { order_modes(mut m, left, hi, .None, 16) }
+        else {
+            order_modes(mut m, lo, left - 1, previous, 16)
+            order_modes(mut m, left, hi, .Some(p.pan), 16)
+        }
+        return
+    }
+    for i in (lo + 1)..hi {
+        let p = m.partials[i]
+        let j = i
+        while j > lo && p.pan < m.partials[j - 1].pan {
+            m.partials[j] = m.partials[j - 1]
+            j -= 1
+        }
+        m.partials[j] = p
+    }
+}
+
+// Bent strings radiate all of their partials at the same stereo position.
+pub fn Modes.render_bent(mut m: Modes, bend: [f32; 32], mut left: [f32; 32], mut right: [f32; 32]) {
+    let highest = 0.0f32
+    let widest = 0.0f32
+    for i in 0..m.count { highest = highest.max(m.partials[i].omega) }
+    for x in bend { widest = widest.max(x.abs()) }
+    let wide = highest * widest >= 0.01
+    let bus = [splat(0.0); 32]
+    let start = 0u64
+    while start < m.count {
+        let count = std.num.min(16u64, m.count - start)
+        let re = [splat(0.0); 4]
+        let im = re
+        let cos = re
+        let sin = re
+        let omega = re
+        for k in 0..4u64 {
+            let a = [0.0f32; 4]
+            let b = a
+            let c = a
+            let s = a
+            let w = a
+            for j in 0..4u64 {
+                let i = k * 4 + j
+                if i < count {
+                    let p = m.partials[start + i]
+                    a[j] = p.state.0.to_f32()
+                    b[j] = p.state.1.to_f32()
+                    c[j] = p.cos[0]
+                    s[j] = p.sin[0]
+                    w[j] = p.omega
+                }
+            }
+            re[k] = quad(a)
+            im[k] = quad(b)
+            cos[k] = quad(c)
+            sin[k] = quad(s)
+            omega[k] = quad(w)
+        }
+        let one = splat(1.0)
+        let half = splat(0.5)
+        for i in 0..CHUNK {
+            for k in 0..4u64 {
+                let x = omega[k] * splat(bend[i])
+                if wide { x = std.simd.f32x4.clamp(x, -0.4, 0.4) }
+                let xx = x * x
+                let s = x * (one - xx * splat(1.0 / 6.0))
+                let term = if wide { half - xx * splat(1.0 / 24.0) } else { half }
+                let c = one - xx * term
+                let a = c * re[k] - s * im[k]
+                let b = s * re[k] + c * im[k]
+                re[k] = a * cos[k] - b * sin[k]
+                im[k] = b * cos[k] + a * sin[k]
+                bus[i] = bus[i] + im[k]
+            }
+        }
+        for i in 0..count {
+            let j = i / 4
+            let k = i % 4
+            m.partials[start + i].state = (lanes(re[j])[k].to_f64(), lanes(im[j])[k].to_f64())
+            m.partials[start + i].chunks = m.partials[start + i].chunks.saturating_sub(1)
+        }
+        start += count
+    }
+    let pan = m.partials[0].pan
+    for i in 0..CHUNK {
+        let x = lanes(bus[i])
+        let sample = x[0] + x[1] + x[2] + x[3]
+        left[i] = sample * (1.0 - pan)
+        right[i] = sample * (1.0 + pan)
+    }
+}
+
+@derive(Copy)
+priv struct StereoLanes { center: simd<f32, 4>, side: simd<f32, 4> }
+
+priv fn accumulate(mut bus: StereoLanes, x: [simd<f32, 4>; 4], pan: [simd<f32, 4>; 4], n: u64, mixed: bool) {
+    let sum = x[0]
+    let lean = pan[0] * x[0]
+    for i in 1..n {
+        sum = sum + x[i]
+        lean = lean + pan[i] * x[i]
+    }
+    bus.center = bus.center + sum
+    bus.side = bus.side + if mixed { lean } else { pan[0] * sum }
+}
+
+priv fn ring(mut m: Modes, first: u64, n: u64, mut bus: [StereoLanes; 8]) {
+    let a = [splat(0.0); 4]
+    let b = a
+    let near = a
+    let far = a
+    let pan = a
+    let mixed = m.partials[first].pan != m.partials[first + n - 1].pan
+    for i in 0..n {
+        let p = m.partials[first + i]
+        let re = splat(p.state.0.to_f32())
+        let im = splat(p.state.1.to_f32())
+        a[i] = re * load4(p.sin, 0) + im * load4(p.cos, 0)
+        b[i] = re * load4(p.sin, 4) + im * load4(p.cos, 4)
+        near[i] = splat(p.near)
+        far[i] = splat(p.far)
+        pan[i] = splat(p.pan)
+        m.partials[first + i].state = rotate(p.state, p.turn)
+        m.partials[first + i].chunks -= 1
+    }
+    for k in 0..4u64 {
+        accumulate(mut bus[2 * k], a, pan, n, mixed)
+        accumulate(mut bus[2 * k + 1], b, pan, n, mixed)
+        for i in 0..n {
+            a[i] = near[i] * b[i] - far[i] * a[i]
+            b[i] = near[i] * a[i] - far[i] * b[i]
+        }
+    }
+}
+
+pub fn Modes.render(mut m: Modes, mut left: [f32; 32], mut right: [f32; 32]) {
+    let kept = 0u64
+    for i in 0..m.count {
+        if m.partials[i].chunks > 0 {
+            if kept != i { m.partials[kept] = m.partials[i] }
+            kept += 1
+        }
+    }
+    m.count = kept
+    let bus = [StereoLanes { center: splat(0.0), side: splat(0.0) }; 8]
+    let at = 0u64
+    while at < kept {
+        let n = if kept - at >= 4 { 4u64 } else { 1u64 }
+        ring(mut m, at, n, mut bus)
+        at += n
+    }
+    for i in 0..8u64 {
+        store4(bus[i].center - bus[i].side, mut left, 4 * i)
+        store4(bus[i].center + bus[i].side, mut right, 4 * i)
+    }
+}

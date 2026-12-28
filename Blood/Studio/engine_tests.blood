@@ -1,0 +1,162 @@
+namespace orbita
+
+test "Blood player loads 22 FLAC banks and their 557 regions" {
+    provide { std.Unsafe } {
+        provide { Mac, Workers, objc.BlockSys, objc.DarwinBlockRuntime, audio.Heap, audio.Words } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let root = test_resources()
+            let catalog = instrument_list(root)?
+            let bank = load_bank(root, catalog.items)?
+            defer audio.bank_free(bank.raw)
+            assert bank.count == 557
+            let sampled = [i.id.clone() for i in catalog.items if i.samples.is_some()]
+            assert sampled.len() == 23
+            assert instrument(catalog.items,"house")?.samples == .Some("piano")
+            assert keyboard_label(catalog,"live",36) == "Kick"
+            assert percussion(instrument(catalog.items,"live")?) == [d.key for d in catalog.kit]
+        }
+    }
+}
+
+test "Every Blood FLAC channel matches the desktop samples and damaged streams are rejected" {
+    provide { std.Unsafe } { provide { Mac, SoundFile } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let root = test_resources().child("Studio")
+        let .Ok(maps) = try std.json.decode_bytes<Vec<SampleMap>>(contents(root.child("Bank.json")).bytes()) else {
+            assert false; return
+        }
+        let count = 0u64
+        assert maps.len() == 22
+        for instrument in maps {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let url = root.child("${instrument.sound}.flac")
+            let bytes = contents(url).bytes()
+            let .Some(decoded) = audio.decode_instrument(bytes) else { assert false; return }
+            // AVAudioFile was the desktop bank decoder. Read a fresh
+            // reference for each channel without using the Blood path.
+            let buffer = read_audio(url)?
+            let frames = uint32(buffer,c"frameLength")
+            let channels = uint32(buffer.get(c"format"),c"channelCount")
+            assert decoded.channels == channels && decoded.bytes.len() == frames*channels*2
+            for i in 0..channels {
+                let reference = channel_samples(buffer,i,frames)?
+                for frame in 0..frames {
+                    let at = (frame*channels+i)*2
+                    let word = decoded.bytes[at].to_u16() | (decoded.bytes[at+1].to_u16() << 8)
+                    assert word.to_i16().to_f32() / 32768.0 == reference[frame]
+                }
+                count += frames
+            }
+            if instrument.sound == "shaker" {
+                assert audio.decode_instrument(bytes[..30]).is_none()
+                let last = bytes.len()-1
+                bytes[last] ^= 1
+                assert audio.decode_instrument(bytes).is_none()
+            }
+        }
+        assert count == 112866594
+    } }
+}
+
+test "Blood player uses the Core Audio callback on a muted device" {
+    provide { std.Unsafe } {
+        provide { Mac, SoundFile, Output, Ownership, MacMath, audio.Math, audio.Heap, audio.Words, audio.Silence,
+                  objc.BlockSys, objc.DarwinBlockRuntime } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            assert std.mem.size_of<OutputBuffers>() == 40 && std.mem.size_of<AudioStamp>() == 64
+            let raw = audio.bank_create()
+            let owner = audio_owner(c"bank", raw.raw())
+            let player = open_player(raw_bank(owner))?
+            defer close_player(mut player)
+            let catalog = instrument_list(test_resources())?
+            let song = opening_song()?
+            update_player(mut player, song, catalog.items, Obj {})?
+            let device = player.device
+            let engine = playback(player)?
+            audio.play(device, true)
+            start_playback(engine, true)?
+            defer engine.send(c"stop")
+            let deadline = Mac.now() + 2.0
+            while audio.position(device) < 8192 && Mac.now() < deadline {
+                cls(c"NSThread").set_float(c"sleepForTimeInterval:", 0.01)
+            }
+            assert engine.flag(c"isRunning") && audio.position(device) >= 8192
+            assert host_seconds(audio.transport_host(device)) > 0.0
+            assert audio.meter(device, 64) > 0.0
+            assert compensation(engine) >= audio.latency().to_u64()
+            let previous = audio.position(device)
+            song.tracks[0].pan = 0.55
+            update_player(mut player, song, catalog.items, Obj {})?
+            cls(c"NSThread").set_float(c"sleepForTimeInterval:", 0.10)
+            assert audio.position(device) > previous
+            audio.play(device, false)
+            audio.collect_retired(device)
+        }
+    }
+}
+
+test "Blood player integrates a live recording and writes matched mixes, stems and performed MIDI" {
+    provide { std.Unsafe } {
+        provide { Mac, Disk, SoundFile, MacMath, Ownership, vocal.World,
+                  audio.Math, audio.Heap, audio.Words, audio.Silence } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let root = test_resources()
+            let library = open_library(root)?
+            let bank = audio.bank_create()
+            defer audio.bank_free(bank)
+            let folder = file_url(".build").child("mix-${uuid()}")
+            folder_at(folder, false)?
+            defer discard_stage(folder)
+            let media = dict()
+            let source = uuid()
+            media.set(source, sound_data(solo_note()))
+            let song = Score { bpm: 120.0, chords: ["Dm7"] }
+            let keys = channel("p", library.catalog.items[0], 0)
+            keys.notes.push(placed(0.0, 62, 1.0, 88))
+            let vocal = channel("v", library.catalog.items[0], 1)
+            vocal.name = "Voice"
+            vocal.take = .Some(Recording { id: source.clone(), bpm: 120.0 })
+            song.tracks.push(move keys)
+            song.tracks.push(move vocal)
+            identify(mut song)
+            let clips = prepare_clips(song, media, Obj {}, root)?
+            let signatures = clip_map(song, media)
+            assert clips.count() == 1 && cached_clips(signatures, signatures, clips).count() == 1
+            let seq = export_sequence(song, library, true)?
+            let midi = decode_project(move seq, "Recorded", library.catalog.items)?
+            assert midi.imported && midi.song.tracks.len() == 1
+            let job = dict()
+            let mix = bounce(song, library.catalog.items, bank, clips, 1, true, job)?
+            assert mix.left.len() == 96000 && root_mean_square(mix.left) > 0.01
+            let files = render_stems(song, library.catalog.items, bank, clips, 1, true, folder, job)?
+            assert progress_of(job) == 1.0 && files.len() == 3 && files[2] == "03 Shared FX.wav"
+            let sum = stereo(mix.left.len())
+            for file in files {
+                let data = contents(folder.child(file)).bytes()
+                assert data.len() == 4096 + 8 * mix.left.len() && data[56] == 3
+                for i in 0..mix.left.len() {
+                    let j = 4096 + 8 * i
+                    sum.left[i] += f32.from_bits(std.bytes.load_u32_le(data, j))
+                    sum.right[i] += f32.from_bits(std.bytes.load_u32_le(data, j + 4))
+                }
+            }
+            for i in 0..mix.left.len() {
+                assert (sum.left[i] - mix.left[i]).abs() < 0.000001 && (sum.right[i] - mix.right[i]).abs() < 0.000001
+            }
+            let level = match_level(mut mix, -16.0, true, -1.0, job)?
+            assert level.level.is_finite() && level.peak <= -1.0
+            let destination = folder.child("Master.wav")
+            write_wav(mix, destination, job)?
+            let master = contents(destination).bytes()
+            assert master.len() == 4096 + mix.left.len() * 6 && master[56] == 1
+            assert signed_24(-0.5 / 8388608.0) == 0xffffff && signed_24(0.5 / 8388608.0) == 1
+            cancel_job(job)
+            assert (try bounce(song, library.catalog.items, bank, clips, 1, true, job)).is_err()
+        }
+    }
+}

@@ -1,0 +1,113 @@
+namespace vocal
+
+// Pitch-synchronous overlap-add for small corrections. Leave consonants,
+// short islands and unvoiced samples exactly as recorded.
+@derive(Copy)
+priv struct Region { first: u64, end: u64 }
+
+priv fn cycle(r: Region, x: f64, hz: [f64]) -> f64 {
+    let t = (x / HOP.to_f64()).clamp(r.first.to_f64(), (r.end - 1).to_f64())
+    let a = t.to_u64()
+    let b = std.num.min(a + 1, r.end - 1)
+    FS / (hz[a] + (t - a.to_f64()) * (hz[b] - hz[a]))
+}
+
+// Cross-correlate a neighbourhood of the estimated fundamental so that
+// successive periods stay aligned when the singer scoops into a note.
+priv fn next_mark(r: Region, input: [f32], f0: [f64], now: i64, direction: f64) -> i64 {
+    let at = now.to_f64()
+    let period = cycle(r, at + direction * cycle(r, at, f0) * 0.5, f0)
+    let center = (at + direction * period).round().to_i64()
+    let half = (period * 0.48).to_i64()
+    let radius = std.num.max(2i64, (period * 0.09).to_i64())
+    if std.num.min(now, center) - half - radius < 0 ||
+        std.num.max(now, center) + half + radius >= input.len().to_i64() { return center }
+    let best = -2.0f64
+    let mark = center
+    for d in -radius..radius + 1 {
+        let dot = 0.0f64
+        let energy = 1.0e-14f64
+        let i = -half
+        while i <= half {
+            let a = input[(now + i).to_u64()].to_f64()
+            let b = input[(center + d + i).to_u64()].to_f64()
+            dot += a * b
+            energy += a * a + b * b
+            i += 3
+        }
+        let quality = 2.0 * dot / energy - 0.02 * d.to_f64() * d.to_f64() / (radius * radius).to_f64()
+        if quality > best { best = quality; mark = center + d }
+    }
+    mark
+}
+
+priv fn correct_region(r: Region, input: [f32], f0: [f64], target: [f64], mut output: [f32]) needs { World } {
+    let lo = r.first * HOP
+    let hi = std.num.min(input.len(), r.end * HOP)
+    if hi < lo + 6 * HOP { return }
+    let middle = (lo + hi) / 2
+    let half = (0.5 * cycle(r, middle.to_f64(), f0)).to_u64()
+    let anchor = middle
+    for i in middle - half..middle + half + 1 { if input[i].abs() > input[anchor].abs() { anchor = i } }
+    let marks: Vec<i64> = []
+    let mark = anchor.to_i64()
+    while mark >= lo.to_i64() {
+        marks.push(mark)
+        mark = next_mark(r, input, f0, mark, -1.0)
+    }
+    marks.reverse()
+    mark = next_mark(r, input, f0, anchor.to_i64(), 1.0)
+    while mark < hi.to_i64() {
+        marks.push(mark)
+        mark = next_mark(r, input, f0, mark, 1.0)
+    }
+    if marks.len() < 4 { return }
+    let sum = Vec.filled(hi - lo, 0.0f32)
+    let window = Vec.filled(hi - lo, 0.0f32)
+    let k = 0u64
+    let t = marks[0].to_f64()
+    while t < hi.to_f64() {
+        while k + 1 < marks.len() && (marks[k] + marks[k + 1]).to_f64() < 2.0 * t { k += 1 }
+        let period = cycle(r, t + 0.5 * cycle(r, t, target), target)
+        let center = marks[k].to_f64()
+        let reach = cycle(r, center, f0).max(period).ceil().to_i64()
+        let first = std.num.max(lo.to_i64(), t.to_i64() - reach).to_u64()
+        let last = std.num.min(hi.to_i64(), t.to_i64() + reach + 1).to_u64()
+        for j in first..last {
+            let offset = j.to_f64() - t
+            let pos = center + offset
+            if pos < 0.0 || pos >= (input.len() - 1).to_f64() { continue }
+            let a = pos.to_u64()
+            let x = std.f32.fma((pos - a.to_f64()).to_f32(), input[a + 1] - input[a], input[a])
+            let w = (0.5 + 0.5 * World.cos(PI * offset / reach.to_f64())).to_f32()
+            sum[j - lo] = std.f32.fma(w, x, sum[j - lo])
+            window[j - lo] += w
+        }
+        t += period
+    }
+    for i in lo..hi {
+        let edge = ((i - lo).to_f32() / 480.0).min((hi - i - 1).to_f32() / 480.0).min(1.0)
+        let weight = window[i - lo]
+        if weight < 0.05 { continue }
+        let blend = (weight * 1.6).min(1.0) * edge * edge * (3.0 - 2.0 * edge)
+        output[i] = std.f32.fma(blend, sum[i - lo] / weight - input[i], input[i])
+    }
+}
+
+priv fn voiced(a: f64, b: f64) -> bool { a >= 55.0 && a <= 1300.0 && b >= 50.0 && b <= 1500.0 }
+
+pub fn tune(input: [f32], source: [f64], target: [f64]) -> Vec<f32> needs { World } {
+    if input.len() < 2048 || input.len() > 1152000 || source.len() != input.len() / HOP + 1 ||
+        target.len() != source.len() { return [] }
+    let out = [x for x in input]
+    let i = 0u64
+    while i < source.len() {
+        if !voiced(source[i], target[i]) { i += 1; continue }
+        let first = i
+        i += 1
+        while i < source.len() && voiced(source[i], target[i]) &&
+            World.log2(source[i] / source[i - 1]).abs() < 0.19 { i += 1 }
+        correct_region(Region { first, end: i }, input, source, target, mut out)
+    }
+    out
+}

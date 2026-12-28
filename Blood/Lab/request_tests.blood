@@ -1,0 +1,67 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct BenchmarkPrompt { id: str, request: str }
+
+@derive(std.Json)
+priv struct BenchmarkPrompts { requests: Vec<BenchmarkPrompt>, advanced: Vec<BenchmarkPrompt> }
+
+// Digests of Gateway.messageBody in desktop 8b425db, before HTTP headers.
+// These test the actual production request format, including cache points.
+test "the fourteen composer request bodies match the desktop byte for byte" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let root = file_url("Benchmarks")
+        let suite = read_lab<BenchmarkPrompts>(root.child("requests.json"))?
+        let expected = lab_text(root.child("results").child("desktop-requests.sha256"))?
+        let library = open_library(test_resources())?
+        let seen = Set.new<str>()
+        let all = move suite.requests
+        all.append_move(move suite.advanced)
+        for item in all {
+            let song = initial_score(item.id,library.catalog.items)?
+            let empty = song.tracks.is_empty()
+            let selected = if empty { "" } else { "b" }
+            let previous = if empty { "" } else if item.id == "exact" { "c" } else { "a" }
+            let input = edit_request(song,selected,[],[])
+            let body = composer_message(input,previous,item.request,library.rules)
+            let hash = std.enc.hex_32(std.crypto.sha256(body))
+            let expected_line = "$hash  ${item.id}\n"
+            if !expected.contains(expected_line) { report("Changed request ${item.id}") }
+            assert expected.contains(expected_line)
+            let _ = seen.insert(item.id.clone())
+        }
+        assert seen.len() == 14 && all.len() == 14
+    } }
+}
+
+// Same production encoder in the reference app with a full-width arrangement.
+// Token priority differs from track order. Only the first 32 selected
+// positions are described, and other parts can run out of note budget.
+test "requests preserve selection and cache points across 64 dense tracks" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let library = open_library(test_resources())?
+        let song = Score { bpm: 104.125, chords: Vec.filled(128,"Dm7/A") }
+        for t in 0i64..64i64 {
+            let channel = Track {
+                id: "t$t", sound: "piano", color: t % 8, name: "Archi/$t – \"🌊\"",
+                low: -2.25, high: 1.125, mute: t == 5, solo: t == 63
+            }
+            for n in 0i64..512i64 {
+                let note = placed(n.to_f64() + 1.0 / 3.0,27 + (n*7+t)%64,0.2,60 + (n*13)%57)
+                note.id = "$t-$n"
+                channel.notes.push(move note)
+            }
+            song.tracks.push(move channel)
+        }
+        let selection = [note.id.clone() for note in song.tracks[63].notes[..33]]
+        let input = edit_request(song,"t63",selection,[])
+        let prompt = "Sposta solo le note selezionate di 1/8.\nPoi fai una pausa."
+        let body = composer_message(input,"t61",prompt,library.rules)
+        let hash = std.enc.hex_32(std.crypto.sha256(body))
+        assert hash == "1d848c277d950e9bf92d521a6dfc22a5dba9d6ee80a58821bc7159c08487999c"
+    } }
+}

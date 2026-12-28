@@ -1,0 +1,152 @@
+namespace checks
+
+priv const KEY_NAME: str = "AI_GATEWAY_API_KEY"
+
+priv fn keys() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Issue } {
+    let found: Vec<str> = []
+    let env = (std.sys.Env.var(KEY_NAME) ?? "").trim()
+    if env.len() >= 12 { found.push(move env) }
+    if std.sys.Fs.exists(".env.local") ?? false {
+        for line in source(".env.local")?.lines() {
+            let .Ok(pair) = try line.split_once("=") else { continue }
+            if pair.before.trim() != KEY_NAME { continue }
+            let key = std.text.trim_bytes(pair.after,{ c => c == '"' || c == 39 || std.text.is_ascii_space(c) })
+            if key.len() >= 12 { found.push(move key) }
+        }
+    }
+    found
+}
+
+priv fn includes(bytes: [u8], needle: str) -> bool {
+    !needle.is_empty() && std.bytes.find(bytes,0,bytes.len(),needle) < bytes.len()
+}
+
+// The release bundle is closed over an allowlist of matching project assets.
+// Do not follow symlinks, accept private files, or print their contents.
+priv fn files(root: str, prefix: str, resources: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { Issue } {
+    let .Ok(entries) = try std.sys.Fs.list("$root/$prefix") else { fail .Message("Cannot list $root/$prefix.") }
+    for entry in entries {
+        let name = entry.name
+        if resources && (name.ends_with(".mlpackage") || name == ".DS_Store") { continue }
+        if name.starts_with(".env") || name.contains("/") { fail .Message("Unexpected file in application.") }
+        let path = "$prefix$name"
+        let .Ok(meta) = try std.sys.Fs.lstat("$root/$path") else { fail .Message("Missing $path.") }
+        match meta.kind {
+            .Dir => files(root,"$path/",resources,mut out)?
+            .File => out.push(path.clone())
+            _ => fail .Message("Bundles must not contain links or special files.")
+        }
+    }
+}
+
+priv fn check_sources(root: str, bundle: str, mut allow: Set<str>) needs { std.sys.Fs } fails { Issue } {
+    let inputs: Vec<str> = []
+    files(root,"",true,mut inputs)?
+    for input in inputs {
+        let relative = "Contents/Resources/$input"
+        let _ = allow.insert(relative.clone())
+        require(read("$bundle/$relative")? == read("$root/$input")?,"Invalid resource $input.")?
+    }
+}
+
+priv fn symbols(raw: str, package: str, list: [str]) fails { Issue } {
+    let marker = r#"_blood$"#
+    for name in list {
+        let id = "${marker}${package}_$package.$name"
+        require(raw.contains(id),"Missing Blood function $package.$name.")?
+    }
+}
+
+priv fn check_binary(exe: str, bytes: [u8]) needs { std.sys.Process, std.sys.Env } fails { Issue } {
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    require(!includes(bytes,"/Users/") && !includes(bytes,cwd),"Private build path in executable.")?
+    let raw = run("/usr/bin/xcrun",["nm",".build/application/Orbita"])?.stdout
+    symbols(raw,"orbita",["run_studio","send_event","handle_action","draw_live","stage_hit","bounce",
+        "render_movie","compose","command_samples","web_session","encode_project","decode_project","render_stems","midi_score","export_sequence"])?
+    symbols(raw,"audio",["render_device","decode_instrument","bank_add"])?
+    symbols(raw,"flac",["decode_into"])?
+    symbols(raw,"pcm",["decode"])?
+    symbols(raw,"vocal",["synthesize","tune"])?
+    // The optimizer inlines the recurrent step into command_samples.
+    symbols(raw,"neural",["silero","swift_f0","predict","convolve","pitch_spectrum"])?
+    let installed = run("/usr/bin/xcrun",["nm","-gU",exe.clone()])?.stdout
+    for name in ["main","orb_accept_focus","orb_app_quit","orb_audio_input","orb_drop_file","orb_mac_command",
+                 "orb_midi_setup","orb_open_urls","orb_pointer_exit","orb_refuse_redirect","orb_refresh_screen","orb_release_audio","orb_window_close"] {
+        require(installed.contains(" _$name\n"),"Missing native callback $name.")?
+    }
+    let links = run("/usr/bin/xcrun",["otool","-L",exe.clone()])?.stdout.lines()
+    require(links.len()>1,"No linked libraries found.")?
+    for framework in ["CoreML","Accelerate","vDSP","BNNS"] {
+        require(!std.text.join(links,"\n").contains("/$framework.framework/"),
+                "Unexpected $framework dependency. Signal processing and inference run in Blood.")?
+    }
+    for i in 1..links.len() {
+        let line = links[i].trim()
+        if line.is_empty() { continue }
+        require(line.starts_with("/System/Library/Frameworks/") || line.starts_with("/usr/lib/libSystem.") ||
+                line.starts_with("/usr/lib/libobjc."),"Unexpected linked library $line.")?
+    }
+    require(includes(bytes,"anthropic/claude-sonnet-5.6") && includes(bytes,"google/gemini-transcribe-live-1"),
+            "Missing production AI configuration.")?
+    for label in ["Command history","Command History","Reported cost","gatewayCost","cache_read_input_tokens",
+                  "cache_creation_input_tokens","input tokens","Claude Sonnet","Gemini Transcribe Live",
+                  "google/gemini-helium","openai/gpt-6.2-sol","--inspect-ui","--speech-check","--ai-check",
+                  "--present","ui-captures","Score changes","Parakeet","OrbitaTestSession","StudioLab",".build/Windows",
+                  "Deliberately incomplete Orbita test session.","Release reached recovery","studio.orbita.blood.verification",
+                  "package-examples","verify-geometry","verify-key","session-cached-replay","orb_offline_reply","OrbitaLocalTransport","OrbitaFrameMonitor","orb_observe_frame",
+                  "MLModelConfiguration","modelWithContentsOfURL:configuration:error:"] {
+        require(!includes(bytes,label),"Diagnostics or benchmark data found in the studio.")?
+    }
+}
+
+@derive(std.Json)
+priv struct BankEntry { regions: Vec<Region> }
+@derive(std.Json, Copy)
+priv struct Region { length: u64 }
+
+priv fn verify_bundle(app: str) needs { Audit } fails { Issue } {
+    let root = "$app/Contents"
+    let plist = "$root/Info.plist"
+    require(read(plist)? == read("Bundle/Info.plist")?,"The application manifest changed.")?
+    for field in [["CFBundleIdentifier","studio.orbita.blood"],["CFBundleDevelopmentRegion","en"]] {
+        let got = run("/usr/bin/plutil",["-extract",field[0].clone(),"raw",plist.clone()])?.stdout.trim()
+        require(got == field[1],"Unexpected ${field[0]}.")?
+    }
+    let exe = "$root/MacOS/Orbita"
+    let bytes = read(exe)?
+    let .Ok(meta) = try std.sys.Fs.lstat(exe) else { fail .Message("Missing executable.") }
+    require((meta.mode & 73) != 0,"Not executable.")?
+    check_binary(exe,bytes)?
+    let allow: Set<str> = Set.new()
+    for path in ["Contents/Info.plist","Contents/MacOS/Orbita","Contents/Resources/Orbita.icns","Contents/_CodeSignature/CodeResources"] {
+        let _ = allow.insert(path.clone())
+    }
+    require(read("$root/Resources/Orbita.icns")? == read("Bundle/Orbita.icns")?,"Incorrect icon.")?
+    let _ = allow.insert("Contents/Resources/Stage.metal")
+    require(source("$root/Resources/Stage.metal")? == metal_source()?,"The generated stage program changed.")?
+    check_sources("Resources",app,mut allow)?
+    for model in MODELS {
+        let path = "Contents/Resources/Models/$model.f32"
+        let _ = allow.insert(path.clone())
+        require(read("$app/$path")? == network_weights(model)?,"Incorrect voice model $model.")?
+    }
+    let .Ok(bank) = try std.json.decode_bytes<Vec<BankEntry>>(read("$root/Resources/Studio/Bank.json")?) else {
+        fail .Message("Could not decode the sample bank.")
+    }
+    let count = 0u64
+    for instrument in bank { count += instrument.regions.len() }
+    require(bank.len() == 22 && count == 557,"Incomplete sample bank.")?
+    let paths: Vec<str> = []
+    files(app,"",false,mut paths)?
+    let credentials = keys()?
+    for path in paths {
+        require(allow.contains(path),"Unexpected bundle entry $path.")?
+        if credentials.is_empty() { continue }
+        let file = read("$app/$path")?
+        for credential in credentials { require(!includes(file,credential),"Configured credential in bundle.")? }
+    }
+    require(paths.len() == allow.len(),"Bundle is missing required files.")?
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    std.sys.Stdio.eprintln("Verified Blood studio and audio renderer (${digest[..12]}), ${paths.len()} files, frameworks and models.")
+    if !credentials.is_empty() { std.sys.Stdio.eprintln("Configured AI Gateway credentials absent from the bundle.") }
+}

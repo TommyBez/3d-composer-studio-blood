@@ -1,0 +1,180 @@
+namespace orbita
+
+priv fn category_area(p: Panel) -> Box {
+    let b = p.box
+    let sounds = p.kind == "instrument"
+    rect(b.x+23.0,b.y+120.0,if sounds { 161.0 } else { 177.0 },if sounds { 378.0 } else { 295.0 })
+}
+
+priv fn matches_area(p: Panel) -> Box {
+    let left = category_area(p)
+    let sounds = p.kind == "instrument"
+    let x = left.right()+(if sounds { 31.0f64 } else { 35.0f64 })
+    rect(x,left.y,p.box.right()-x-23.0,if sounds { 378.0 } else { 342.0 })
+}
+
+priv fn catalog_step(p: Panel) -> f64 { if p.kind == "instrument" { 42.0 } else { 68.0 } }
+
+priv fn catalog_choice(p: Panel, lib: Library) -> Option<u64> {
+    if p.items.is_empty() { return .None }
+    for i in p.items {
+        if p.kind == "instrument" && p.choice == lib.catalog.items[i].id { return .Some(i) }
+        if p.kind == "library" && p.choice == "$i" { return .Some(i) }
+    }
+    .Some(p.items[0])
+}
+
+priv fn preview_patch(mut st: Studio, index: u64) needs { Mac, audio.Words, std.Unsafe } {
+    if index >= st.library.catalog.items.len() { return }
+    let patch = st.library.catalog.items[index]
+    audition(mut st.equipment.keys,st.equipment.player,patch,typical_key(patch),88,0.46,true)
+    if patch.family == "Keyboards" || patch.family == "Strings" {
+        audition(mut st.equipment.keys,st.equipment.player,patch,64,68,0.46,true)
+        audition(mut st.equipment.keys,st.equipment.player,patch,67,74,0.46,true)
+    }
+}
+
+priv fn browser_categories(c: Canvas, mut hits: Vec<Target>, ui: Interface, names: Box, rows: Box) needs { Paint } {
+    let p = ui.panel
+    let sounds = p.kind == "instrument"
+    let step = if sounds { 32.0f64 } else { 33.0f64 }
+    let start = hits.len()
+    crop(c,names)
+    for i in 0..p.groups.len() {
+        let title = p.groups[i]
+        let current = title == p.group && (sounds || p.text.is_empty())
+        let part = rect(names.x,names.y+i.to_f64()*step-p.scroll_group,names.w,31.0)
+        if !part.overlap(names).valid() { continue }
+        if current { round_box(c,part,7.0,LIME,0.10) }
+        else if part.contains(ui.mouse) { round_box(c,part,7.0,WHITE,0.055) }
+        label(c,title,part.inset(11.0,0.0),12.5,MEDIUM,if current { LIME } else { QUIET })
+        specify(mut hits,part,"category",title,i,title)
+    }
+    uncrop(c)
+    fit_hits(mut hits,start,names)
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollGroups", label: "Categories", area: rect(names.x,names.y,names.w+12.0,names.h)
+        extra: p.groups.len().to_f64()*step-names.h, step
+    })
+    divider(c,(names.right()+rows.x-1.0)*0.5,rows.cy(),rows.h)
+    if !sounds {
+        let add = rect(names.x+8.0,rows.bottom()-34.0,names.w-16.0,34.0)
+        action_button(c,mut hits,add,"emptyProject","＋  Empty project",false)
+    }
+}
+
+priv fn sound_card(c: Canvas, mut hits: Vec<Target>, ui: Interface, lib: Library, i: u64, b: Box) needs { Paint, MacMath } {
+    let patch = lib.catalog.items[i]
+    let chosen = ui.panel.choice == patch.id
+    let ink = 0i64
+    for j in 0..lib.groups.len() { if lib.groups[j] == patch.family { ink = j.to_i64(); break } }
+    if chosen || b.contains(ui.mouse) { round_box(c,b,8.0,WHITE,if chosen { 0.095 } else { 0.044 }) }
+    specify(mut hits,b,"soundChoice",patch.id,i,patch.name)
+    instrument_art(c,patch.family,square(b.x+22.5,b.cy(),18.0),tint(ink))
+    let right = b.right()-44.0
+    if chosen {
+        symbol(c,"checkmark",square(right-7.5,b.cy(),15.0),11.0,SEMI,LIME)
+        right -= 26.0
+    }
+    if patch.samples.is_some() {
+        let tag = rect(right-54.0,b.y,54.0,b.h)
+        right_label(c,"SAMPLED",tag,8.5,SEMI,QUIET)
+        right -= 64.0
+    }
+    label(c,patch.name,rect(b.x+46.0,b.y,right-b.x-46.0,b.h),13.0,MEDIUM,BRIGHT)
+    let play = square(b.right()-22.0,b.cy(),24.0)
+    if play.contains(ui.mouse) { round_box(c,play,7.0,WHITE,0.075) }
+    icon(c,"play.fill",play,10.0,BRIGHT)
+    specify(mut hits,play,"audition",patch.id,i,"Audition ${patch.name}")
+}
+
+priv fn score_thumbnail(c: Canvas, song: Score, b: Box) needs { Graphics } {
+    plate(c,b,6.0,WELL,1.0,HAIR)
+    let inner = b.inset(6.0,6.0)
+    let h = inner.h/std.num.max(1u64,song.tracks.len()).to_f64()
+    let unit = inner.w/beats(song)
+    crop(c,inner)
+    defer uncrop(c)
+    for i in 0..song.tracks.len() {
+        let part = song.tracks[i]
+        for j in 0..std.num.min(128u64,part.notes.len()) {
+            let n = part.notes[j]
+            round_box(c,rect(inner.x+n.at*unit,inner.y+i.to_f64()*h,(n.length*unit).max(1.0),(h-1.0).max(1.0)),1.0,tint(part.color),0.88)
+        }
+    }
+}
+
+priv fn project_card(c: Canvas, mut hits: Vec<Target>, ui: Interface, song: Score, i: u64, box: Box) needs { Paint } {
+    let active = ui.panel.choice == "$i"
+    if active {
+        round_box(c,box,10.0,LIME,0.065)
+        border(c,box,10.0,LIME,0.48,1.0)
+        icon(c,"checkmark",square(box.right()-18.0,box.cy(),18.0),13.0,LIME)
+    } else { round_box(c,box,10.0,RAISED,if box.contains(ui.mouse) { 1.0 } else { 0.72 }) }
+    score_thumbnail(c,song,rect(box.x+9.0,box.y+9.0,90.0,44.0))
+    let info = "${short_number(song.bpm)} BPM · ${meter_name(song.meter)} · ${song.chords.len()} bars · ${song.tracks.len()} tracks"
+    label(c,song.title,rect(box.x+112.0,box.y+13.0,box.w-144.0,18.0),13.5,SEMI,BRIGHT)
+    label(c,info,rect(box.x+112.0,box.y+35.0,box.w-134.0,15.0),11.5,REGULAR,QUIET)
+    specify(mut hits,box,"exampleChoice","$i",i,song.title)
+}
+
+priv fn browser_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let p = ui.panel
+    let sounds = p.kind == "instrument"
+    let add = p.id.is_empty()
+    let box = p.box.inset(23.0,23.0)
+    panel_title(c,mut hits,p,if !sounds { "Projects & starting points" } else if add { "Add an instrument" } else { "Change instrument" })
+    let search = rect(box.x,box.y+43.0,box.w,38.0)
+    plate(c,search,9.0,WELL,1.0,HAIR)
+    icon(c,"magnifyingglass",square(search.x+18.0,search.cy(),15.0),12.0,QUIET)
+    let tip = if sounds { "Search ${st.library.catalog.items.len()} instruments" } else { "Find a style, a project or an instrument" }
+    if ui.field.kind != "search" {
+        label(c,if p.text.is_empty() { tip.clone() } else { p.text.clone() },rect(search.x+35.0,search.y,search.w-70.0,38.0),
+                13.0,REGULAR,if p.text.is_empty() { QUIET } else { BRIGHT })
+    }
+    hit(mut hits,search,"search",tip)
+    if !p.text.is_empty() {
+        let clear = square(search.right()-21.0,search.cy(),19.0)
+        icon(c,"xmark.circle.fill",clear,12.0,QUIET)
+        hit(mut hits,clear,"clearSearch","Clear search")
+    }
+    let rows = matches_area(p)
+    browser_categories(c,mut hits,ui,category_area(p),rows)
+    let start = hits.len()
+    crop(c,rows)
+    let step = catalog_step(p)
+    for j in 0..p.items.len() {
+        let y = rows.y+j.to_f64()*step-p.scroll
+        if y+step <= rows.y || y >= rows.bottom() { continue }
+        let idx = p.items[j]
+        if sounds { sound_card(c,mut hits,ui,st.library,idx,rect(rows.x,y,rows.w,39.0)) }
+        else { project_card(c,mut hits,ui,st.library.examples[idx].song,idx,rect(rows.x,y,rows.w,62.0)) }
+    }
+    uncrop(c)
+    fit_hits(mut hits,start,rows)
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollItems", label: if sounds { "Instruments" } else { "Examples" }
+        area: rect(rows.x,rows.y,rows.w+12.0,rows.h), extra: p.items.len().to_f64()*step-rows.h, step
+    })
+    if p.items.is_empty() {
+        centered(c,if sounds { "No matching instruments" } else { "No matching projects" },rect(rows.x,rows.y,rows.w,72.0),13.0,REGULAR,QUIET)
+    }
+    thin_rule(c,box.x,rows.bottom()+17.0,box.w)
+    let y = box.bottom()-34.0
+    if sounds {
+        if !p.choice.is_empty() {
+            let idx = patch_number(st.library.catalog.items,p.choice)
+            if st.library.catalog.items[idx].range is .Some(keys) && keys.len() == 2 {
+                let name = "${pitch_name(keys[0])} – ${pitch_name(keys[1])}"
+                digits(c,name,rect(box.x,y,142.0,34.0),12.0,MEDIUM,QUIET,-1)
+            }
+        }
+        let width = if add { 94.0f64 } else { 74.0f64 }
+        action_button(c,mut hits,rect(box.right()-width-84.0,y,76.0,34.0),"dismiss","Cancel",false)
+    } else { action_button(c,mut hits,rect(box.x,y,112.0,34.0),"open","Open file…",false) }
+    let title = if !sounds { "Open project" } else if add { "Add track" } else { "Apply" }
+    let width = if !sounds { 120.0f64 } else if add { 94.0f64 } else { 74.0f64 }
+    let frame = rect(box.right()-width,y,width,34.0)
+    if !p.items.is_empty() { action_button(c,mut hits,frame,"choose",title,true) }
+    else { round_box(c,frame,9.0,LIME,0.25); centered(c,title,frame,13.0,SEMI,WELL) }
+}

@@ -1,0 +1,34 @@
+namespace orbita
+
+test "opening a starting point uses the same keys, stereo pan and organ effects as the studio" {
+    let raw = Arrangement {
+        name: "Disco", group: "Featured", bpm: 122.0, chords: ["Dm7", "G7"], swing: 0.08, grid: 16
+        tracks: [Layer {
+            id: "keys", instrument: "organ", level: 0.6, pan: -0.5, reverb: 0.25, delay: 0.0, tone: 0.8
+            rotary: .Some(0.68), phaser: .Some(0.42)
+            notes: [[0.0, 57.0, 3.972, 95.0], [4.25, 59.0, 1.0, 128.0]]
+        }]
+    }
+    let catalog = test_catalog()
+    let item = expand_song(raw, catalog)?
+    let track = item.song.tracks[0]
+    assert item.song.title == "Disco" && item.song.swing_grid == 16
+    assert track.name == "Organ" && track.pan == 0.25 && track.rotary == 0.68 && track.phaser == 0.42
+    assert track.notes[0].length == 3.972 && track.notes[1].velocity == 127
+    raw.tracks[0].rotary = .Some(0.25)
+    raw.tracks[0].phaser = .None
+    let changed = expand_song(raw,catalog)?
+    assert changed.song.tracks[0].rotary == 0.25 && changed.song.tracks[0].phaser == 0.0
+    raw.tracks[0].notes.push([3.0, 57.0, 1.0])
+    assert (try expand_song(raw, catalog)).is_err()
+}
+
+test "manual percussion changes keep shared keys and use the old row for replacements" {
+    let source: [i64; 4] = [36, 39, 42, 44]
+    let dest: [i64; 2] = [42, 48]
+    let input = [39i64, 42, 44, 36, 99]
+    let pitches = [remap_hit(note,source,dest) for note in input]
+    assert pitches[0] == 48 && pitches[1] == 42 && pitches[2] == 48
+    assert pitches[3] == 42 && pitches[4] == 42
+    assert remap_hit(59, source, []) == 36
+}

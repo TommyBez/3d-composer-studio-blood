@@ -1,0 +1,92 @@
+namespace checks
+
+// Only the typed, side-effect-free passes in Lighting are lowered. Blood
+// checks and runs them first. The device subset has ordinary arithmetic,
+// simple assignments, control flow and positional struct construction.
+priv struct Shader {
+    file: str
+    tokens: Vec<str> = []
+    at: u64 = 0
+}
+
+priv fn scan_shader(path: str, text: str) -> Shader fails { Issue } {
+    let code = Shader { file: path.clone() }
+    let depth = 0u64
+    for raw in text.lines() {
+        let line = (if (try raw.split_once("//")) is .Ok(parts) { parts.before.clone() } else { raw.clone() }).trim()
+        if line.is_empty() || line == "namespace lighting" || line == "@derive(Copy)" { continue }
+        let bytes: [u8] = line
+        let i = 0u64
+        while i < bytes.len() {
+            let start = i
+            let c = bytes[i]
+            i += 1
+            if std.text.is_ascii_space(c) { continue }
+            require(c >= 32 && c < 127,"Unexpected character in $path.")?
+            if std.text.is_ascii_alpha(c) || c == '_' {
+                while i < bytes.len() && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '_') { i += 1 }
+            } else if std.text.is_ascii_digit(c) {
+                while i < bytes.len() && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '.') { i += 1 }
+            } else if i < bytes.len() {
+                match line[start..i+1] {
+                    "->" | "==" | "!=" | ">=" | "<=" | "+=" | "-=" | "*=" | "/=" | ">>" | "<<" | "&&" | "||" => i += 1
+                    _ => {}
+                }
+            }
+            if c == '(' { depth += 1 }
+            if c == ')' { require(depth > 0,"Unbalanced parentheses in $path.")?; depth -= 1 }
+            code.tokens.push(line[start..i].clone())
+        }
+        if depth == 0 && !line.ends_with("{") && !line.ends_with(";") && line != "}" && !line.ends_with(",") {
+            code.tokens.push(";")
+        }
+    }
+    require(depth == 0,"Unclosed parentheses in $path.")?
+    move code
+}
+
+priv fn peek(s: Shader) -> str {
+    if s.at < s.tokens.len() { s.tokens[s.at].clone() } else { "" }
+}
+
+priv fn accept(mut s: Shader, word: str) -> bool {
+    if s.at >= s.tokens.len() || s.tokens[s.at] != word { return false }
+    s.at += 1
+    true
+}
+
+priv fn take_word(mut s: Shader) -> str fails { Issue } {
+    require(s.at < s.tokens.len(),"Unexpected end of ${s.file}.")?
+    s.at += 1
+    s.tokens[s.at-1].clone()
+}
+
+priv fn expect(mut s: Shader, word: str) fails { Issue } {
+    let got = take_word(mut s)?
+    require(got == word,"Expected '$word' in ${s.file}, found '$got'.")?
+}
+
+priv fn shader_type(mut s: Shader) -> str fails { Issue } {
+    let ty = take_word(mut s)?
+    if ty == "simd" {
+        expect(mut s,"<")?
+        let lane = take_word(mut s)?
+        expect(mut s,",")?
+        let width = take_word(mut s)?
+        expect(mut s,">")?
+        if lane == "f32" && width == "2" { return "float2" }
+        if lane == "f32" && width == "4" { return "float3" }
+        if lane == "f16" && width == "4" { return "half3" }
+        fail .Message("Unsupported device vector in ${s.file}.")
+    }
+    match ty {
+        "f32" => "float"
+        "f16" => "half"
+        "u32" => "uint"
+        "V4" => "float4"
+        "Pixel" => "half4"
+        "Texture" => "texture2d<half>"
+        "Camera" | "Vertex" | "Particle" | "Solid" | "Hit" | "Plane" | "bool" => ty.clone()
+        _ => fail .Message("Unsupported device type $ty in ${s.file}.")
+    }
+}

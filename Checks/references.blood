@@ -1,0 +1,104 @@
+namespace checks
+
+// The lab renders through the same engine as the studio. Keep comparisons
+// outside the renderer, so a failed run can't certify its own output.
+priv fn render_table(move args: Vec<str>, destination: str) -> str needs { Audit } fails { Issue } {
+    let cmd = std.sys.command(LAB)
+    cmd.args = move args
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 1200000000000
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { fail .Message("Cannot run ${cmd.args[0]}.") }
+    if (try std.sys.Fs.write_atomic(destination,result.stdout)).is_err() { fail .Message("Cannot write $destination.") }
+    require(result.status is .Code { code: 0 },"Render failed. See $destination.")?
+    move result.stdout
+}
+
+priv fn match_rows(label: str, expected: str, actual: str) fails { Issue } {
+    if actual == expected { return }
+    let left = expected.lines()
+    let right = actual.lines()
+    for i in 0..std.num.min(left.len(),right.len()) {
+        if left[i] != right[i] {
+            fail .Message("$label differs at line ${i+1}.\nExpected ${left[i]}\nReceived ${right[i]}")
+        }
+    }
+    require(left.len() == right.len(),"Missing or extra rows in $label. Expected ${left.len()}, received ${right.len()}.")?
+    fail .Message("Line endings changed in $label.")
+}
+
+priv fn manifest(input: str) -> Map<str,str> fails { Issue } {
+    let entries = Map.new<str,str>()
+    for line in input.lines() {
+        let .Ok(fields) = try line.split_once("  ") else { fail .Message("Invalid checksum record.") }
+        let name = fields.after
+        require(!name.is_empty() && fields.before.len() == 64,"Invalid checksum record.")?
+        let bytes: [u8] = fields.before
+        for byte in bytes {
+            require(std.text.is_ascii_hexdigit(byte),"Invalid checksum for $name.")?
+        }
+        require(entries.get_cloned_str(name).is_none(),"Duplicate checksum for $name.")?
+        entries.insert(name.clone(),fields.before.clone())
+    }
+    require(!entries.is_empty(),"Missing checksum records.")?
+    entries
+}
+
+priv fn check_directory(root: str, list: str, count: u64, index: str) needs { std.sys.Fs } fails { Issue } {
+    let entries = manifest(source(list)?)?
+    require(entries.len() == count,"Expected $count entries in $list.")?
+    // Enumerate the tree without following links. Never open a path
+    // provided by the manifest itself.
+    let paths: Vec<str> = []
+    files(root,"",false,mut paths)?
+    let seen = 0u64
+    for path in paths {
+        if path == index { continue }
+        let .Some(digest) = entries.get_cloned_str(path) else { fail .Message("Unexpected file $root/$path.") }
+        let actual = std.enc.hex_32(std.crypto.sha256(read("$root/$path")?))
+        require(actual == digest,"Digest mismatch for $root/$path.")?
+        seen += 1
+    }
+    require(seen == count,"Found $seen of $count files under $root.")?
+}
+
+priv fn verify_replay() needs { Audit } fails { Issue } {
+    // Use a fresh directory on every run. Yesterday's WAV must never
+    // make a missing render look successful.
+    let stage = temporary("replay")?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let result = render_table(["replay",stage.clone()],".build/replay.log")?
+    let rows = result.lines()
+    rows.sort()
+    let table = "${std.text.join(rows,"\n")}\n"
+    match_rows("replay",source("Benchmarks/results/desktop-replay.txt")?,table)?
+    check_directory(stage,"Benchmarks/results/desktop-replay.sha256",17,"")?
+    std.sys.Stdio.eprintln("Desktop replay matched for 94 archived answers and all 17 WAV files.")
+}
+
+priv fn verify_measurements() needs { Audit } fails { Issue } {
+    for name in ["balance","library","deliveries"] {
+        std.sys.Stdio.eprintln("Rendering $name")
+        let path = ".build/$name.tsv"
+        let table = render_table([name.clone()],path)?
+        match_rows(path,source("Benchmarks/results/$name.tsv")?,table)?
+        std.sys.Stdio.eprintln("Matched ${table.lines().len()-1} $name measurements.")
+    }
+}
+
+priv fn verify_examples() needs { std.sys.Fs, std.sys.Stdio } fails { Issue } {
+    check_directory("dist/Examples","dist/Examples/SHA256SUMS",51,"SHA256SUMS")?
+    std.sys.Stdio.eprintln("Verified all 51 files against SHA256SUMS.")
+}
+
+test "Reference checks preserve exact rows, duplicates, spaces and final newlines" {
+    match_rows("demo","a\nb\n","a\nb\n")?
+    assert (try match_rows("demo","a\nb\n","a\na\n")).is_err()
+    assert (try match_rows("demo","a\nb\n","a\n")).is_err()
+    assert (try match_rows("demo","a\n","a")).is_err()
+    let hash = std.enc.hex_32(std.crypto.sha256("a"))
+    let file = "After Hours Stems/02 Electric bass.wav"
+    let line = "$hash  $file\n"
+    assert manifest(line)?.get_cloned_str(file) == .Some(hash.clone())
+    assert (try manifest("$line$line")).is_err()
+    assert (try manifest("invalid  $file")).is_err()
+}

@@ -1,0 +1,170 @@
+namespace audio
+
+// Electronic basses: the lowest octave stays pure and centred, the movement
+// happens above it.
+// Detuned saws beating slowly against each other behind a dark filter. The
+// beat is measured in hertz, so low notes roll as calmly as high ones.
+@derive(Copy)
+pub struct Reese {
+    saws: Stack
+    phase: f32
+    tone: Steep
+}
+
+pub fn Reese.new(mut key: Circuit) -> Reese needs { Math } {
+    let beat = (0.35 + 1.9 * key.motion) / key.hz
+    let voices: [(f32, f32, f32); 4] = [
+        (1.0 + beat, 0.55, -0.45),
+        (1.0 - 1.6 * beat, 0.55, 0.45),
+        (1.0 + 2.3 * beat, 0.3, 0.5),
+        (2.0 - 1.4 * beat, 0.16, -0.5),
+    ]
+    Reese {
+        phase: (key.elapsed * key.hz).fract(),
+        saws: Stack.new(mut key, 0.35, voices),
+        tone: Steep.new(),
+    }
+}
+
+pub fn Reese.render(mut voice: Reese, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    key.tune({ k, t => k.slide(t, 0.055) })
+    voice.saws.render(key.pitch, mut left, mut right, { _, _, p, dx => smooth_saws(p, dx) })
+    let t = key.time()
+    let roll = 0.45 * key.motion * sine(t * 0.37 + 0.1) + 0.7 * fall(t, 0.07)
+    let cutoff = (260.0 + 4.2 * key.hz) * key.open(3.2) * Math.exp2(roll)
+    voice.tone.render(cutoff, 1.3, key.rate, mut left, mut right)
+    for i in 0..CHUNK {
+        let sub = 0.5 * sine(step(mut voice.phase, key.pitch[i]))
+        left[i] = saturate(1.9 * left[i] + sub)
+        right[i] = saturate(1.9 * right[i] + sub)
+    }
+}
+
+// The long kick of a drum machine, tuned. A click and a falling pitch strike
+// the note, the clipped sine adds the harmonics that a telephone can play.
+@derive(Copy)
+pub struct Eight {
+    phase: f32
+    click: Filter
+}
+
+pub fn Eight.new(mut key: Circuit) -> Eight needs { Math } {
+    Eight {
+        phase: (key.elapsed * key.hz).fract(),
+        click: Filter.new(1900.0 + 1500.0 * key.energy, 0.8, key.rate),
+    }
+}
+
+pub fn Eight.render(mut voice: Eight, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    key.tune({ k, t =>
+        let drop: f32 = if k.tied {
+            0.0
+        } else {
+            (6.0 + 16.0 * k.motion) * fall(t, 0.011) + (1.0 + 6.0 * k.motion) * fall(t, 0.042)
+        }
+        drop + k.slide(t, 0.075)
+    })
+    // The clipping thins out later than the level, then the key cuts both.
+    let decay = 1.1 + 1.6 * key.motion
+    let drive = 1.3 + 4.6 * key.energy * key.energy
+    let level = key.line({ t => fall(t, decay) })
+    let strike: f32 = if key.tied { 0.0 } else { 1.6 * key.energy }
+    let click = key.line({ t => strike * fall(t, 0.0045) })
+    let makeup = 1.0 / saturate(drive)
+    for i in 0..CHUNK {
+        let p = step(mut voice.phase, key.pitch[i])
+        let wave = (sine(p) + 0.16 * sine(2.0 * p + 0.2)) * (0.3 + 0.7 * level[i])
+        let out = saturate(wave * drive) * makeup * level[i]
+        if click[i] > 0.00002 {
+            out += voice.click.tick(key.noise.next()).1 * click[i]
+        }
+        left[i] = out
+    }
+    right = left
+}
+
+// Two operator pairs. One brings the growl, the other a hard, short tick at
+// the seventh harmonic. The indices fall much sooner than the note.
+@derive(Copy)
+pub struct Fmbass {
+    stack: Stack
+    depth: Lanes
+}
+
+pub fn Fmbass.new(mut key: Circuit) -> Fmbass needs { Math } {
+    let beat = (0.12 + 0.75 * key.motion) / key.hz
+    // Carriers first, then their modulators.
+    let voices: [(f32, f32, f32); 4] = [
+        (1.0 - 0.4 * beat, 0.62, 0.0),
+        (1.0 + 0.6 * beat, 0.42, 0.0),
+        (1.0, 0.0, 0.0),
+        (7.0, 0.0, 0.0),
+    ]
+    Fmbass {
+        stack: Stack.new(mut key, 0.0, voices),
+        depth: Lanes {},
+    }
+}
+
+pub fn Fmbass.render(mut voice: Fmbass, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    key.tune({ k, t => k.slide(t, 0.04) })
+    let force = key.open(3.0)
+    let depth = voice.depth.follow(key, { t =>
+        let growl = 0.045 * key.motion * sine(t * 3.1) + 0.05 * key.motion
+        let body = force * (0.17 + growl + 0.4 * fall(t, 0.19))
+        let tick = force * (0.012 + 0.02 * key.motion + 0.2 * fall(t, 0.045))
+        quad([body, tick, 0.0, 0.0])
+    })
+    voice.stack.render(key.pitch, mut left, mut right, { i, _, p, _ =>
+        // A little feedback turns the first modulator towards a saw.
+        let bent = p + quad([0.0, 0.0, 0.09, 0.0]) * sines(p)
+        let modulators = sines(bent)
+        let crossed = quad([lane(modulators, 2), lane(modulators, 3), 0.0, 0.0])
+        sines(p + crossed * depth[i])
+    })
+    let force = 0.7 + 0.5 * key.energy
+    let body = key.line({ t => force * (0.62 + 0.38 * fall(t, 0.4)) })
+    for i in 0..CHUNK {
+        left[i] *= body[i]
+    }
+    right = left
+}
+
+// Saws talking through a resonant filter. The Note carries no tempo: each
+// quarter of the motion doubles the rate, from one hertz to sixteen, with
+// eighth notes at 120 beats a minute in the middle. The wave restarts open at
+// every note, so equal notes always speak alike.
+@derive(Copy)
+pub struct Wobble {
+    saws: Stack
+    phase: f32
+    tone: Steep
+}
+
+pub fn Wobble.new(mut key: Circuit) -> Wobble needs { Math } {
+    let voices: [(f32, f32, f32); 4] = [
+        (1.0, 0.7, 0.0),
+        (1.0045, 0.4, -0.5),
+        (0.9955, 0.4, 0.5),
+        (2.006, 0.5, 0.0),
+    ]
+    Wobble {
+        phase: (key.elapsed * key.hz).fract(),
+        saws: Stack.new(mut key, 0.2, voices),
+        tone: Steep.new(),
+    }
+}
+
+pub fn Wobble.render(mut voice: Wobble, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    key.tune({ k, t => k.slide(t, 0.05) })
+    voice.saws.render(key.pitch, mut left, mut right, { _, _, p, dx => smooth_saws(p, dx) })
+    let rate = Math.exp2((4.0 * key.motion))
+    let mouth = 0.5 + 0.5 * sine(key.time() * rate + 0.25)
+    let cutoff = (90.0 + 1.5 * key.hz) * Math.exp2(((2.6 + 2.6 * key.energy) * mouth))
+    voice.tone.render(cutoff, 3.2, key.rate, mut left, mut right)
+    for i in 0..CHUNK {
+        let sub = 0.6 * sine(step(mut voice.phase, key.pitch[i]))
+        left[i] = saturate(3.2 * left[i] + sub)
+        right[i] = saturate(3.2 * right[i] + sub)
+    }
+}

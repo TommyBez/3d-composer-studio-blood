@@ -1,0 +1,278 @@
+namespace orbita
+
+// Foundation, actual asynchronous block ownership and TCP on this Mac.
+// An ephemeral loopback listener uses only synthetic bytes and dummy headers.
+priv fn readable(peer: std.os.Fd, ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let batch = std.os.poll_batch_fd(peer.borrow(),std.os.POLLIN)
+    std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(1),ms)? > 0
+}
+
+priv struct Wire {
+    bytes: Vec<u8> = []
+    at: u64 = 0
+}
+
+priv fn fill_wire(peer: std.os.Fd, mut wire: Wire) needs { std.os.Libc } fails { std.os.Errno } {
+    assert wire.bytes.len() < 262144
+    assert readable(peer,5000)?
+    let packet: [u8; 8192] = [0; 8192]
+    let n = std.os.recv(peer,mut packet)?
+    assert n != 0
+    wire.bytes.append_move(packet[..n].to_vec())
+}
+
+priv fn read_wire(peer: std.os.Fd, mut wire: Wire, count: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    while wire.at+count > wire.bytes.len() { fill_wire(peer,mut wire)? }
+    wire.at += count
+    wire.bytes[wire.at-count..wire.at].to_vec()
+}
+
+priv fn headers_of(peer: std.os.Fd, mut wire: Wire) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    while true {
+        let n = wire.bytes.len()
+        let end = std.bytes.find(wire.bytes,0,n,"\r\n\r\n")
+        if end < n {
+            wire.at = end+4
+            return std.text.from_utf8_slice(wire.bytes[..end]) ?? ""
+        }
+        fill_wire(peer,mut wire)?
+    }
+    ""
+}
+
+priv fn header_value(headers: str, name: str) -> str {
+    for line in headers.lines() {
+        let .Ok(pair) = try line.split_once(":") else { continue }
+        if std.text.ascii_lower_str(pair.before) == name { return pair.after.trim() }
+    }
+    ""
+}
+
+priv fn take_notice(inbox: Obj) -> Obj needs { Mac } {
+    let until = Mac.now()+5.0
+    while Mac.now() < until {
+        let event = dequeue(inbox)
+        if !event.nil() { return event }
+        cls(c"NSThread").set_float(c"sleepForTimeInterval:",0.001)
+    }
+    Obj {}
+}
+
+test "Foundation locally delivers a delayed HTTP response and refuses to forward the next request" {
+    provide { std.Unsafe } { provide { std.os.Libc, Mac, Network, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let listener = std.os.tcp_listen(0x7f00_0001,0,2)?
+        defer std.os.close_quiet(move listener)
+        let port = std.os.port_of(listener)?
+        let base = "http://127.0.0.1:$port"
+        let session = web_session()
+        defer session.send(c"invalidateAndCancel")
+        let inbox = array()
+        let book = new_book(Score {},Obj {},Obj {},false)
+        defer close_book(mut book)
+        let input = edit_request(book.song,"",[],[])
+        let body = composer_message(input,"","Set tempo to 127 BPM","Local fixture")
+        for i in 0..2u64 {
+            let pool = Mac.pool()
+            let request = message_request(body,"dummy-token","local-session")
+            request.put(c"setURL:",web_url("$base/messages"))
+            let task = start_post(session,request,inbox,801+i).keep()
+            Mac.pop(pool)
+            defer task.drop()
+            assert !task.nil() && readable(listener,5000)?
+            let peer = std.os.accept(listener)?
+            defer std.os.close_quiet(move peer)
+            let wire = Wire {}
+            let headers = headers_of(peer,mut wire)?
+            assert headers.starts_with("POST /messages HTTP/1.1")
+            assert header_value(headers,"authorization") == "Bearer dummy-token"
+            assert header_value(headers,"x-session-affinity") == "local-session"
+            assert header_value(headers,"anthropic-version") == "2023-06-01"
+            assert header_value(headers,"cookie").is_empty()
+            let length = std.num.parse_u64(header_value(headers,"content-length")) ?? 0
+            assert length == body.len()
+            let sent = read_wire(peer,mut wire,length)?
+            assert (std.text.from_utf8_slice(sent) ?? "") == body
+            let output = r#"{"content":[{"type":"text","text":"{\"edits\":[\"bpm 127\"]}"}],"stop_reason":"end_turn"}"#
+            if i == 0 {
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${output.len()}\r\nSet-Cookie: local=1\r\nConnection: close\r\n\r\n"
+                std.os.send_all(peer,header)?
+                std.os.send_all(peer,output)?
+            } else {
+                std.os.send_all(peer,"HTTP/1.1 307 Temporary Redirect\r\nLocation: $base/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            }
+            let event = take_notice(inbox)
+            assert event.kind() == "reply" && event.token() == 801+i
+            if i == 0 {
+                let change = apply_reply(mut book,input,event,test_catalog())?
+                assert change.applied && book.song.bpm == 127.0
+            } else {
+                assert event.item("status").as_int() == 307
+                assert (try apply_reply(mut book,input,event,test_catalog())).is_err()
+                assert !readable(listener,50)? && book.song.bpm == 127.0
+            }
+        }
+    } }
+}
+
+// Keep production URLs immutable. At the session boundary only, redirect
+// tasks to a local listener before giving them to Foundation. Every send,
+// receive, cancellation and completion thereafter is a real system call.
+priv extern service LocalTransport {
+    @c_symbol("orb_local_speech") fn speech() -> std.ffi.CFn<fn(Obj,u64,Obj,Obj) -> Obj>
+    @c_symbol("orb_local_messages") fn messages() -> std.ffi.CFn<fn(Obj,u64,Obj,u64) -> Obj>
+    @indirect fn post(fp: u64, session: Obj, method: u64, request: Obj, handler: u64) -> Obj
+}
+
+@c_fn("orb_local_speech")
+priv fn local_speech(obj: Obj, method: u64, url: Obj, protocols: Obj) -> Obj {
+    provide { std.Unsafe } { provide { Mac } {
+        let session = obj.attached(c"session")
+        if url.get(c"absoluteString").text() != SPEECH_URL { return Obj {} }
+        session.two(c"webSocketTaskWithURL:protocols:",obj.attached(c"speech"),protocols)
+    } }
+}
+
+@c_fn("orb_local_messages")
+priv fn local_messages(obj: Obj, method: u64, request: Obj, handler: u64) -> Obj {
+    provide { std.Unsafe } { provide { Mac, LocalTransport } {
+        let session = obj.attached(c"session")
+        let local = request.get(c"mutableCopy").auto()
+        local.put(c"setURL:",obj.attached(c"messages"))
+        LocalTransport.post(imp(session,method),session,method,local,handler)
+    } }
+}
+
+priv fn local_endpoint(port: u16, session: Obj) -> Obj needs { Mac, Loopback, LocalTransport } {
+    let endpoint = cls(c"OrbitaLocalTransport")
+    if endpoint.nil() {
+        endpoint = Mac.alloc_class(cls(c"NSObject"),c"OrbitaLocalTransport",0)
+        install(endpoint,c"webSocketTaskWithURL:protocols:",LocalTransport.speech().raw(),c"@@:@@")
+        install(endpoint,c"dataTaskWithRequest:completionHandler:",LocalTransport.messages().raw(),c"@@:@@?")
+        install(endpoint,c"invalidateAndCancel",Loopback.resume().raw(),c"v@:")
+        Mac.register(endpoint)
+    }
+    let obj = endpoint.get(c"new").auto()
+    obj.attach(c"session",session)
+    obj.attach(c"speech",web_url("ws://127.0.0.1:$port/voice"))
+    obj.attach(c"messages",web_url("http://127.0.0.1:$port/messages"))
+    obj
+}
+
+priv fn upgrade_speech(peer: std.os.Fd, mut wire: Wire) needs { std.os.Libc } fails { std.os.Errno } {
+    let headers = headers_of(peer,mut wire)?
+    assert headers.starts_with("GET /voice HTTP/1.1")
+    let protocols = header_value(headers,"sec-websocket-protocol")
+    assert protocols.contains(SPEECH_PROTOCOL) && protocols.contains("${SPEECH_AUTH}dummy-token")
+    let key = header_value(headers,"sec-websocket-key")
+    assert !key.is_empty()
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let accept = std.enc.base64_str(digest,.Standard)
+    let reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: $SPEECH_PROTOCOL\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    std.os.send_all(peer,reply)?
+}
+
+priv fn client_frame(peer: std.os.Fd, mut wire: Wire, kind: u8) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let head = read_wire(peer,mut wire,2)?
+    assert head[0] == (128 | kind) && (head[1] & 128) != 0
+    let size = (head[1] & 127).to_u64()
+    assert size != 127
+    if size == 126 {
+        let ext = read_wire(peer,mut wire,2)?
+        size = ext[0].to_u64()*256+ext[1].to_u64()
+    }
+    assert size <= SPEECH_CHUNK
+    let mask = read_wire(peer,mut wire,4)?
+    let payload = read_wire(peer,mut wire,size)?
+    for i in 0..size { payload[i] = payload[i] ^ mask[i%4] }
+    move payload
+}
+
+priv fn server_frame(peer: std.os.Fd, kind: u8, message: str) needs { std.os.Libc } fails { std.os.Errno } {
+    assert message.len() < 126
+    let bytes: Vec<u8> = [128 | kind,message.len().to_u8()]
+    bytes.push_bytes(message)
+    std.os.send_all(peer,bytes)?
+}
+
+test "Foundation locally streams the synthetic utterance over WebSocket and posts the transcript with the current score" {
+    provide { std.Unsafe } { provide { std.os.Libc, Mac, MacMath, Network, Loopback,
+        LocalTransport, SoundFile, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let listener = std.os.tcp_listen(0x7f00_0001,0,2)?
+        defer std.os.close_quiet(move listener)
+        let session = web_session()
+        defer session.send(c"invalidateAndCancel")
+        let conductor = new_conductor(local_endpoint(std.os.port_of(listener)?,session),array())
+        defer close_conductor(mut conductor)
+        let library = open_library(test_resources())?
+        let book = new_book(opening_song()?,Obj {},Obj {},false)
+        defer close_book(mut book)
+        let detector = new_detector(library.root.child("Models"))?
+        let pool = Mac.pool()
+        let input = Vec.filled(12000,0.0f32)
+        input.append_move(mono_input(file_url(".build/ai-command.aiff"))?)
+        input.append_move(Vec.filled(48000,0.0f32))
+        let gate = SpeechGate {}
+        let state = command_samples(mut conductor,mut gate,mut detector,"dummy-token",input)?
+        Mac.pop(pool)
+        assert state is .Detected && conductor.voices.len() == 1
+        assert readable(listener,5000)?
+        let peer = std.os.accept(listener)?
+        defer std.os.close_quiet(move peer)
+        let wire = Wire {}
+        upgrade_speech(peer,mut wire)?
+        let start = client_frame(peer,mut wire,1)?
+        assert (std.text.from_utf8_slice(start) ?? "") == SPEECH_START
+        let sent: Vec<u8> = []
+        let pending = conductor.voices[0].outgoing.count()
+        assert pending > 1
+        for i in 0..pending {
+            let item = take_notice(conductor.inbox)
+            assert item.kind() == "voiceSent"
+            speech_event(mut conductor,item)?
+            if i+1 == pending {
+                let end = client_frame(peer,mut wire,1)?
+                assert (std.text.from_utf8_slice(end) ?? "") == SPEECH_DONE
+            } else {
+                sent.append_move(client_frame(peer,mut wire,2)?)
+            }
+        }
+        let past = history()
+        assert sent.len() > 32000
+        assert sent == speech_bytes(conductor.voices[0].utterance,voice_filter(),mut past)
+        speech_event(mut conductor,take_notice(conductor.inbox))?
+        server_frame(peer,1,r#"{"type":"text-delta","delta":"Set the tempo to "}"#)?
+        server_frame(peer,2,r#"{"type":"transcript.text.delta","delta":"132 BPM."}"#)?
+        server_frame(peer,1,r#"{"type":"finish"}"#)?
+        for _ in 0..3 {
+            let item = take_notice(conductor.inbox)
+            assert item.kind() == "speech"
+            speech_event(mut conductor,item)?
+        }
+        assert voice_ready(conductor) && conductor.transcript == "Set the tempo to 132 BPM."
+        let _ = dispatch_voice(mut conductor,book,library.rules,"dummy-token")?
+        assert readable(listener,5000)?
+        let post = std.os.accept(listener)?
+        defer std.os.close_quiet(move post)
+        let message = Wire {}
+        let headers = headers_of(post,mut message)?
+        assert header_value(headers,"x-session-affinity") == conductor.affinity
+        let n = std.num.parse_u64(header_value(headers,"content-length")) ?? 0
+        let body = std.text.from_utf8_slice(read_wire(post,mut message,n)?) ?? ""
+        let message_text = posted_context(body)?
+        let track = book.song.tracks[0]
+        assert message_text.contains("Set the tempo to 132 BPM.")
+        assert message_text.contains("track ${track.id} ${track.sound} name=") && !body.contains("dummy-token")
+        let output = r#"{"content":[{"type":"text","text":"{\"edits\":[\"bpm 132\"]}"}],"stop_reason":"end_turn"}"#
+        std.os.send_all(post,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${output.len()}\r\nConnection: close\r\n\r\n$output")?
+        let event = take_notice(conductor.inbox)
+        let expected = book.song.clone()
+        expected.bpm = 132.0
+        let change = accept_reply(mut conductor,mut book,event,library.catalog.items)?
+        assert change.applied && change.utterance.len() > 48000
+        assert book.song == expected && !composing(conductor)
+    } }
+}

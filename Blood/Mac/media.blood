@@ -1,0 +1,49 @@
+namespace orbita
+
+priv const MEDIA_FAILURE: str = "Could not encode the movie. Check available disk space."
+
+@repr(C) @derive(Copy)
+priv struct PacketTime {
+    duration: Timecode = Timecode { scale: 48000 }
+    pts: Timecode
+    decode: Timecode = Timecode { scale: 0, flags: 0 }
+}
+
+priv extern service Media {
+    fn retain(object: Obj) -> Obj = "CFRetain"
+    fn free(object: Obj) = "CFRelease"
+    fn audio(allocator: u64, mut spec: AudioDescription, size: u64, layout: u64, cookie_size: u64,
+             cookie: u64, extensions: u64, mut format: Obj) -> i32 = "CMAudioFormatDescriptionCreate"
+    fn block(allocator: u64, memory: u64, bytes: u64, source: u64, custom: u64, offset: u64, size: u64,
+             flags: u32, mut result: Obj) -> i32 = "CMBlockBufferCreateWithMemoryBlock"
+    fn write(@ptr pcm: [f32], data: Obj, offset: u64, count: u64) -> i32 = "CMBlockBufferReplaceDataBytes"
+    fn samples(allocator: u64, data: Obj, format: Obj, count: i64, timing_count: i64, mut timing: PacketTime,
+               length_count: i64, mut size: u64, mut result: Obj) -> i32 = "CMSampleBufferCreateReady"
+}
+
+priv fn pcm_description(channels: u32) -> Obj needs { Media } fails { Problem } {
+    let spec = AudioDescription {
+        rate: RATE, format: 0x6c70636d, flags: 9, packet_size: 4 * channels, packet_frames: 1
+        frame_size: 4 * channels, channels, bits: 32, reserved: 0
+    }
+    let format = Obj {}
+    if Media.audio(0, mut spec, 0, 0, 0, 0, 0, mut format) != 0 || format.nil() { fail .Notice(MEDIA_FAILURE) }
+    format
+}
+
+// The writer and capture tests share the same 48 kHz sample clock.
+priv fn media_block(format: Obj, pcm: [f32], channels: u64, position: i64) -> Obj needs { Media } fails { Problem } {
+    let bytes = 4 * pcm.len()
+    let data = Obj {}
+    if Media.block(0, 0, bytes, 0, 0, 0, bytes, 0, mut data) != 0 || data.nil() { fail .Notice(MEDIA_FAILURE) }
+    defer Media.free(data)
+    if Media.write(pcm, data, 0, bytes) != 0 { fail .Notice(MEDIA_FAILURE) }
+    let timing = PacketTime { duration: Timecode { value: 1, scale: 48000 }, pts: Timecode { value: position, scale: 48000 } }
+    let size = channels * 4
+    let sample = Obj {}
+    let count = (pcm.len() / channels).to_i64()
+    if Media.samples(0, data, format, count, 1, mut timing, 1, mut size, mut sample) != 0 || sample.nil() {
+        fail .Notice(MEDIA_FAILURE)
+    }
+    sample
+}

@@ -1,0 +1,139 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct DeliveryOptions {
+    kind: str = "wave"
+    loops: i64 = 1
+    seamless: bool = true
+    width: u64 = 1920
+    fps: u64 = 30
+    target: Option<f64> = .None
+    lens: Lens = Lens {}
+}
+
+priv fn export_title(kind: str) -> str {
+    match kind {
+        "midi" => "MIDI"
+        "performed" => "MIDI with feel"
+        "stems" => "WAV stems"
+        "movie" => "Video"
+        _ => "WAV mix"
+    }
+}
+
+priv fn export_extension(kind: str) -> str {
+    match kind { "midi" | "performed" => "mid", "movie" => "mp4", _ => "wav" }
+}
+
+priv fn stem_folder(parent: Obj, title: str) -> Obj needs { Mac } {
+    let name = "${safe_name(title)} Stems"
+    let path = parent.child(name)
+    let i = 1u64
+    while has_file(path) { i += 1; path = parent.child("$name $i") }
+    path
+}
+
+priv fn fixed_decimal(value: f64, places: u8) -> str {
+    let text = ""
+    std.text.push_f64(mut text, value, std.num.min(18u8, places))
+    text
+}
+
+priv fn level_report(level: Loudness) -> str {
+    if !level.level.is_finite() || !level.peak.is_finite() { return "Below loudness gate" }
+    "${fixed_decimal(level.level, 1)} LUFS · ${fixed_decimal(level.peak, 1)} dBTP"
+}
+
+priv fn deliver(song: Score, media: Obj, library: Library, bank: Obj, ready: Obj, destination: Obj, options: DeliveryOptions, job: Obj)
+    -> str needs { Delivery, std.Unsafe } fails { Problem } {
+    check_job(job)?
+    let temp = staging_file(destination)
+    defer discard_stage(temp)
+    let kind = options.kind
+    let report = ""
+    if kind == "midi" || kind == "performed" {
+        write_file(temp, export_sequence(song, library, kind == "performed")?, true)?
+    } else {
+        if bank.nil() { fail .Notice("Preparing instruments…") }
+        let clips = prepare_clips(song, media, ready, library.root)?
+        check_job(job)?
+        let handle = raw_bank(bank)
+        let items = library.catalog.items
+        let seamless = kind == "movie" || options.seamless
+        if kind == "stems" {
+            folder_at(temp, false)?
+            let files = render_stems(song, items, handle, clips, options.loops, seamless, temp, job)?
+            report = " · ${files.len()} files"
+        } else {
+            let mix = bounce(song, items, handle, clips, options.loops, seamless, job)?
+            if kind == "movie" {
+                if options.target is .Some(target) {
+                    let level = match_level(mut mix, target, true, -2.0, job)?
+                    report = " · Pre-AAC ${level_report(level)}"
+                }
+                render_movie(song, media, items, mix, options.lens, library.root, temp, options.width, options.fps, job)?
+            } else {
+                set_progress(job, 0.7)
+                let level = if options.target is .Some(target) { match_level(mut mix, target, seamless, -1.0, job)? }
+                    else { measure_mix(mix, seamless, job)? }
+                report = " · ${level_report(level)}"
+                set_progress(job, 0.9)
+                write_wav(mix, temp, job)?
+            }
+        }
+    }
+    check_job(job)?
+    if kind == "stems" && has_file(destination) { fail .Notice("This folder already exists. Choose a new destination.") }
+    commit_file(temp, destination)?
+    set_progress(job, 1.0)
+    report
+}
+
+priv fn deliver_snapshot(item: Obj) needs { Delivery, std.Unsafe } fails { Problem } {
+    let song = work_score(item)?
+    let .Ok(options) = try std.json.decode_bytes<DeliveryOptions>(item.item("options").bytes()) else { fail .Notice(BAD_FILE) }
+    let library = open_library(item.item("root"))?
+    let text = deliver(song, item.item("media"), library, item.item("bank"), item.item("cache"),
+                       item.item("url"), options, item.item("status"))?
+    item.set("report", ns(text))
+}
+
+priv fn begin_export(mut st: Studio, url: Obj, options: DeliveryOptions) needs { Delivery, std.Unsafe } {
+    if url.nil() || !st.jobs.export_task.nil() { return }
+    let item = work_item(mut st, "export", true).keep()
+    item.set("url", url)
+    item.set("bank", st.equipment.bank)
+    item.set("options", data_ref(std.json.encode(options)))
+    let ready = cached_clips(clip_map(st.book.song, st.book.media), st.equipment.signatures, st.equipment.clips)
+    item.set("cache", ready)
+    st.jobs.export_task.replace(item.item("status"))
+    st.jobs.export_label = "Exporting ${export_title(options.kind)}"
+    let inbox = st.inbox.keep()
+    let worker = Workers.task() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer item.drop()
+        defer inbox.drop()
+        if (try deliver_snapshot(item)) is .Err(err) { item.set("error", ns(explanation(err))) }
+        enqueue(inbox, item)
+    }
+    defer objc.once_block_release(move worker)
+    Workers.submit(Workers.global(0, 0), worker)
+    st.refresh += 1
+}
+
+priv fn complete_export(mut st: Studio, item: Obj) needs { Mac } fails { Problem } {
+    if st.jobs.export_task != item.item("status") { return }
+    st.jobs.export_task.clear()
+    st.jobs.export_label = ""
+    if item.item("error").text() == CANCELLED {
+        show(mut st, "Export cancelled", false)
+        return
+    }
+    job_error(item)?
+    let url = item.item("url")
+    let name = url.get(c"lastPathComponent").text()
+    let report = item.item("report").text()
+    show(mut st, "Exported $name$report", false)
+    if !st.testing { cls(c"NSWorkspace").get(c"sharedWorkspace").put(c"activateFileViewerSelectingURLs:", objects([url])) }
+}

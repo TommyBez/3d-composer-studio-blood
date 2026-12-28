@@ -1,0 +1,103 @@
+namespace orbita
+
+test "Pointer gestures select, paint, stretch, duplicate, transpose, quantize and remove piano or drum notes" {
+    provide { std.Unsafe } { provide { StudioServices, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        load_book(mut st,Score {},Obj {},Obj {},false,false)?
+        choose_sound(mut st.book,"piano","",st.library.catalog.items)?
+        reveal(mut st.book.workspace,"piano")
+        let ui = Interface { main: Display {}, delegate: Obj {}, cache: Obj {}, scroll: Scrolls { piano: -1.0 } }
+        let editor = rect(0.0,400.0,1440.0,500.0)
+        ui.grid = grid_geometry(st,editor,mut ui.scroll)
+        let x = ui.grid.left+ui.grid.unit*1.1
+        let y = ui.grid.top+ui.grid.lookup[60].to_f64()*ui.grid.height+8.0
+        assert ui.grid.music.contains(xy(x,y))
+        let _ = begin_grid(mut st,ui.grid,Click { point: xy(x,y), twice: true })?
+        assert st.book.selection.len() == 1
+        let n = chosen_notes(st.book)[0].clone()
+        assert n.pitch == 60 && n.at == 1.0 && n.length == 0.5
+        let r = note_box(ui.grid,n)
+        let start = xy(r.right()-2.0,y)
+        ui.drag = begin_grid(mut st,ui.grid,Click { point: start })?
+        assert ui.drag.resize
+        let end = xy(start.x+ui.grid.unit*0.5,y)
+        motion(mut ui,mut st,Click { point: end })?
+        assert chosen_notes(st.book)[0].length == 1.0
+        // At the left limit a drag outside the viewport cannot scroll
+        // further. Returning the mouse to its initial position must restore
+        // the original onset, regardless of out-of-bounds events.
+        let anchor = xy(x,y)
+        ui.drag = begin_grid(mut st,ui.grid,Click { point: anchor })?
+        let outside = xy(ui.grid.music.x-44.0,y)
+        for _ in 0..3u64 { motion(mut ui,mut st,Click { point: outside })? }
+        motion(mut ui,mut st,Click { point: anchor })?
+        assert ui.scroll.horizontal == 0.0 && chosen_notes(st.book)[0].at == 1.0
+        ui.drag = begin_grid(mut st,ui.grid,Click { point: xy(x,y), option: true })?
+        assert ui.drag.alt && !ui.drag.resize
+        let target = xy(x+2.01*ui.grid.unit,y-16.0)
+        motion(mut ui,mut st,Click { point: target, option: true })?
+        let copy = chosen_notes(st.book)[0].clone()
+        assert copy.id != n.id && copy.pitch == 61 && copy.at == 3.0
+        assert st.book.song.tracks[0].notes.len() == 2
+        arrow_key(mut st,126,true,false)?
+        assert chosen_notes(st.book)[0].pitch == 73
+        let _ = history_step(mut st.book,false)?
+        ui.drag = begin_grid(mut st,ui.grid,Click { point: xy(x-18.0,y-36.0) })?
+        assert ui.drag.target.action == "marquee"
+        let corner = xy(target.x+50.0,y+14.0)
+        motion(mut ui,mut st,Click { point: corner })?
+        assert st.book.selection.len() == 2
+        note_action(mut st.book,"quantize",st.library.catalog.items)?
+        note_action(mut st.book,"cut",st.library.catalog.items)?
+        assert st.book.song.tracks[0].notes.is_empty() && st.book.clipboard.len() == 2
+        note_action(mut st.book,"paste",st.library.catalog.items)?
+        assert st.book.song.tracks[0].notes.len() == 2
+        choose_sound(mut st.book,"live","",st.library.catalog.items)?
+        ui.scroll.piano = -1.0
+        ui.grid = grid_geometry(st,editor,mut ui.scroll)
+        assert !ui.grid.pitched && ui.grid.rows.len() == 14
+        let drum = xy(x,ui.grid.top+ui.grid.height*13.5)
+        st.book.workspace.pen = true
+        let _ = begin_grid(mut st,ui.grid,Click { point: drum })?
+        assert chosen_notes(st.book)[0].pitch == 36
+        let _ = begin_grid(mut st,ui.grid,Click { point: drum, right: true })?
+        assert st.book.song.tracks[1].notes.is_empty()
+    } }
+}
+
+test "Mix gestures use the same normalized parameters and history as composer changes" {
+    provide { std.Unsafe } { provide { StudioServices, Loopback, AppKit } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let ui = Interface { main: Display {}, delegate: Obj {}, cache: Obj {} }
+        let id = st.book.selected.clone()
+        let other = st.book.song.tracks[1].id.clone()
+        let rail = slider("pan",id,rect(10.0,100.0,208.0,16.0),"Pan",0.5,0.5,0.0,1.0,8.0)
+        start_fader(mut ui,mut st,rail,Click { point: xy(214.0,108.0) })?
+        assert st.book.song.tracks[0].pan == 1.0
+        motion(mut ui,mut st,Click { point: xy(64.0,121.0) })?
+        assert st.book.song.tracks[0].pan == 0.25 && st.book.before.len() == 1
+        start_fader(mut ui,mut st,rail,Click { point: xy(58.0,108.0), option: true })?
+        assert st.book.song.tracks[0].pan == 0.5
+        assert rail_value(rail,xy(14.0,108.0),xy(214.0,108.0),true) == 0.625
+        toggle_channel(mut st.book,id,true,false,st.library.catalog.items)?
+        toggle_channel(mut st.book,id,false,false,st.library.catalog.items)?
+        assert !st.book.song.tracks[0].mute && st.book.song.tracks[0].solo
+        toggle_channel(mut st.book,other,false,true,st.library.catalog.items)?
+        assert st.book.song.tracks[1].solo && !st.book.song.tracks[0].solo
+        change_channel(mut st.book,id,"trackDown","",0,st.library.catalog.items)?
+        assert st.book.song.tracks[1].id == id && st.book.selected == id
+        change_channel(mut st.book,id,"trackName","Traccia nuova",0,st.library.catalog.items)?
+        assert st.book.song.tracks[1].name == "Traccia nuova"
+        zoom_grid(mut ui,mut st.book,28.0)
+        assert st.book.workspace.zoom == 16.0
+        assert pressed(commands(),"v",SHIFT | ALT) == "handsFree"
+        assert pressed(commands(),"s",CMD | SHIFT) == "saveAs"
+        assert pressed(commands(),"v",CTRL).is_empty()
+    } }
+}

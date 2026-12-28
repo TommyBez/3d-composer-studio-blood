@@ -1,0 +1,123 @@
+namespace audio
+
+// One preallocated bank of mono paths, then a stereo line for the ping-pong
+// delay. Reset silences the lines without freeing storage on the audio thread.
+priv const PATH_LENGTHS: [u64; 16] = [
+    1493, 1709, 1951, 2137, 2381, 2683, 2851, 3011, 167, 397, 613, 233, 421, 697, 813, 889,
+]
+priv const ECHO_SIZE: u64 = 96004
+
+pub extern service Silence {
+    fn zero(address: u64, byte: i32, count: u64) -> u64 = "memset"
+}
+
+@derive(Copy)
+priv struct DelayLine {
+    cells: std.ffi.MutPtr<f32> = std.ffi.MutPtr.null<f32>()
+    size: u64 = 0, pos: u64 = 0
+    low: f32 = 0.0, feedback: f32 = 0.0
+}
+
+@inline
+priv fn DelayLine.tick(mut line: DelayLine, x: f32) -> f32 needs { std.Unsafe } {
+    let y = line.cells.read_at(line.pos)
+    line.cells.write_at(line.pos, x)
+    line.pos += 1
+    if line.pos == line.size { line.pos = 0 }
+    y
+}
+
+priv fn DelayLine.diffuse(mut line: DelayLine, x: f32) -> f32 needs { std.Unsafe } {
+    let y = line.cells.read_at(line.pos)
+    let _ = line.tick(x - y * 0.63)
+    0.63 * x + (1.0 - 0.63 * 0.63) * y
+}
+
+@derive(Copy)
+pub struct Returns {
+    paths: [DelayLine; 16], path_size: u64
+    delay: std.ffi.MutPtr<[f32; 2]>
+    echo_filter: [f32; 2] = [0.0; 2], pos: u64 = 0
+    detector: f32 = 0.0, volume: f32 = 1.0, initialized: bool = false
+}
+
+pub fn Returns.new() -> Returns needs { Math, Heap, std.Unsafe } {
+    let total = 0u64
+    for size in PATH_LENGTHS { total += size }
+    let base = reserve<f32>(total)
+    let offset = 0u64
+    let paths = [DelayLine {}; 16]
+    for i in 0..paths.len() {
+        let size = PATH_LENGTHS[i]
+        let feedback = Math.exp(-6.91 * size.to_f32() / (RATE * 2.65))
+        paths[i] = DelayLine { cells: base.add(offset), size, feedback }
+        offset += size
+    }
+    Returns { paths, path_size: total, delay: reserve<[f32; 2]>(ECHO_SIZE) }
+}
+
+pub fn Returns.close(fx: Returns) needs { Heap } {
+    dispose(fx.paths[0].cells)
+    dispose(fx.delay)
+}
+
+pub fn Returns.clear(mut fx: Returns) needs { Silence } {
+    let _ = Silence.zero(fx.paths[0].cells.raw(), 0, fx.path_size * 4)
+    let _ = Silence.zero(fx.delay.raw(), 0, ECHO_SIZE * 8)
+    for line in mut fx.paths { line.low = 0.0 }
+    fx.echo_filter = [0.0; 2]
+    fx.detector = 0.0
+}
+
+priv fn Returns.hall(mut fx: Returns, input: [f32; 2]) -> [f32; 2] needs { std.Unsafe } {
+    let x = input
+    for c in 0..2u64 {
+        x[c] = fx.paths[14+c].tick(x[c])
+        for k in 0..3u64 { x[c] = fx.paths[8+3*c+k].diffuse(x[c]) }
+    }
+    // Orthogonal Householder matrix. Each round trip absorbs more treble.
+    let average = 0.0f32
+    for i in 0..8u64 { average += fx.paths[i].low }
+    average *= 0.25
+    let tail = [0.0f32; 2]
+    for i in 0..8u64 {
+        let drive = 0.37 * x[i & 1] + fx.paths[i].feedback * (average - fx.paths[i].low)
+        let u = fx.paths[i].tick(drive)
+        fx.paths[i].low += 0.51 * (u - fx.paths[i].low)
+        tail[(i >> 1) & 1] += if i is 0 | 3 | 5 | 6 { u } else { -u }
+    }
+    [tail[0] * 0.55 + x[0] * 0.20, tail[1] * 0.55 + x[1] * 0.20]
+}
+
+pub fn Returns.mix(mut fx: Returns, bus: Bus, count: u64, info: Timeline,
+                   mut output: [f32; 1024], mut curve: [f32; 512]) needs { std.Unsafe } {
+    let time = (RATE * 45.0 / info.bpm).round().to_u64()
+    if !fx.initialized {
+        fx.volume = info.master
+        fx.initialized = true
+    }
+    for i in 0..count {
+        let wet = fx.delay.read_at((ECHO_SIZE + fx.pos - time) % ECHO_SIZE)
+        let input = bus.room[i]
+        let echo = bus.echo[i]
+        for c in 0..2u64 {
+            fx.echo_filter[c] += 0.49 * (wet[1-c] - fx.echo_filter[c])
+            echo[c] += fx.echo_filter[c] * 0.38
+            input[c] += wet[c] * 0.31
+        }
+        fx.delay.write_at(fx.pos, echo)
+        fx.pos = (fx.pos + 1) % ECHO_SIZE
+        let hall = fx.hall(input)
+        let l = bus.dry[i][0] + wet[0] + hall[0]
+        let r = bus.dry[i][1] + wet[1] + hall[1]
+        let power = 0.5 * (l*l + r*r)
+        let coef: f32 = if power > fx.detector { 0.0015 } else { 0.00016 }
+        fx.detector += coef * (power - fx.detector)
+        fx.volume += (info.master - fx.volume) * 0.003
+        let norm = 1.0 + 10.0 * fx.detector
+        let gain = fx.volume * 1.35 / norm.sqrt().sqrt()
+        curve[i] = gain
+        output[i] = l * gain
+        output[i + count] = r * gain
+    }
+}

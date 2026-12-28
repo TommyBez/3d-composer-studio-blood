@@ -1,0 +1,103 @@
+namespace orbita
+
+priv const RGBA16: u64 = 115
+priv const BGRA8: u64 = 80
+priv const DEPTH32: u64 = 252
+priv const NO_GPU: str = "A Metal-compatible device is required to draw the stage."
+priv const NO_TEXTURE: str = "Insufficient video memory."
+priv const NO_FRAME: str = "No available frame buffer."
+
+@repr(C) @derive(Copy)
+priv struct Size3 { width: u64, height: u64, depth: u64 = 1 }
+@repr(C) @derive(Copy)
+priv struct Area { x: u64 = 0, y: u64 = 0, z: u64 = 0, size: Size3 }
+
+@repr(C) @derive(Copy)
+priv struct Uniforms {
+    canvas: [f32; 4]
+    timing: [f32; 4]
+    center: [f32; 4]
+    look: [f32; 4]
+}
+
+@repr(C) @derive(Copy)
+priv struct Vertex { dir: [f32; 4], sign: [f32; 4] }
+
+priv extern service Metal {
+    fn device() -> Obj = "MTLCreateSystemDefaultDevice"
+    @indirect fn library(fp: u64, a: Obj, s: u64, source: Obj, options: Obj, mut error: Obj) -> Obj
+    @indirect fn pipeline(fp: u64, a: Obj, s: u64, descriptor: Obj, mut error: Obj) -> Obj
+    @indirect fn texture(fp: u64, a: Obj, s: u64, format: u64, w: u64, h: u64, mipmaps: bool) -> Obj
+    @indirect fn gaussian(fp: u64, a: Obj, s: u64, device: Obj, sigma: f32) -> Obj
+    @indirect fn buffer(fp: u64, a: Obj, s: u64, length: u64, options: u64) -> Obj
+    @indirect fn vertex(fp: u64, a: Obj, s: u64, @ptr bytes: [Vertex], length: u64, options: u64) -> Obj
+    @indirect fn index(fp: u64, a: Obj, s: u64, @ptr bytes: [u16], length: u64, options: u64) -> Obj
+    @indirect fn dispatch(fp: u64, a: Obj, s: u64, move grid: Size3, move group: Size3)
+    @indirect fn bytes(fp: u64, a: Obj, s: u64, mut uniform: Uniforms, length: u64, index: u64)
+    @indirect fn attach(fp: u64, a: Obj, s: u64, texture: Obj, index: u64)
+    @indirect fn bind(fp: u64, a: Obj, s: u64, buffer: Obj, offset: u64, index: u64)
+    @indirect fn draw(fp: u64, a: Obj, s: u64, kind: u64, start: u64, count: u64, instances: u64)
+    @indirect fn triangles(fp: u64, a: Obj, s: u64, kind: u64, count: u64, index: u64, buffer: Obj, offset: u64, instances: u64)
+    @indirect fn pixels(fp: u64, a: Obj, s: u64, @ptr mut out: [u8], stride: u64, move area: Area, level: u64)
+    fn upload(target: u64, @ptr data: [Instance], len: u64) -> u64 = "memcpy"
+}
+
+priv fn gpu_texture(device: Obj, format: u64, width: u64, height: u64, usage: u64, samples: bool, shared: bool)
+    -> Obj needs { Mac, Metal } fails { Problem } {
+    let a = cls(c"MTLTextureDescriptor")
+    let s = sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    let desc = Metal.texture(imp(a, s), a, s, format, std.num.max(1u64, width), std.num.max(1u64, height), false)
+    desc.set_int(c"setStorageMode:", if shared { 0 } else { 2 })
+    if samples {
+        desc.set_int(c"setTextureType:", 4)
+        desc.set_int(c"setSampleCount:", 4)
+        if device.flag(c"hasUnifiedMemory") { desc.set_int(c"setStorageMode:", 3) }
+    }
+    desc.set_int(c"setUsage:", usage)
+    let texture = device.one(c"newTextureWithDescriptor:", desc).auto()
+    if texture.nil() { fail .Notice(NO_TEXTURE) }
+    texture
+}
+
+priv fn load_shaders(device: Obj, root: Obj) -> Obj needs { Mac, Metal } fails { Problem } {
+    let options = make(c"MTLCompileOptions")
+    options.set_int(c"setLanguageVersion:", 0x30001)
+    let .Ok(source) = try std.text.from_utf8_slice(contents(root.child("Stage.metal")).bytes()) else { fail .Notice(ASSET_ERROR) }
+    let method = sel(c"newLibraryWithSource:options:error:")
+    let error = Obj {}
+    let lib = Metal.library(imp(device, method), device, method, ns(source), options, mut error).auto()
+    if lib.nil() { fail .Notice(error.get(c"localizedDescription").text()) }
+    lib
+}
+
+priv fn pipeline(device: Obj, descriptor: Obj, compute: bool) -> Obj needs { Mac, Metal } fails { Problem } {
+    let key = if compute { c"newComputePipelineStateWithFunction:error:" } else { c"newRenderPipelineStateWithDescriptor:error:" }
+    let s = sel(key)
+    let error = Obj {}
+    let result = Metal.pipeline(imp(device, s), device, s, descriptor, mut error).auto()
+    if result.nil() { fail .Notice(error.get(c"localizedDescription").text()) }
+    result
+}
+
+priv fn color_attachment(descriptor: Obj) -> Obj needs { Mac } {
+    descriptor.get(c"colorAttachments").indexed(c"objectAtIndexedSubscript:", 0)
+}
+
+priv fn render_pipeline(device: Obj, lib: Obj, vertex: str, fragment: str, depth: bool, additive: bool, format: u64)
+    -> Obj needs { Mac, Metal } fails { Problem } {
+    let desc = make(c"MTLRenderPipelineDescriptor")
+    desc.put(c"setVertexFunction:", lib.one(c"newFunctionWithName:", ns(vertex)).auto())
+    desc.put(c"setFragmentFunction:", lib.one(c"newFunctionWithName:", ns(fragment)).auto())
+    let color = color_attachment(desc)
+    color.set_int(c"setPixelFormat:", format)
+    if additive {
+        color.set_flag(c"setBlendingEnabled:", true)
+        color.set_int(c"setSourceRGBBlendFactor:", 1)
+        color.set_int(c"setDestinationRGBBlendFactor:", 1)
+        color.set_int(c"setSourceAlphaBlendFactor:", 0)
+        color.set_int(c"setDestinationAlphaBlendFactor:", 1)
+    }
+    desc.set_int(c"setRasterSampleCount:", if depth { 4 } else { 1 })
+    desc.set_int(c"setDepthAttachmentPixelFormat:", if depth { DEPTH32 } else { 0 })
+    pipeline(device, desc, false)?
+}

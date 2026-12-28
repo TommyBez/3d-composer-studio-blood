@@ -1,0 +1,127 @@
+namespace orbita
+
+// BS.1770 K-weighting at the engine rate. State crosses block boundaries so
+// the host can cancel an export without allocating a second copy of the mix.
+@repr(C) @derive(Copy)
+pub struct Filter {
+    pub pre1: f64 = 0.0, pub pre2: f64 = 0.0
+    pub sub1: f64 = 0.0, pub sub2: f64 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Weighting { pub left: Filter = Filter {}, pub right: Filter = Filter {} }
+
+priv fn weighted(mut f: Filter, sample: f32) -> f64 {
+    let v = sample.to_f64()
+    let high = 1.53512485958697 * v + f.pre1
+    f.pre1 = -2.69169618940638 * v + 1.69065929318241 * high + f.pre2
+    f.pre2 = 1.19839281085285 * v - 0.73248077421585 * high
+    let out = high + f.sub1
+    f.sub1 = -2.0 * high + 1.99004745483398 * out + f.sub2
+    f.sub2 = high - 0.99007225036621 * out
+    out
+}
+
+priv const HOP: u64 = 4800
+priv const MILLISECOND: u64 = 48
+
+pub fn energy(mut state: Weighting, left: [f32], right: [f32], mut hops: [f64]) -> bool {
+    if left.len() != right.len() { return false }
+    for j in 0..hops.len() {
+        let sum = 0.0f64
+        for i in j * HOP..(j + 1) * HOP {
+            let l = weighted(mut state.left, if i < left.len() { left[i] } else { 0.0 })
+            let r = weighted(mut state.right, if i < right.len() { right[i] } else { 0.0 })
+            sum += l * l + r * r
+        }
+        if !sum.is_finite() { return false }
+        hops[j] = sum
+    }
+    true
+}
+
+// 400 ms windows at a 100 ms hop. A mix below the absolute gate has no LUFS.
+pub fn integrated(hops: [f64]) -> f64 needs { MacMath } {
+    let absolute = MacMath.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let history: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let blocks: Vec<f64> = []
+    for j in 0..hops.len() {
+        history[j % 4] = hops[j]
+        if j >= 3 {
+            let value = (history[0] + history[1] + history[2] + history[3]) / 19200.0
+            if value > absolute { blocks.push(value) }
+        }
+    }
+    if blocks.is_empty() { return std.f64.NAN }
+    let threshold = mean(blocks) * 0.1
+    blocks.retain { v => v > threshold }
+    -0.691 + 10.0 * MacMath.log10(mean(blocks))
+}
+
+pub fn gain_envelope(peaks: [f32], frames: u64, seamless: bool, ceiling: f64, gain: f64, mut out: [f32]) -> bool needs { MacMath } {
+    if peaks.is_empty() || out.len() != peaks.len() + 1 { return false }
+    delivery_gain(peaks, frames, seamless, ceiling, gain, mut out)
+    true
+}
+
+// Interpolate the same gain on both channels. A second pass propagates the
+// envelope through the loop point for seamless files. The last, short interval
+// uses the smaller gain at both ends to protect a peak in the partial window.
+priv fn delivery_gain(peaks: [f32], frames: u64, seamless: bool, ceiling: f64, gain: f64, mut out: [f32]) needs { MacMath } {
+    let limit = MacMath.pow(10.0, (ceiling - gain) / 20.0).to_f32()
+    let n = peaks.len()
+    let reduction = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        if peaks[i] > limit { reduction[i] = 20.0 * MacMath.log10f(peaks[i] / limit) }
+    }
+    let passes = if seamless { 2u64 } else { 1u64 }
+    let current = 0.0f32
+    for _ in 0..passes {
+        for t in 0..n {
+            let i = n - t - 1
+            current = reduction[i].max(current - 0.5)
+            reduction[i] = current
+        }
+    }
+    current = 0.0
+    for _ in 0..passes {
+        for i in 0..n {
+            current = reduction[i].max(current * 0.972)
+            reduction[i] = current
+        }
+    }
+    let prior = if seamless { reduction[n - 1] } else { reduction[0] }
+    for i in 0..n {
+        out[i] = MacMath.powf(10.0, (gain.to_f32() - prior.max(reduction[i])) / 20.0)
+        prior = reduction[i]
+    }
+    out[n] = if seamless { out[0] } else { MacMath.powf(10.0, (gain.to_f32() - prior) / 20.0) }
+    if frames % MILLISECOND != 0 {
+        let common = out[n].min(out[n - 1])
+        out[n - 1] = common
+        out[n] = common
+        if seamless { out[0] = common }
+    }
+}
+
+// Correct a previous measurement by the ratio of envelopes. Iterations do
+// not cascade several compressors or retain another full-length render.
+pub fn apply_gain(mut left: [f32], mut right: [f32], next: [f32], previous: [f32]) -> bool {
+    if left.len() != right.len() || next.is_empty() || (!previous.is_empty() && previous.len() != next.len()) { return false }
+    let intervals = (left.len() + MILLISECOND - 1) / MILLISECOND
+    if next.len() != intervals + 1 { return false }
+    for i in 0..intervals {
+        let start = i * MILLISECOND
+        let n = std.num.min(MILLISECOND, left.len() - start)
+        let a = next[i]
+        let b = (next[i + 1] - a) / n.to_f32()
+        let old = if previous.is_empty() { 1.0f32 } else { previous[i] }
+        let slope = if previous.is_empty() { 0.0f32 } else { (previous[i + 1] - old) / n.to_f32() }
+        for j in 0..n {
+            let k = (a + j.to_f32() * b) / (old + j.to_f32() * slope)
+            left[start + j] *= k
+            right[start + j] *= k
+        }
+    }
+    true
+}

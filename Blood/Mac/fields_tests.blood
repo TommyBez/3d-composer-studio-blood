@@ -1,0 +1,65 @@
+namespace orbita
+
+priv fn type_into(ui: Interface, value: str) needs { Mac } {
+    let editor = ui.field.native.get(c"currentEditor")
+    assert !editor.nil()
+    editor.put(c"selectAll:",Obj {})
+    editor.put(c"insertText:",ns(value))
+}
+
+test "Native fields edit the AI prompt, filter instruments, edit chords, rename and protect Keychain entry" {
+    provide { std.Unsafe } { provide { Desktop, WindowCapture, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        let delegate = app_delegate(st.inbox,true)
+        defer a.put(c"setDelegate:",Obj {})
+        a.send(c"finishLaunching")
+        let ui = open_ui(st,delegate)?
+        defer close_ui(mut ui)
+        present_window(ui.main,true)
+        prepare_screen(mut ui,st,AppKit.now())?
+        let prompt = field_target(ui,"composer")
+        mount_field(mut ui,st,prompt)
+        type_into(ui,"Aggiungi un arpeggio più lento 🎹")
+        sync_text(mut ui,mut st)
+        assert st.ai.prompt == "Aggiungi un arpeggio più lento 🎹"
+        shot(mut ui,st,"Composer")?
+        let send = target_at(ui,xy(ui.layout.composer.right()-98.0,ui.layout.composer.cy()))
+        assert send.action == "submit"
+        end_field(mut ui,mut st,false)?
+        for kind in ["instrument","harmony","rename","settings"] {
+            present_panel(mut ui,st,kind,Target {})
+            prepare_screen(mut ui,st,AppKit.now())?
+            let key = match kind { "instrument" => "search", "harmony" => "chords", "rename" => "projectName", _ => "secret" }
+            let target = field_target(ui,key)
+            assert target.box.valid()
+            mount_field(mut ui,st,target)
+            if kind == "instrument" {
+                type_into(ui,"organ")
+                sync_text(mut ui,mut st)
+                assert ui.panel.items.len() >= 1 && ui.panel.items.len() < 142
+                shot(mut ui,st,"Search")?
+            } else if kind == "harmony" {
+                type_into(ui,"Cmaj7 Dm7 | Em7, Fmaj7")
+                sync_text(mut ui,mut st)
+                assert chord_words(ui.panel.text).len() == 4
+                shot(mut ui,st,"ChordField")?
+            } else if kind == "rename" {
+                type_into(ui,"L’estate")
+                sync_text(mut ui,mut st)
+                assert ui.panel.text == "L’estate"
+            } else {
+                assert ui.field.native.is_kind(c"NSSecureTextField")
+                type_into(ui,"dummy-value-for-offline-test")
+                sync_text(mut ui,mut st)
+                assert ui.panel.text.is_empty() && ui.field.last.is_empty()
+                assert field_contents(ui.field) == "dummy-value-for-offline-test"
+            }
+            end_field(mut ui,mut st,false)?
+            assert !typing(ui)
+        }
+    } }
+}

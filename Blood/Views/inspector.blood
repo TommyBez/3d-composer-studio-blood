@@ -1,0 +1,147 @@
+namespace orbita
+
+priv fn subhead(c: Canvas, title: str, b: Box) needs { Paint } {
+    let attributes = text_attributes(c,10.5,SEMI,QUIET,false).get(c"mutableCopy").auto()
+    attributes.set("NSKern",decimal(1.1))
+    let value = ns(title)
+    let p = xy(b.x,(b.cy()-measure_string(value,attributes).y*0.5).round())
+    let s = sel(c"drawAtPoint:withAttributes:")
+    Graphics.text(imp(value,s),value,s,p,attributes)
+}
+
+priv fn stepper(c: Canvas, mut hits: Vec<Target>, box: Box, action: str, id: str, name: str) needs { Paint } {
+    round_box(c,box,5.0,WHITE,0.085)
+    thin_rule(c,box.x,box.cy(),box.w)
+    for i in 0..2u64 {
+        let up = i == 0
+        let half = rect(box.x,box.y+i.to_f64()*box.h*0.5,box.w,box.h*0.5)
+        symbol(c,if up { "chevron.up" } else { "chevron.down" },half,10.0,SEMI,QUIET)
+        let verb = if up { "Increase" } else { "Decrease" }
+        specify(mut hits,half,action,id,i,"$verb $name")
+    }
+}
+
+priv fn dropdown(c: Canvas, mut hits: Vec<Target>, title: str, b: Box, action: str, id: str, small: bool) needs { Paint } {
+    plate(c,b,if small { 6.0 } else { 8.0 },if small { 0x494a4d } else { RAISED },1.0,if small { 0.0 } else { HAIR })
+    label(c,title,rect(b.x+10.0,b.y,b.w-34.0,b.h),12.0,MEDIUM,BRIGHT)
+    let name = if action == "extract" { "chevron.down" } else { "chevron.up.chevron.down" }
+    icon(c,name,square(b.right()-14.0,b.cy(),14.0),10.0,BRIGHT)
+    specify(mut hits,b,action,id,0,title)
+}
+
+priv fn segmented(c: Canvas, mut hits: Vec<Target>, b: Box, action: str, titles: [str], selected: u64) needs { Paint } {
+    plate(c,b,6.0,WHITE,0.085,0.035)
+    let width = b.w/titles.len().to_f64()
+    for i in 0..titles.len() {
+        let part = rect(b.x+i.to_f64()*width,b.y,width,b.h)
+        if i == selected { plate(c,part.inset(1.0,1.0),5.0,WHITE,0.20,0.11) }
+        else if i > 0 && i != selected+1 { divider(c,part.x,b.cy(),b.h-10.0) }
+        centered(c,titles[i],part.inset(2.0,0.0),12.0,MEDIUM,BRIGHT)
+        specify(mut hits,part,action,"",i,titles[i])
+    }
+}
+
+priv fn clip_controls(c: Canvas, mut hits: Vec<Target>, b: Box, t: Track, source: Recording) needs { Paint } {
+    label(c,"Voice",rect(b.x,b.y,40.0,24.0),12.0,REGULAR,BRIGHT)
+    dropdown(c,mut hits,style_name(source.style),rect(b.x+40.0,b.y,124.0,24.0),"vocalEffect",t.id,true)
+    for i in 0..2u64 {
+        let y = b.y+39.0*(1.0+i.to_f64())
+        let title = if i == 0 { "Start beat" } else { "Clip gain" }
+        let value = if i == 0 { short_number(source.start) } else { signed_db(source.trim ?? 0.0,0) }
+        label(c,title,rect(b.x,y,86.0,24.0),12.0,REGULAR,QUIET)
+        right_label(c,value,rect(b.x+86.0,y,b.w-114.0,24.0),12.0,MEDIUM,BRIGHT)
+        stepper(c,mut hits,rect(b.right()-20.0,y,20.0,24.0),if i == 0 { "clipStart" } else { "clipGain" },t.id,title)
+    }
+    dropdown(c,mut hits,"Extract MIDI",rect(b.x,b.y+117.0,123.0,24.0),"extract",t.id,true)
+    let save = rect(b.x,b.y+152.0,b.w,22.0)
+    label(c,"Save original take…",save,12.0,REGULAR,tint(t.color))
+    specify(mut hits,save,"saveTake",t.id,0,"Save the original recording")
+}
+
+priv fn master_controls(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface, b: Box) needs { Paint, MacMath } {
+    let s = st.book.song
+    gain_display(c,mut meters,rect(b.x,b.y,b.w,16.0),64,true,false,LIME)
+    knob(c,mut hits,ui,rect(b.x,b.y+31.0,b.w,33.0),"","master","Volume",s.master,0.9,LIME)
+    knob(c,mut hits,ui,rect(b.x,b.y+79.0,b.w,33.0),"","swing","Swing",s.swing,0.0,LIME)
+    label(c,"Swing grid",rect(b.x,b.y+127.0,80.0,24.0),12.0,REGULAR,BRIGHT)
+    segmented(c,mut hits,rect(b.x+80.0,b.y+127.0,b.w-80.0,24.0),"swingGrid",["1/8","1/16"],if s.swing_grid == 8 { 0 } else { 1 })
+    knob(c,mut hits,ui,rect(b.x,b.y+166.0,b.w,33.0),"","humanize","Humanize",s.humanize,0.14,LIME)
+    knob(c,mut hits,ui,rect(b.x,b.y+214.0,b.w,33.0),"","duck","Kick ducking",s.duck,0.16,LIME)
+}
+
+priv fn channel_parameters(c: Canvas, mut hits: Vec<Target>, ui: Interface, b: Box, t: Track) needs { Paint } {
+    let keys = ["level","pan","width","low","high","attack","release","touch","motion","tone","drive","rotary","phaser","delay","reverb"]
+    let names = ["Volume","Pan","Width","Bass","Treble","Attack","Release","Touch","Motion","Tone","Drive","Rotary","Phaser","Delay","Reverb"]
+    let defaults = [0.7f64,0.5,1.0,0.0,0.0,0.5,0.5,0.5,0.5,0.5,0.0,0.0,0.0,0.0,0.16]
+    let values = [t.level,t.pan,t.width,t.low,t.high,t.attack,t.release,t.touch,t.motion,t.tone,t.drive,t.rotary,t.phaser,t.delay,t.reverb]
+    let y = b.y
+    for i in 0..keys.len() {
+        if i >= 5 && i < 9 && t.take.is_some() { continue }
+        if i == 0 || i == 5 || i == 9 {
+            if i != 0 { thin_rule(c,b.x,y,b.w); y += 16.0 }
+            let title = if i == 0 { "MIX" } else if i == 5 { "EXPRESSION" } else { "EFFECTS" }
+            subhead(c,title,rect(b.x,y,b.w,13.0))
+            y += 28.0
+        }
+        let row = rect(b.x,y,b.w,33.0)
+        if row.overlap(c.bounds).valid() { knob(c,mut hits,ui,row,t.id,keys[i],names[i],values[i],defaults[i],tint(t.color)) }
+        y += 48.0
+    }
+}
+
+priv fn inspector_limit(book: Book, area: Box) -> f64 {
+    if book.workspace.master { return 0.0 }
+    let .Some(i) = selected_index(book) else { return 0.0 }
+    let audio_take = book.song.tracks[i].take.is_some()
+    let content = if audio_take { 871.0f64 } else { 969.0f64 }
+    (content+53.0-area.h).max(0.0)
+}
+
+priv fn inspector(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let area = ui.layout.controls
+    let x = area.x+17.0
+    let width = area.w-33.0
+    let master = st.book.workspace.master || selected_index(st.book).is_none()
+    fill(c,area,DESK,1.0)
+    divider(c,area.x,area.cy(),area.h)
+    label(c,if master { "Master" } else { "Track controls" },rect(x,area.y,182.0,52.0),15.0,SEMI,BRIGHT)
+    let close = square(area.right()-27.0,area.y+26.0,22.0)
+    icon(c,"xmark",close,12.0,QUIET)
+    hit(mut hits,close,"closeInspector","Close inspector")
+    thin_rule(c,area.x+1.0,area.y+52.0,area.w-1.0)
+    let v = rect(area.x+1.0,area.y+53.0,area.w-1.0,area.h-53.0)
+    let first = hits.len()
+    let extent = inspector_limit(st.book,area)
+    defer draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollInspector", label: "Track controls", area: v, extra: extent, step: 48.0
+    })
+    crop(c,v)
+    defer uncrop(c)
+    defer fit_hits(mut hits,first,v)
+    let y = v.y+16.0-ui.scroll.controls
+    if master { master_controls(c,mut hits,mut meters,st,ui,rect(x,y,width,v.h)); return }
+    let .Some(i) = selected_index(st.book) else { return }
+    let t = st.book.song.tracks[i]
+    part_art(c,st.library.catalog,t,square(x+10.5,y+10.5,21.0))
+    let title = rect(x+31.0,y,width-87.0,21.0)
+    if ui.field.kind != "trackName" { label(c,t.name,title,14.0,MEDIUM,BRIGHT) }
+    specify(mut hits,title,"trackName",t.id,i,"Track name")
+    mute_solo(c,mut hits,ui,t,x+width-46.0,y+10.5)
+    y += 36.0
+    for k in 0..9u64 {
+        let p = square(x+8.5+22.0*k.to_f64(),y+8.5,17.0)
+        disc(c,p.cx(),p.cy(),13.0,tint(k.to_i64()),1.0)
+        if t.color == k.to_i64() { ring(c,p.cx(),p.cy(),17.0,WHITE,1.0,1.0) }
+        specify(mut hits,p,"tint",t.id,k,"Color ${k+1}")
+    }
+    y += 32.0
+    if t.take is .Some(source) {
+        clip_controls(c,mut hits,rect(x,y,width,170.0),t,source)
+        y += 186.0
+    } else {
+        let patch = st.library.catalog.items[patch_number(st.library.catalog.items,t.sound)]
+        dropdown(c,mut hits,patch.name,rect(x,y,width,33.0),"instrument",t.id,false)
+        y += 48.0
+    }
+    channel_parameters(c,mut hits,ui,rect(x,y,width,v.h),t)
+}

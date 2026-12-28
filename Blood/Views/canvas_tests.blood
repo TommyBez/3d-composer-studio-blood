@@ -1,0 +1,30 @@
+namespace orbita
+
+test "AppKit canvas draws an sRGB toolbar with the Mac font and tinted SF Symbols" {
+    provide { std.Unsafe } { provide { Paint, MacMath, Disk } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let app = cls(c"NSApplication").get(c"sharedApplication")
+        assert !app.nil()
+        let c = begin_canvas(rect(0.0,0.0,500.0,140.0), 2.0, dict())?
+        fill(c, c.bounds, DESK, 1.0)
+        brand(c, rect(13.0,20.0,22.0,24.0))
+        label(c, "Night Drive", rect(46.0,0.0,160.0,66.0), 14.5, SEMI, BRIGHT)
+        icon(c, "chevron.down", rect(130.0,22.0,22.0,22.0), 10.0, QUIET)
+        disc(c, 207.0,33.0,39.0,LIME,1.0)
+        symbol(c, "play.fill", square(207.0,33.0,27.0), 15.0, SEMI, 0)
+        icon(c,"sidebar.left",square(250.0,33.0,28.0),15.0,LIME)
+        plate(c,rect(282.0,15.0,130.0,36.0),9.0,WELL,1.0,0.08)
+        digits(c,"01.1.1",rect(282.0,15.0,130.0,36.0),15.0,SEMI,BRIGHT,0)
+        plate(c,rect(25.0,73.0,450.0,50.0),18.0,RAISED,1.0,0.21)
+        label(c,"Describe a change or a new part…",rect(44.0,74.0,312.0,48.0),14.0,MEDIUM,0xb7b9c3)
+        icon(c,"mic.fill",square(447.0,98.0,22.0),17.0,LIME)
+        let width = text_width(c, "Night Drive", 14.5, SEMI)
+        let image = end_canvas(c)
+        defer Graphics.free(image)
+        let png = image_png(image)
+        assert !image.nil() && png.word(c"length") > 2000
+        write_file(file_url(".build/toolbar.png"), png.bytes(), false)?
+        assert width > 60.0 && width < 86.0
+    } }
+}

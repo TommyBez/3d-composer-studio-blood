@@ -1,0 +1,95 @@
+namespace orbita
+
+priv const VAD_FRAME: u64 = 1536
+priv const TAP_RADIUS: u64 = 96
+
+// 48 kHz mono to 16 kHz. A 193 tap Blackman filter keeps high notes from
+// playback out of the speech band. Carry the phase across input callbacks.
+priv fn voice_filter() -> Vec<f32> needs { MacMath } {
+    let taps: Vec<f64> = []
+    let total = 0.0f64
+    for j in -96i64..97i64 {
+        let x = j.to_f64() * 3.141592653589793
+        let sinc = if j == 0 { 0.314 } else { MacMath.sin(0.314 * x) / x }
+        let window = 0.42 + 0.5 * MacMath.cos(x / 96.0) + 0.08 * MacMath.cos(2.0 * x / 96.0)
+        taps.push(sinc * window)
+        total += sinc * window
+    }
+    [(tap / total).to_f32() for tap in taps]
+}
+
+priv fn history() -> Vec<f32> { Vec.filled(TAP_RADIUS * 2, 0.0f32) }
+priv fn decimated(pcm: [f32], taps: [f32], mut past: Vec<f32>) -> Vec<f32> {
+    assert taps.len() == 193
+    past.reserve(pcm.len())
+    for value in pcm { past.push(value) }
+    if past.len() < taps.len() { return [] }
+    let count = (past.len() - taps.len() + 3) / 3
+    let out = Vec.filled(count, 0.0f32)
+    downsample_3(past,taps,mut out)
+    past = past.slice(3 * count, past.len())
+    out
+}
+
+priv fn speech_bytes(pcm: [f32], taps: [f32], mut past: Vec<f32>) -> Vec<u8> {
+    let samples = decimated(pcm, taps, mut past)
+    let packet: Vec<u8> = []
+    packet.reserve(2 * samples.len())
+    for sample in samples {
+        let word = (sample.clamp(-1.0, 1.0) * 32767.0).round().to_i32()
+        packet.push_u16_le((word & 65535).to_u16())
+    }
+    packet
+}
+
+// Only the command microphone goes through this detector. Melodies, rhythms
+// and dry recordings keep all rests, including silence before the first note.
+priv struct SpeechGate {
+    pcm: Vec<f32> = []
+    active: u64 = 0
+    silence: u64 = 0
+    waiting: u64 = 0
+    start: Option<u64> = .None
+}
+
+priv struct GatePacket {
+    opening: bool = false
+    data: Vec<f32> = []
+    finished: bool = false
+    timed_out: bool = false
+}
+
+priv fn gate_voice(mut gate: SpeechGate, input: [f32], probability: f32, continuous: bool) -> GatePacket {
+    let packet = GatePacket {}
+    if input.is_empty() { return packet }
+    let voice = probability >= (if gate.start.is_none() { 0.55f32 } else { 0.32f32 })
+    let before = gate.pcm.len()
+    gate.pcm.reserve(input.len())
+    for v in input { gate.pcm.push(v) }
+    let total = gate.pcm.len()
+    if gate.start.is_none() {
+        gate.waiting += input.len()
+        gate.active = if voice { gate.active + input.len() } else { 0 }
+        if gate.active >= 2 * VAD_FRAME {
+            gate.start = .Some(total - std.num.min(total, gate.active + 14400))
+            packet.opening = true
+        } else {
+            if total > 48000 { gate.pcm = gate.pcm.slice(total - 19200, total) }
+            packet.timed_out = !continuous && gate.waiting >= 12 * 48000
+            return packet
+        }
+    }
+    let start = gate.start ?? 0
+    let offset = if packet.opening { start } else { before }
+    packet.data = gate.pcm.slice(offset, total)
+    gate.silence = if voice { 0 } else { gate.silence + input.len() }
+    let frames = if continuous { 17u64 } else { 21u64 }
+    packet.finished = gate.silence >= frames * VAD_FRAME || total - start >= 48000 * 30
+    packet
+}
+
+priv fn finish_phrase(mut gate: SpeechGate) -> Vec<f32> {
+    let take = if gate.start is .Some(i) { gate.pcm.slice(i, gate.pcm.len()) } else { [] }
+    gate = SpeechGate {}
+    take
+}

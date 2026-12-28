@@ -1,0 +1,66 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct Instrument {
+    id: str
+    index: i64 = 0
+    name: str
+    family: str
+    gm: i64
+    range: Option<Vec<i64>>
+    hits: Option<Vec<i64>>
+    samples: Option<str> = .None
+}
+
+priv fn instrument(catalog: [Instrument], id: str) -> Instrument fails { ScoreError } {
+    for patch in catalog { if patch.id == id { return patch.clone() } }
+    fail .Invalid
+}
+
+priv fn percussion(patch: Instrument) -> Vec<i64> {
+    patch.hits.clone() ?? []
+}
+
+priv fn channel(id: str, patch: Instrument, color: i64) -> Track {
+    let t = Track { id: id.clone(), name: patch.name.clone(), sound: patch.id.clone(), color }
+    match patch.family {
+        "Basses" => {
+            t.level = 0.77
+            t.reverb = 0.03
+            t.width = 0.38
+        }
+        "Drum kits" => {
+            t.level = 0.82
+            t.reverb = 0.07
+        }
+        "Percussion" => {
+            t.level = 0.56
+            t.reverb = 0.12
+        }
+        "Strings" | "Woodwinds" => t.reverb = 0.25
+        _ => {}
+    }
+    t
+}
+
+priv fn change_sound(mut t: Track, old: Instrument, next: Instrument) {
+    if t.name == old.name { t.name = next.name.clone() }
+    if next.range.is_none() && next.id != t.sound {
+        let source = percussion(old)
+        let dest = percussion(next)
+        for note in mut t.notes { note.pitch = remap_hit(note.pitch, source, dest) }
+    }
+    t.sound = next.id.clone()
+    t.samples = true
+}
+
+// Keep existing MIDI keys when possible. For an unavailable sound move the
+// stroke to the corresponding row of the next kit, wrapping shorter banks.
+priv fn remap_hit(pitch: i64, source: [i64], dest: [i64]) -> i64 {
+    if dest.is_empty() { return 36 }
+    for key in dest { if key == pitch { return pitch } }
+    for i in 0..source.len() {
+        if source[i] == pitch { return dest[i % dest.len()] }
+    }
+    dest[0]
+}

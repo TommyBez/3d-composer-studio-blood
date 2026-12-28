@@ -1,0 +1,90 @@
+namespace pcm
+
+// Interleaved float samples in file order. No I/O, sample-rate conversion,
+// or platform services are needed to unpack these formats.
+pub struct Sound {
+    pub rate: u64
+    pub channels: u64
+    pub data: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Unsupported, Malformed, TooLong }
+
+@derive(Copy)
+priv struct Layout {
+    rate: u64
+    channels: u64
+    width: u64
+    little: bool
+    floating: bool = false
+    unsigned: bool = false
+}
+
+priv fn max_frames(layout: Layout) -> u64 fails { Error } {
+    if layout.rate == 0 || layout.channels == 0 { fail .Malformed }
+    // Leave the channel matrices of surround recordings to the system.
+    if layout.channels > 2 || layout.rate > 384000 { fail .Unsupported }
+    std.num.min(600*layout.rate,111999999/layout.channels)
+}
+
+priv fn unpack(data: [u8], layout: Layout) -> Sound fails { Error } {
+    let n = layout.width
+    let limit = max_frames(layout)?
+    if n == 0 || data.is_empty() || data.len()%(n*layout.channels) != 0 { fail .Malformed }
+    let count = data.len()/n
+    if count > limit*layout.channels { fail .TooLong }
+    let out = Vec.with_capacity<f32>(count)
+    let le = layout.little
+    if layout.floating {
+        if n == 4 {
+            for i in 0..count {
+                let v = if le { std.bytes.load_u32_le(data,4*i) } else { std.bytes.load_u32_be(data,4*i) }
+                let x = f32.from_bits(v)
+                if !x.is_finite() { fail .Malformed }
+                out.push(x)
+            }
+        } else if n == 8 {
+            for i in 0..count {
+                let v = if le { std.bytes.load_u64_le(data,8*i) } else { std.bytes.load_u64_be(data,8*i) }
+                let x = f64.from_bits(v).to_f32()
+                if !x.is_finite() { fail .Malformed }
+                out.push(x)
+            }
+        } else { fail .Unsupported }
+    } else if n == 1 {
+        for b in data {
+            let v = if layout.unsigned { b.to_i32()-128 } else { b.to_i8().to_i32() }
+            out.push(v.to_f32()/128.0)
+        }
+    } else if n == 2 {
+        for i in 0..count {
+            let v = if le { std.bytes.load_u16_le(data,2*i) } else { std.bytes.load_u16_be(data,2*i) }
+            out.push(v.to_i16().to_f32()/32768.0)
+        }
+    } else if n == 3 {
+        for i in 0..count {
+            let v = if le { std.bytes.load_u24_le(data,3*i) } else { std.bytes.load_u24_be(data,3*i) }
+            out.push((v << 8).to_i32().to_f32()/2147483648.0)
+        }
+    } else if n == 4 {
+        for i in 0..count {
+            let v = if le { std.bytes.load_u32_le(data,4*i) } else { std.bytes.load_u32_be(data,4*i) }
+            out.push(v.to_i32().to_f32()/2147483648.0)
+        }
+    } else { fail .Unsupported }
+    Sound { rate: layout.rate, channels: layout.channels, data: move out }
+}
+
+pub fn mono(move sound: Sound) -> Vec<f32> {
+    let data = move sound.data
+    if sound.channels == 2 {
+        // Equal-power stereo coefficients in the desktop converter. The
+        // float product is one ULP below 0.5. Sum before applying the gain.
+        let gain = 0.70710677f32*0.70710677f32
+        let n = data.len()/2
+        for i in 0..n { data[i] = (data[i*2]+data[i*2+1])*gain }
+        data.truncate(n)
+    }
+    move data
+}

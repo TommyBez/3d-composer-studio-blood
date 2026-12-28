@@ -1,0 +1,73 @@
+namespace orbita
+
+// Track the GPU and the compositor independently. These selectors and
+// callbacks are present in the lab only. No queue waits in the UI thread.
+pub extern service FrameMonitor {
+    @c_symbol("orb_observe_frame") fn observe() -> std.ffi.CFn<fn(Obj,u64,Obj,Obj) -> ()>
+    @objc_block("once")
+    fn timestamp(handler: Obj -> ()) -> objc.OnceBlock<fn(Obj) -> ()>
+    @indirect fn listen(fp: u64, obj: Obj, sel: u64, callback: objc.OnceBlock<fn(Obj) -> ()>)
+}
+
+@c_fn("orb_observe_frame")
+priv fn observe_frame(observer: Obj, cmd: u64, job: Obj, drawable: Obj) {
+    provide { std.Unsafe } {
+        provide { Mac, FrameMonitor, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let timings = observer.attached(c"durations").keep()
+            let stamps = observer.attached(c"timestamps").keep()
+            let completed = FrameMonitor.timestamp() { item =>
+                let pool = Mac.pool()
+                defer Mac.pop(pool)
+                defer timings.drop()
+                let duration = item.double(c"GPUEndTime")-item.double(c"GPUStartTime")
+                enqueue(timings,decimal(duration*1000.0))
+            }
+            defer objc.once_block_release(move completed)
+            let presented = FrameMonitor.timestamp() { item =>
+                let pool = Mac.pool()
+                defer Mac.pop(pool)
+                defer stamps.drop()
+                enqueue(stamps,decimal(item.double(c"presentedTime")))
+            }
+            defer objc.once_block_release(move presented)
+            let s = sel(c"addCompletedHandler:")
+            FrameMonitor.listen(imp(job,s),job,s,completed)
+            let t = sel(c"addPresentedHandler:")
+            FrameMonitor.listen(imp(drawable,t),drawable,t,presented)
+        }
+    }
+}
+
+priv fn frame_monitor() -> Obj needs { Mac, FrameMonitor } {
+    let type = cls(c"OrbitaFrameMonitor")
+    if type.nil() {
+        type = Mac.alloc_class(cls(c"NSObject"),c"OrbitaFrameMonitor",0)
+        install(type,c"observe:drawable:",FrameMonitor.observe().raw(),c"v@:@@")
+        Mac.register(type)
+    }
+    let observer = type.get(c"new").auto()
+    observer.attach(c"durations",array())
+    observer.attach(c"timestamps",array())
+    observer
+}
+
+priv fn timings(values: Obj) -> Vec<f64> needs { Mac } {
+    let _ = Mac.enter(values)
+    defer { let _ = Mac.leave(values) }
+    [values.at(i).double(c"doubleValue") for i in 0..values.count()]
+}
+
+priv fn frame_statistics(observer: Obj) needs { Mac } {
+    let gpu = timings(observer.attached(c"durations"))
+    let times = timings(observer.attached(c"timestamps"))
+    let presented = [v for v in times if v > 0.0]
+    std.slice.sort_f64(mut presented)
+    let n = presented.len()
+    let dropped = times.len()-n
+    report("  completed ${gpu.len()}   presented $n   dropped $dropped   (callbacks received during sample)")
+    timing_report("  GPU render",mut gpu)
+    if n > 1 {
+        let intervals = [(presented[i]-presented[i-1])*1000.0 for i in 1..n]
+        timing_report("  actual presentation intervals",mut intervals)
+    }
+}

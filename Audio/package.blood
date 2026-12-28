@@ -1,0 +1,11 @@
+Package {
+    name: "audio"
+    caps: []
+    deps: [Dep { name: "flac" }]
+    ffi: Ffi {
+        symbols: ["calloc", "free", "memcpy", "memset",
+                  "__atomic_load_8", "__atomic_store_8", "__atomic_exchange_8", "__atomic_fetch_add_8",
+                  "sinf", "cosf", "__sincosf_stret", "tanf",
+                  "expf", "exp", "exp2f", "powf", "pow", "fmod", "logf", "log2f", "log10f", "tanhf", "atanf"]
+    }
+}

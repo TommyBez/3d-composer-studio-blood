@@ -1,0 +1,113 @@
+namespace orbita
+
+priv extern service VideoProbe {
+    fn image(sample: Obj) -> Obj = "CMSampleBufferGetImageBuffer"
+    fn lock(image: Obj, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn unlock(image: Obj, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    fn pixels(image: Obj) -> u64 = "CVPixelBufferGetBaseAddress"
+    fn stride(image: Obj) -> u64 = "CVPixelBufferGetBytesPerRow"
+    fn width(image: Obj) -> u64 = "CVPixelBufferGetWidth"
+    fn height(image: Obj) -> u64 = "CVPixelBufferGetHeight"
+    @indirect fn duration(fp: u64, obj: Obj, s: u64) -> Timecode
+    @indirect fn fps(fp: u64, obj: Obj, s: u64) -> f32
+}
+
+// A stream can have perfect metadata and timestamps even if the encoder
+// returns green frames when it reuses a surface. Decode the actual samples
+// and compare a grid of RGB values to an independent Metal target.
+priv fn compare_pixels(image: Obj, reference: [u8]) needs { Mac, Video, VideoProbe, std.Unsafe } {
+    let width = VideoProbe.width(image)
+    let height = VideoProbe.height(image)
+    assert width * height * 4 == reference.len() && Video.format(image) == BGRA_PIXEL_FORMAT
+    assert VideoProbe.lock(image,1) == 0
+    defer { let _ = VideoProbe.unlock(image,1) }
+    let bytes = std.ffi.Ptr.from_raw<u8>(VideoProbe.pixels(image))
+    let stride = VideoProbe.stride(image)
+    let sum = 0.0f64
+    let count = 0u64
+    for row in 0..height/13 {
+        let y = row*13+3
+        for col in 0..width/17 {
+            let x = col*17+5
+            for channel in 0..3u64 {
+                let v = bytes.read_at(y*stride + x*4 + channel)
+                let expected = reference[(y*width+x)*4+channel]
+                sum += (v.to_f64() - expected.to_f64()).abs()
+                count += 1
+            }
+        }
+    }
+    let error = sum/count.to_f64()
+    assert error < 12.0
+}
+
+priv fn check_playback(asset: Obj, track: Obj, root: Obj, song: Score, catalog: [Instrument],
+                       duration: f64, lens: Lens) needs { Mac, MacMath, Media, Video, VideoProbe, Metal, std.Unsafe } fails { Problem } {
+    let reader = alloc(c"AVAssetReader").two(c"initWithAsset:error:",asset,Obj {}).auto()
+    let options = dict()
+    options.put2(c"setObject:forKey:",number(BGRA_PIXEL_FORMAT.to_u64()),Video.pixel_format().read())
+    let output = alloc(c"AVAssetReaderTrackOutput").two(c"initWithTrack:outputSettings:",track,options).auto()
+    assert reader.query(c"canAddOutput:",output)
+    reader.put(c"addOutput:",output)
+    assert reader.flag(c"startReading")
+    defer reader.send(c"cancelReading")
+    let renderer = new_renderer(root)?
+    defer close_renderer(mut renderer)
+    update_scene(mut renderer.scene,song,dict(),catalog,1)
+    let dest = gpu_texture(renderer.device,BGRA8,1280,720,4,false,true)?
+    let frame = 0u64
+    while true {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let sample = output.get(c"copyNextSampleBuffer")
+        if sample.nil() { break }
+        defer Media.free(sample)
+        let image = VideoProbe.image(sample)
+        assert !image.nil()
+        let time = frame.to_f64()/24.0
+        let cycle = duration/std.f64.TAU
+        let _ = render_frame(mut renderer,dest,Obj {},time*song.bpm/60.0,MacMath.sin(time/cycle)*cycle,lens,"",false,true)?
+        compare_pixels(image,read_frame(dest))
+        frame += 1
+    }
+    assert frame == (duration*24.0).ceil().to_u64() && reader.word(c"status") == 2
+}
+
+test "movie writer encodes H264 and AAC from a common 48 kHz clock and honours cancellation" {
+    provide { std.Unsafe } {
+        provide { Mac, Input, Metal, Video, Media, VideoProbe, Workers, objc.BlockSys, objc.DarwinBlockRuntime, MacMath, Disk } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let root = test_resources()
+            let catalog = instrument_list(root)?
+            let song = opening_song()?
+            let mix = stereo(96123)
+            for i in 0..mix.left.len() {
+                let v = MacMath.sin(i.to_f64() * 440.0 * std.f64.TAU / RATE).to_f32() * 0.15
+                mix.left[i] = v
+                mix.right[i] = v
+            }
+            let job = dict()
+            let url = file_url(".build").child("sample-${uuid()}.mp4")
+            defer discard_stage(url)
+            render_movie(song, dict(), catalog.items, mix, Lens { mode: 3 }, root, url, 1280, 24, job)?
+            assert progress_of(job) == 1.0 && contents(url).word(c"length") > 4096
+            let asset = cls(c"AVURLAsset").two(c"URLAssetWithURL:options:", url, Obj {})
+            let videos = asset.one(c"tracksWithMediaType:", Video.video().read())
+            let sounds = asset.one(c"tracksWithMediaType:", Input.audio_type().read())
+            assert videos.count() == 1 && sounds.count() == 1
+            let track = videos.at(0)
+            let extent = track.pair(c"naturalSize")
+            assert extent.x == 1280.0 && extent.y == 720.0
+            let rate = sel(c"nominalFrameRate")
+            let measured = VideoProbe.fps(imp(track, rate), track, rate)
+            assert measured >= 23.9 && measured <= 26.0
+            let s = sel(c"duration")
+            let duration = VideoProbe.duration(imp(asset, s), asset, s)
+            assert (Input.seconds(duration) - mix.left.len().to_f64()/RATE).abs() < 0.002
+            check_playback(asset,track,root,song,catalog.items,mix.left.len().to_f64()/RATE,Lens { mode: 3 })?
+            cancel_job(job)
+            assert (try render_movie(song, dict(), catalog.items, mix, Lens {}, root, url, 1920, 30, job)).is_err()
+        }
+    }
+}

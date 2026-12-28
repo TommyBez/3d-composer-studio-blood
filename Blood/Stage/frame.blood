@@ -1,0 +1,112 @@
+namespace orbita
+
+priv fn vertex_buffer(encoder: Obj, buffer: Obj, index: u64) needs { Mac, Metal } {
+    let s = sel(c"setVertexBuffer:offset:atIndex:")
+    Metal.bind(imp(encoder, s), encoder, s, buffer, 0, index)
+}
+
+priv fn draw_triangles(encoder: Obj, kind: u64, count: u64, instances: u64) needs { Mac, Metal } {
+    let s = sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:")
+    Metal.draw(imp(encoder, s), encoder, s, kind, 0, count, instances)
+}
+
+priv fn pass(job: Obj, frame: Targets, target: Obj, state: Obj, textures: [Obj], depth: bool, camera: Uniforms)
+    -> Obj needs { Mac, Metal } fails { Problem } {
+    let p = make(c"MTLRenderPassDescriptor")
+    let color = color_attachment(p)
+    color.put(c"setTexture:", if depth { frame.multi } else { target })
+    color.set_int(c"setLoadAction:", 0)
+    color.set_int(c"setStoreAction:", if depth { 2 } else { 1 })
+    if depth {
+        color.put(c"setResolveTexture:", target)
+        let z = p.get(c"depthAttachment")
+        z.put(c"setTexture:", frame.depth)
+        z.set_float(c"setClearDepth:", 0.0)
+        z.set_int(c"setLoadAction:", 1)
+        z.set_int(c"setStoreAction:", 0)
+    }
+    let encoder = job.one(c"renderCommandEncoderWithDescriptor:", p)
+    if encoder.nil() { fail .Notice("Metal render pass failed.") }
+    encoder.put(c"setRenderPipelineState:", state)
+    let uniform = camera
+    let s = sel(c"setFragmentBytes:length:atIndex:")
+    Metal.bytes(imp(encoder, s), encoder, s, mut uniform, 64, 0)
+    let key = sel(c"setFragmentTexture:atIndex:")
+    for i in 0..textures.len() { Metal.attach(imp(encoder, key), encoder, key, textures[i], i) }
+    draw_triangles(encoder, 3, 3, 1)
+    encoder
+}
+
+// Shared by the live CAMetalLayer and the offline movie writer. The GPU
+// queue has three slots, so a stream is reused only after its prior work.
+priv fn render_frame(mut r: Renderer, target: Obj, drawable: Obj, beat: f64, time: f64,
+                     lens: Lens, focus: str, interactive: bool, wait: bool)
+    -> f64 needs { Mac, Metal, MacMath } fails { Problem } {
+    let width = target.word(c"width")
+    let height = target.word(c"height")
+    if width == 0 || height == 0 { fail .Notice(NO_FRAME) }
+    if r.frame.width != width || r.frame.height != height {
+        let next = surfaces(r.device, width, height)?
+        r.frame.owner.clear()
+        r.frame = move next
+    }
+    let job = r.queue.get(c"commandBuffer")
+    if job.nil() { fail .Notice(NO_FRAME) }
+    let aspect = width.to_f32() / height.to_f32()
+    let y = (aspect * 0.94).min(1.035) * lens.zoom
+    let x = if lens.mode == 3 { y / aspect } else { (1.65f32 / aspect).clamp(0.61, 1.045) * lens.zoom }
+    let n = populate(mut r.scene, beat.to_f32(), time.to_f32(), lens, focus, interactive, x, y)
+    let buffer = r.stream[r.next]
+    let camera = Uniforms {
+        canvas: [width.to_f32(), height.to_f32(), x, y],
+        timing: [time.to_f32(), r.scene.beat, r.scene.light, time.to_f32() * lens.motion],
+        center: [lens.x, lens.y, lens.glow, lens.mode.to_f32()],
+        look: [if lens.rings { 1.0f32 } else { 0.0f32 }, lens.roll, lens.motion, 0.0]
+    }
+    let draw = pass(job, r.frame, r.frame.color, r.space, [r.sky], true, camera)?
+    if n > 0 {
+        let _ = Metal.upload(buffer.word(c"contents"), r.scene.vertices, n * 64)
+        r.next = (r.next + 1) % 3
+        draw.put(c"setRenderPipelineState:", r.solid)
+        draw.put(c"setDepthStencilState:", r.depth)
+        let s = sel(c"setVertexBytes:length:atIndex:")
+        Metal.bytes(imp(draw, s), draw, s, mut camera, 64, 0)
+        vertex_buffer(draw, r.vertices, 1)
+        vertex_buffer(draw, buffer, 2)
+        let t = sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")
+        Metal.triangles(imp(draw, t), draw, t, 3, r.count, 0, r.indices, 0, n)
+        if lens.glow > 0.0 && r.scene.light > 0.015 {
+            draw.put(c"setRenderPipelineState:", r.hit)
+            draw.put(c"setDepthStencilState:", Obj {})
+            draw_triangles(draw, 4, 4, n)
+        }
+    }
+    draw.send(c"endEncoding")
+    pass(job, r.frame, r.frame.bloom, r.highlight, [r.frame.color], false, camera)?.send(c"endEncoding")
+    let blur = r.frame.filter
+    let s = sel(c"encodeToCommandBuffer:sourceTexture:destinationTexture:")
+    Mac.put3(imp(blur, s), blur, s, job, r.frame.bloom, r.frame.blur)
+    pass(job, r.frame, target, r.composite, [r.frame.color, r.frame.blur], false, camera)?.send(c"endEncoding")
+    if !drawable.nil() {
+        if !r.observer.nil() { r.observer.put2(c"observe:drawable:",job,drawable) }
+        job.put(c"presentDrawable:", drawable)
+        if r.pending[0].nil() { r.pending[0].replace(job) }
+        else { r.pending[1].replace(job) }
+    }
+    job.send(c"commit")
+    if !wait { return 0.0 }
+    job.send(c"waitUntilCompleted")
+    let error = job.get(c"error")
+    if !error.nil() { fail .Notice(error.get(c"localizedDescription").text()) }
+    (job.double(c"GPUEndTime") - job.double(c"GPUStartTime")) * 1000.0
+}
+
+priv fn read_frame(texture: Obj) -> Vec<u8> needs { Mac, Metal } {
+    let w = texture.word(c"width")
+    let h = texture.word(c"height")
+    let pixels = Vec.filled(w*h*4, 0u8)
+    let area = Area { size: Size3 { width: w, height: h } }
+    let s = sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    Metal.pixels(imp(texture, s), texture, s, mut pixels, w * 4, area, 0)
+    pixels
+}

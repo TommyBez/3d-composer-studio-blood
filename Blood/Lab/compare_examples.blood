@@ -1,0 +1,75 @@
+namespace orbita
+
+// Creation assigns independent UUIDs to notes and recordings. Validate them
+// during decoding, then compare every other field and the embedded dry PCM.
+priv fn compare_arrangements(a: Obj, b: Obj, title: str, catalog: [Instrument]) needs { Mac, Disk } fails { Problem } {
+    let source = open_project(a.child("$title.orbita"),catalog)?
+    let result = open_project(b.child("$title.orbita"),catalog)?
+    if source.imported || result.imported || source.recovery != result.recovery ||
+        source.song.tracks.len() != result.song.tracks.len() { fail .Notice("Project data changed in $title.") }
+    for i in 0..source.song.tracks.len() {
+        let t = source.song.tracks[i]
+        let current = result.song.tracks[i].clone()
+        if t.notes.len() != current.notes.len() { fail .Notice("Note count changed in $title.") }
+        for j in 0..t.notes.len() { current.notes[j].id = t.notes[j].id.clone() }
+        if t.take is .Some(original) && current.take is .Some(take) {
+            if !source.media.item(original.id).query(c"isEqualToData:",result.media.item(take.id)) {
+                fail .Notice("Recording data changed in $title.")
+            }
+            let clip = take.clone()
+            clip.id = original.id.clone()
+            current.take = .Some(move clip)
+        }
+        result.song.tracks[i] = move current
+    }
+    if source.song != result.song { fail .Notice("Project data changed in $title.") }
+}
+
+priv fn file_match(a: Obj, b: Obj, path: str) -> bool needs { Mac } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let src = a.child(path)
+    let dst = b.child(path)
+    regular_asset(src)?
+    regular_asset(dst)?
+    let data = contents(src)
+    let other = contents(dst)
+    if data.nil() || other.nil() { fail .Notice("Cannot read $path.") }
+    data.query(c"isEqualToData:",other)
+}
+
+priv fn compare_examples(lab: Lab, reference: str, current: str) needs { Engine, std.Unsafe } fails { Problem } {
+    if reference.is_empty() || current.is_empty() { fail .Notice("Specify two distinct example folders.") }
+    let a = file_url(reference).get(c"URLByResolvingSymlinksInPath")
+    let b = file_url(current).get(c"URLByResolvingSymlinksInPath")
+    if a.path() == b.path() { fail .Notice("Specify two distinct example folders.") }
+    let titles = example_titles(lab.library)
+    let changed = 0u64
+    let count = 0u64
+    for i in 0..titles.len() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let title = titles[i]
+        compare_arrangements(a,b,title,lab.library.catalog.items)?
+        if !file_match(a,b,"$title.mid")? { fail .Notice("MIDI changed in $title.") }
+        let targets: Vec<str> = ["$title.wav"]
+        if i < 3 {
+            let folder = "$title Stems"
+            let expected = if i == 2 { 10u64 } else { 9u64 }
+            let original = stem_names(a.child(folder),expected)?
+            if stem_names(b.child(folder),expected)? != original { fail .Notice("Stem names changed in $title.") }
+            for name in original { targets.push("$folder/$name") }
+        }
+        let exact = 0u64
+        for path in targets {
+            count += 1
+            if file_match(a,b,path)? { exact += 1; continue }
+            let db = difference(read_stereo(a.child(path))?,read_stereo(b.child(path))?)?
+            report("  $path   peak difference ${fixed_decimal(db,2)} dBFS")
+            changed += 1
+        }
+        report("$title   identical project data and MIDI   $exact/${targets.len()} byte-identical WAV files")
+    }
+    if changed > 0 { fail .Notice("$changed of $count WAV files differ.") }
+    report("All ${titles.len()} projects and MIDI files match. $count byte-identical WAV files.")
+}

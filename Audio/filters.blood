@@ -1,0 +1,96 @@
+namespace audio
+
+// State-variable filter with topology-preserving integrators. All three
+// outputs use the same pair of states and the same set of coefficients.
+@derive(Copy)
+pub struct Filter {
+    keep: f32, cross: f32, drive: f32, k: f32
+    s1: f32 = 0.0, s2: f32 = 0.0
+}
+pub fn Filter.new(freq: f32, q: f32, rate: f32) -> Filter needs { Math } {
+    let g = Math.tan(0.5 * TAU * (freq / rate).clamp(0.0001, 0.458))
+    let k = 1.0 / q
+    let a = 1.0 / (1.0 + g * (g + k))
+    Filter { keep: 2.0 * a - 1.0, cross: 2.0 * (g * a), drive: 2.0 * (g * g * a), k }
+}
+pub fn Filter.tick(mut f: Filter, x: f32) -> (f32, f32, f32) {
+    let dc = x - f.s2
+    let s1 = f.keep * f.s1 + f.cross * dc
+    let s2 = f.s2 + (f.cross * f.s1 + f.drive * dc)
+    let band = 0.5 * (f.s1 + s1)
+    let low = 0.5 * (f.s2 + s2)
+    f.s1 = s1
+    f.s2 = s2
+    (low, band, x - f.k * band - low)
+}
+
+@derive(Copy)
+pub struct Bank {
+    keep: simd<f32, 4>, cross: simd<f32, 4>, drive: simd<f32, 4>, k: simd<f32, 4>
+    s1: simd<f32, 4>, s2: simd<f32, 4>
+}
+pub fn Bank.new(f: [Filter; 4]) -> Bank {
+    Bank {
+        keep: quad([f[0].keep, f[1].keep, f[2].keep, f[3].keep])
+        cross: quad([f[0].cross, f[1].cross, f[2].cross, f[3].cross])
+        drive: quad([f[0].drive, f[1].drive, f[2].drive, f[3].drive])
+        k: quad([f[0].k, f[1].k, f[2].k, f[3].k])
+        s1: splat(0.0), s2: splat(0.0)
+    }
+}
+pub fn Bank.tune(mut bank: Bank, filters: [Filter; 4]) {
+    let next = Bank.new(filters)
+    bank = Bank { s1: bank.s1, s2: bank.s2, ..next }
+}
+pub fn Bank.tick(mut bank: Bank, x: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let half = splat(0.5)
+    let dc = x - bank.s2
+    let s1 = bank.keep * bank.s1 + bank.cross * dc
+    let s2 = bank.s2 + (bank.cross * bank.s1 + bank.drive * dc)
+    let band = half * (bank.s1 + s1)
+    let low = half * (bank.s2 + s2)
+    bank.s1 = s1
+    bank.s2 = s2
+    (low, band, x - bank.k * band - low)
+}
+
+// Two equal lowpass filters advance two stereo samples per iteration.
+@derive(Copy)
+pub struct Lowpass {
+    design: Filter
+    s1: simd<f32, 4>, s2: simd<f32, 4>
+}
+pub fn Lowpass.new(design: Filter) -> Lowpass { Lowpass { design, s1: splat(0.0), s2: splat(0.0) } }
+pub fn Lowpass.tune(mut f: Lowpass, design: Filter) { f.design = design }
+pub fn Lowpass.render(mut f: Lowpass, mut left: [f32; 32], mut right: [f32; 32]) {
+    let k = f.design.keep.to_f64()
+    let c = f.design.cross.to_f64()
+    let d = f.design.drive.to_f64()
+    let across = splat((c * (k + 1.0 - d)).to_f32())
+    let same = splat((k * k - c * c).to_f32())
+    let back = splat((d + d - d * d + c * c).to_f32())
+    let first = splat((c * (k - d)).to_f32())
+    let second = splat((c * c + d - d * d).to_f32())
+    let cross = splat(f.design.cross)
+    let drive = splat(f.design.drive)
+    let half = splat(0.5)
+    let s1 = f.s1
+    let s2 = f.s2
+    for i in 0..16u64 {
+        let j = i * 2
+        let x = quad([left[j], right[j], 0.0, 0.0])
+        let y = quad([left[j + 1], right[j + 1], 0.0, 0.0])
+        let middle = s2 + (cross * s1 + drive * (x - s2))
+        let end = (s2 + (second * x + drive * y)) + (across * s1 - back * s2)
+        s1 = (same * s1 - across * s2) + (first * x + cross * y)
+        let a = half * (s2 + middle)
+        let b = half * (middle + end)
+        s2 = end
+        left[j] = lane(a, 0)
+        right[j] = lane(a, 1)
+        left[j + 1] = lane(b, 0)
+        right[j + 1] = lane(b, 1)
+    }
+    f.s1 = s1
+    f.s2 = s2
+}

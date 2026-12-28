@@ -1,0 +1,5 @@
+Package {
+    name: "pcm"
+    caps: []
+    deps: [Dep { name: "flac" }]
+}

@@ -1,0 +1,84 @@
+namespace orbita
+
+// Bound the FFT and its temporary storage on long takes. Each 12-second
+// chunk has another 120 ms of context on either side of the join.
+priv fn dry_pitch(pcm: [f32]) -> Vec<f64> needs { vocal.World, std.Unsafe } fails { Problem } {
+    if pcm.len() < 2048 || pcm.len() > 28800000 { fail .Notice("Record a longer phrase.") }
+    let frames = pcm.len() / 240 + 1
+    let out = Vec.filled(frames, 0.0f64)
+    let start = 0u64
+    while start < frames {
+        let end = std.num.min(start + 2400, frames)
+        let first = std.num.max(start, 24u64) - 24
+        let limit = std.num.min(pcm.len(), (end + 24) * 240)
+        let hz = vocal.pitch(pcm[first * 240..limit], 48000)
+        if hz.len() < end - first { fail .Notice("Could not measure the sung pitch.") }
+        for i in start..end { out[i] = hz[i - first] }
+        start = end
+    }
+    out
+}
+
+// A whistle can be periodic without resembling a voice. Only try the
+// independent pitch estimate when the detector found no sustained voice.
+// Require a second cycle with high correlation before admitting a note.
+priv fn singing_frames(pcm: [f32], model: Tracker) -> Vec<PitchFrame>
+    needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let frames = track_pitch(model, resample_voice(pcm)?)?
+    let consecutive = 0u64
+    for f in frames {
+        consecutive = if f.confidence >= 0.7 { consecutive + 1 } else { 0 }
+        if consecutive >= MIN_VOICED { return frames }
+    }
+    let hz = dry_pitch(pcm)?
+    for i in 0..frames.len() {
+        let sample = i * 768
+        let f = hz[std.num.min(hz.len() - 1, (sample + 120) / 240)]
+        frames[i].confidence = 0.0
+        if !between(f, 62.0, 1200.0) { continue }
+        let lag = (48000.0 / f).round().to_u64()
+        let a = std.num.max(sample, 768u64) - 768
+        let b = std.num.min(pcm.len() - lag, sample + 768)
+        if b <= a + lag { continue }
+        let first = pcm[a..b]
+        let second = pcm[a + lag..b + lag]
+        let power = sum_squares(first) + sum_squares(second)
+        let product = inner_product(first, second)
+        if power > (b - a).to_f32() * 2.0e-6 && product * 2.0 > power * 0.94 {
+            frames[i] = PitchFrame { hz: f, confidence: 1.0 }
+        }
+    }
+    frames
+}
+
+priv fn melody_tones(pcm: [f32], model: Tracker, peak: f64) -> Vec<Tone>
+    needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let observations = singing_frames(pcm, model)?
+    let frames: Vec<Evidence> = []
+    for i in 0..observations.len() {
+        let f = observations[i]
+        let pitch = 69.0 + 12.0 * MacMath.log2(f.hz / 440.0)
+        if !between(pitch, 0.0, 127.0) { fail .Notice("Could not measure the sung pitch.") }
+        let sample = i * 768
+        let a = std.num.max(sample, 768u64) - 768
+        let b = std.num.min(pcm.len(), sample + 768)
+        let energy = root_mean_square(pcm[a..b]).to_f64()
+        frames.push(Evidence { pitch, confidence: f.confidence, energy, db: 20.0 * MacMath.log10(energy + 1.0e-7) })
+    }
+    phrasing(frames, peak)
+}
+
+priv fn analyze_take(pcm: [f32], model: Tracker, rhythm: bool) -> Vec<Tone>
+    needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let cap = if rhythm { pcm.len() / 4320 + 2 } else { 0u64 }
+    let accents = Vec.filled(cap, Accent { start: 0.0, end: 0.0, level: 0.0 })
+    let levels = vocal_envelope(pcm, mut accents)
+    if levels.peak <= 0.001 { fail .Notice("The recording is too quiet. Move closer to the microphone.") }
+    if rhythm {
+        if levels.count == 0 { fail .Notice("No rhythmic attacks detected.") }
+        return [Tone { start: a.start, end: a.end, midi: 60.0, level: a.level } for a in accents[..levels.count]]
+    }
+    let tones = melody_tones(pcm, model, levels.peak)?
+    if tones.is_empty() { fail .Notice("Sing one clear note at a time, or try Sing a rhythm.") }
+    tones
+}

@@ -1,0 +1,71 @@
+namespace vocal
+
+// WORLD StoneMask, M. Morise (see LICENSE.txt). Estimate instantaneous
+// frequency from the main and differentiated windows at harmonic peaks.
+priv fn harmonic_mean(spectrum: [Complex], diff: [Complex], n: u64, fs: f64, hz: f64, count: u64) -> f64 {
+    let mass = 0.0f64
+    let total = 0.0f64
+    for i in 1..count + 1 {
+        let k = std.num.min(n / 2, (hz * n.to_f64() / fs * i.to_f64()).round().to_u64())
+        let a = spectrum[k]
+        let b = diff[k]
+        let e = power(a)
+        if e <= 0.0 { continue }
+        let instantaneous = k.to_f64() * fs / n.to_f64() + std.f64.fma(a.re, b.im, -a.im * b.re) / e * fs / 2.0 / PI
+        // The desktop reduction sums complete groups of four products
+        // before the scalar multiply-add tail. Preserve that rounding.
+        if i <= count / 4 * 4 {
+            total += e.sqrt() * instantaneous
+            mass += e.sqrt() * i.to_f64()
+        } else {
+            total = std.f64.fma(e.sqrt(), instantaneous, total)
+            mass = std.f64.fma(e.sqrt(), i.to_f64(), mass)
+        }
+    }
+    total / (mass + GUARD)
+}
+
+priv fn refine(x: [f64], fs: f64, time: f64, hz: f64) -> f64 needs { World } {
+    if hz <= 40.0 || hz > fs / 12.0 { return 0.0 }
+    let half = (1.5 * fs / hz + 1.0).to_u64()
+    let count = half * 2 + 1
+    let seconds = count.to_f64() / fs
+    let size = 2 * fft_size(count)
+    let p = transform(size)
+    let window = zeros(count)
+    let input = zeros(count)
+    for i in 0..count {
+        let at = ((time + (i.to_f64() - half.to_f64()) / fs) * fs).round().to_i64() - 1
+        let t = at.to_f64() / fs - time
+        window[i] = std.f64.fma(0.08, World.cos(4.0 * PI * t / seconds), 0.42 + 0.5 * World.cos(TAU * t / seconds))
+        input[i] = x[index(at, x.len())]
+    }
+    let main = bins(size)
+    let diff = bins(size)
+    let wave = zeros(count)
+    for i in 0..count { wave[i] = input[i] * window[i] }
+    forward(mut p, wave, mut main)
+    for i in 0..count {
+        let left = if i == 0 { 0.0 } else { window[i - 1] }
+        let right = if i + 1 == count { 0.0 } else { window[i + 1] }
+        wave[i] = input[i] * ((left - right) / 2.0)
+    }
+    forward(mut p, wave, mut diff)
+    let trial = harmonic_mean(main, diff, size, fs, hz, 2)
+    if trial <= 0.0 || trial > hz * 2.0 { return hz }
+    let value = harmonic_mean(main, diff, size, fs, trial, 6)
+    if (value - hz).abs() > hz * 0.2 { hz } else { value }
+}
+
+pub fn pitch(x: [f32], rate: u64) -> Vec<f64> needs { World } {
+    if x.len() < 2048 || x.len() > 28800000 || (rate != 24000 && rate != 48000) { return [] }
+    let signal = [s.to_f64() for s in x]
+    let count = 1 + x.len() / (rate / 200)
+    let times = [i.to_f64() * 5.0 / 1000.0 for i in 0..count]
+    let result = dio(signal, rate, times)
+    for i in 0..count {
+        let f = refine(signal, rate.to_f64(), times[i], result[i])
+        result[i] = if f >= 55.0 && f <= 1300.0 { f } else { 0.0 }
+    }
+    result
+}

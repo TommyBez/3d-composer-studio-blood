@@ -1,0 +1,116 @@
+namespace orbita
+
+// Reference implementation used only by the optional compare-models lab.
+// The production binary does not link Core ML or load model graphs.
+priv const FLOAT_TENSOR: u64 = 65568
+
+priv fn voice_model(folder: Obj, name: str) -> Obj needs { Mac } fails { Problem } {
+    let url = folder.child("$name.mlmodelc")
+    let config = make(c"MLModelConfiguration")
+    config.set_int(c"setComputeUnits:", 0)
+    let model = cls(c"MLModel")
+    let s = sel(c"modelWithContentsOfURL:configuration:error:")
+    if model.nil() { fail .Notice(BAD_MODEL) }
+    let network = Mac.get3(imp(model, s), model, s, url, config, Obj {})
+    if network.nil() { fail .Notice(BAD_MODEL) }
+    network
+}
+
+priv fn tensor(shape: [u64]) -> Obj needs { Mac } fails { Problem } {
+    let dimensions = array()
+    let count = 1u64
+    for n in shape {
+        dimensions.add(number(n))
+        count *= n
+    }
+    let raw = alloc(c"MLMultiArray")
+    if raw.nil() { fail .Notice(BAD_MODEL) }
+    let s = sel(c"initWithShape:dataType:error:")
+    let result = Mac.get3(imp(raw, s), raw, s, dimensions, Obj { raw: FLOAT_TENSOR }, Obj {}).auto()
+    if result.nil() || result.count() != count { fail .Notice(BAD_MODEL) }
+    result
+}
+
+priv fn tensor_data(value: Obj, count: u64) -> std.ffi.MutPtr<f32> needs { Mac, std.Unsafe } fails { Problem } {
+    if value.nil() || value.count() != count || value.word(c"dataType") != FLOAT_TENSOR { fail .Notice(BAD_MODEL) }
+    // The pointer is borrowed from a live MLMultiArray until the surrounding
+    // autorelease pool drains. No pointer is stored in a subsequent frame.
+    let p = std.ffi.MutPtr.from_raw<f32>(value.word(c"dataPointer"))
+    if p.is_null() { fail .Notice(BAD_MODEL) }
+    p
+}
+
+priv fn predict(model: Obj, values: Obj) -> Obj needs { Mac } fails { Problem } {
+    let features = alloc(c"MLDictionaryFeatureProvider").two(c"initWithDictionary:error:", values, Obj {}).auto()
+    if features.nil() { fail .Notice(BAD_MODEL) }
+    let result = model.two(c"predictionFromFeatures:error:", features, Obj {})
+    if result.nil() { fail .Notice(BAD_MODEL) }
+    result
+}
+
+priv fn feature(result: Obj, name: str) -> Obj needs { Mac } {
+    result.one(c"featureValueForName:", ns(name)).get(c"multiArrayValue")
+}
+
+priv struct ReferenceDetector {
+    model: Obj = Obj {}
+    hidden: Obj = Obj {}
+    cell: Obj = Obj {}
+    context: [f32; 64] = [0.0; 64]
+}
+
+priv fn zero_state() -> Obj needs { Mac, std.Unsafe } fails { Problem } {
+    let state = tensor([1, 128])?
+    let ptr = tensor_data(state, 128)?
+    for i in 0..128u64 { ptr.write_at(i, 0.0) }
+    state
+}
+
+priv fn reference_detector(folder: Obj) -> ReferenceDetector needs { Mac, std.Unsafe, MacMath } fails { Problem } {
+    let model = voice_model(folder, "Silero")?
+    let h = zero_state()?
+    let c = zero_state()?
+    ReferenceDetector { model: model.keep(), hidden: h.keep(), cell: c.keep() }
+}
+priv fn close_reference(mut d: ReferenceDetector) needs { Mac } {
+    d.model.clear()
+    d.hidden.clear()
+    d.cell.clear()
+    d = ReferenceDetector {}
+}
+
+priv fn reference_probability(mut d: ReferenceDetector, samples: [f32]) -> f32 needs { Mac, std.Unsafe } fails { Problem } {
+    if samples.len() != 512 { fail .Notice("Incomplete speech packet.") }
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let audio = tensor([1, 1, 576])?
+    let dst = tensor_data(audio, 576)?
+    for i in 0..64u64 { dst.write_at(i, d.context[i]) }
+    for i in 0..512u64 { dst.write_at(64 + i, samples[i]) }
+    for i in 0..64u64 { d.context[i] = samples[448 + i] }
+    let inputs = dict()
+    inputs.set("audio", audio)
+    inputs.set("hidden", d.hidden)
+    inputs.set("cell", d.cell)
+    let result = predict(d.model, inputs)?
+    let probability = feature(result, "probability")
+    let h = feature(result, "nextHidden")
+    let c = feature(result, "nextCell")
+    if h.count() != 128 || c.count() != 128 || probability.count() != 1 { fail .Notice(BAD_ACTIVITY) }
+    let p = tensor_data(probability, 1)?.read()
+    if !(0.0 <= p && p <= 1.0) { fail .Notice(BAD_ACTIVITY) }
+    d.hidden.replace(h)
+    d.cell.replace(c)
+    p
+}
+
+priv fn reference_models() -> Obj needs { Mac } fails { Problem } {
+    if cls(c"MLModel").nil() {
+        let framework = cls(c"NSBundle").one(c"bundleWithPath:",ns("/System/Library/Frameworks/CoreML.framework"))
+        if !framework.flag(c"load") { fail .Notice("Core ML is unavailable for comparison.") }
+    }
+    let folder = file_url(".build/Models")
+    let name = (std.text.from_utf8_slice(contents(folder.child("active")).bytes()) ?? "").trim()
+    if name.len() != 64 { fail .Notice("Compile reference models first.") }
+    folder.child(name)
+}

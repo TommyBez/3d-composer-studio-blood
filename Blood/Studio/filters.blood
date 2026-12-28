@@ -1,0 +1,93 @@
+namespace orbita
+
+// A four-lane sum with a defined reduction order for the last bits of
+// the speech stream and printed waveform.
+priv fn sum4(v: simd<f32,4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0]+a[1])+(a[2]+a[3])
+}
+
+priv fn filter_tail(input: [f32], taps: [f32], scalar: bool) -> f32 {
+    let a = std.simd.f32x4.splat(0.0)
+    let b = a
+    let j = 0u64
+    while j+8 <= taps.len() {
+        a = std.simd.f32x4.fma(std.simd.f32x4.load_slice(input,j),std.simd.f32x4.load_slice(taps,j),a)
+        b = std.simd.f32x4.fma(std.simd.f32x4.load_slice(input,j+4),std.simd.f32x4.load_slice(taps,j+4),b)
+        j += 8
+    }
+    let lanes = std.simd.f32x4.to_array(a+b)
+    let y = if scalar { lanes[0]+lanes[1]+lanes[2]+lanes[3] } else { sum4(a+b) }
+    while j < taps.len() { y = input[j].fma(taps[j],y); j += 1 }
+    y
+}
+
+priv fn downsample_3(input: [f32], taps: [f32], mut output: [f32]) {
+    assert taps.len() == 193 && (output.is_empty() || input.len() >= 3*(output.len()-1)+193)
+    let i = 0u64
+    while i+8 <= output.len() {
+        for k in 0..8u64 {
+            let at = (i+k)*3
+            let v = std.simd.f32x4.splat(0.0)
+            let j = 0u64
+            while j < 192 {
+                v = std.simd.f32x4.fma(std.simd.f32x4.load_slice(input,at+j),std.simd.f32x4.load_slice(taps,j),v)
+                j += 4
+            }
+            output[i+k] = input[at+192].fma(taps[192],sum4(v))
+        }
+        i += 8
+    }
+    while i < output.len() {
+        output[i] = filter_tail(input[i*3..],taps,i >= output.len()-output.len()%4)
+        i += 1
+    }
+}
+
+// On Apple Silicon the reference true-peak meter processes groups of 16
+// with three interleaved accumulators. The second quartet has a different
+// traversal. Preserve that order for reproducible mastering gain.
+priv const PEAK_MAIN: [u64;48] = [
+    0,3,6,9,12,15, 17,20,23, 25,28,31, 33,36,39, 41,44,47,
+    1,4,7,10,13, 18,21, 26,29, 34,37, 42,45,
+    2,5,8,11,14, 16,19,22, 24,27,30, 32,35,38, 40,43,46
+]
+priv const PEAK_SECOND: [u64;48] = [
+    0,4,7, 9,13,11, 17,21,19, 25,29,27, 33,37,35, 41,45,43,
+    1,5,3, 10,14, 18,22, 26,30, 34,38, 42,46,
+    2,6, 8,12,15, 16,20,23, 24,28,31, 32,36,39, 40,44,47
+]
+
+@inline
+priv fn peak_lane(input: [f32], at: u64, taps: [f32], order: [u64]) -> simd<f32,4> {
+    let v = std.simd.f32x4.splat(0.0)
+    for i in order {
+        let w = std.simd.f32x4.splat(taps[i])
+        v = std.simd.f32x4.fma(std.simd.f32x4.load_slice(input,at+i),w,v)
+    }
+    v
+}
+
+@inline
+priv fn peak_four(input: [f32], at: u64, taps: [f32], order: [u64;48]) -> simd<f32,4> {
+    let a = peak_lane(input,at,taps,order[..18])
+    let b = peak_lane(input,at,taps,order[18..31])
+    let c = peak_lane(input,at,taps,order[31..])
+    a+(b+c)
+}
+
+priv fn interpolate_peaks(input: [f32], taps: [f32], mut output: [f32]) {
+    assert taps.len() == 48 && input.len() >= output.len()+47
+    let i = 0u64
+    while i+16 <= output.len() {
+        std.simd.f32x4.store_slice(peak_four(input,i,taps,PEAK_MAIN),mut output,i)
+        std.simd.f32x4.store_slice(peak_four(input,i+4,taps,PEAK_SECOND),mut output,i+4)
+        std.simd.f32x4.store_slice(peak_four(input,i+8,taps,PEAK_MAIN),mut output,i+8)
+        std.simd.f32x4.store_slice(peak_four(input,i+12,taps,PEAK_MAIN),mut output,i+12)
+        i += 16
+    }
+    while i < output.len() {
+        output[i] = filter_tail(input[i..],taps,false)
+        i += 1
+    }
+}

@@ -1,0 +1,83 @@
+namespace orbita
+
+@repr(C) @derive(Copy)
+priv struct OutputBuffers {
+    count: u32
+    reserved: u32
+    left_channels: u32
+    left_bytes: u32
+    left: std.ffi.MutPtr<f32>
+    right_channels: u32
+    right_bytes: u32
+    right: std.ffi.MutPtr<f32>
+}
+
+@repr(C) @derive(Copy)
+priv struct AudioStamp {
+    sample_time: f64, host_time: u64, rate_scalar: f64, clock: u64
+    smpte0: u64, smpte1: u64, smpte2: u64, flags: u32, reserved: u32
+}
+
+priv extern service Output {
+    @objc_block("repeatable")
+    fn source(handler: (u64, u64, u32, u64) -> i32) -> objc.ObjcBlock<fn(u64, u64, u32, u64) -> i32>
+    @indirect fn init(fp: u64, obj: Obj, sel: u64, format: Obj, render: objc.ObjcBlock<fn(u64, u64, u32, u64) -> i32>) -> Obj
+    @indirect fn seconds(fp: u64, obj: Obj, sel: u64, ticks: u64) -> f64
+}
+
+priv fn host_seconds(ticks: u64) -> f64 needs { Mac, Output } {
+    let a = cls(c"AVAudioTime")
+    let s = sel(c"secondsForHostTime:")
+    Output.seconds(imp(a, s), a, s, ticks)
+}
+
+priv fn compensation(engine: Obj) -> u64 needs { Mac } {
+    let seconds = engine.get(c"outputNode").double(c"presentationLatency").clamp(0.0, 1.5)
+    audio.latency().to_u64() + (seconds * RATE).round().to_u64()
+}
+
+// No object messages, locks, heap or I/O on the Core Audio thread. Apple
+// supplies two non-interleaved Float32 buffers for the duration of the call.
+priv fn audio_callback(device: u64, stamp: u64, frames: u32, buffers: u64) -> i32
+    needs { audio.Math, audio.Words, audio.Silence, std.Unsafe } {
+    if device == 0 || stamp == 0 || buffers == 0 || std.ffi.Ptr.from_raw<u32>(buffers).read() != 2 { return -50 }
+    let b = std.ffi.Ptr.from_raw<OutputBuffers>(buffers).read()
+    if b.left_channels != 1 || b.right_channels != 1 || b.left.is_null() || b.right.is_null() ||
+        b.left_bytes / 4 < frames || b.right_bytes / 4 < frames { return -50 }
+    let time = std.ffi.Ptr.from_raw<AudioStamp>(stamp).read()
+    let host = if (time.flags & 2) != 0 { time.host_time } else { 0u64 }
+    audio.render_at(std.ffi.MutPtr.from_raw<audio.Device>(device), b.left, b.right, frames, host)
+    0
+}
+
+priv fn playback(player: Player) -> Obj
+    needs { Mac, SoundFile, Output, objc.BlockRuntime, audio.Math, audio.Words, audio.Silence, std.Unsafe } fails { Problem } {
+    let format = sample_format(2)
+    let device = player.device.raw()
+    let render = Output.source() { _, stamp, frames, buffers =>
+        audio_callback(device, stamp, frames, buffers)
+    }
+    defer objc.block_release(move render)
+    source_engine(format,render)?
+}
+
+priv fn source_engine(format: Obj, render: objc.ObjcBlock<fn(u64, u64, u32, u64) -> i32>)
+    -> Obj needs { Mac, SoundFile, Output } fails { Problem } {
+    let a = alloc(c"AVAudioSourceNode")
+    let s = sel(c"initWithFormat:renderBlock:")
+    let source = Output.init(imp(a, s), a, s, format, render).auto()
+    let engine = make(c"AVAudioEngine")
+    if source.nil() || engine.nil() { fail .Notice("Could not create an audio output.") }
+    engine.put(c"attachNode:", source)
+    connect_audio(engine, source, engine.get(c"mainMixerNode"), format)
+    engine
+}
+
+priv fn start_playback(engine: Obj, silent: bool) needs { Mac, SoundFile } fails { Problem } {
+    if engine.flag(c"isRunning") { return }
+    let format = engine.get(c"outputNode").indexed(c"outputFormatForBus:", 0)
+    if uint32(format, c"channelCount") == 0 { fail .Notice("Connect an audio output and press Play.") }
+    set_single(engine.get(c"mainMixerNode"), c"setOutputVolume:", if silent { 0.0f32 } else { 1.0f32 })
+    engine.send(c"prepare")
+    if !start_audio(engine) { fail .Notice("Could not start the audio output.") }
+}

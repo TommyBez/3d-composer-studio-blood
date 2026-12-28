@@ -1,0 +1,142 @@
+namespace orbita
+
+priv struct Project {
+    song: Score
+    media: Obj
+    recovery: Option<bool> = .None
+    imported: bool = false
+}
+
+priv fn read_point(p: Archive, at: u64) -> Point fails { Problem } {
+    let f = property_map(p, at)?
+    let cents = field_int(p, f, "cents")?
+    let pressure = field_int(p, f, "pressure")?
+    if cents < -200 || cents > 200 || pressure < 0 || pressure > 140 { fail .Notice(BAD_FILE) }
+    Point { cents: cents.to_i16(), pressure: pressure.to_i16() }
+}
+
+priv fn read_note(p: Archive, at: u64) -> Note fails { Problem } {
+    let f = property_map(p, at)?
+    let n = Note {
+        id: read_label(p, field_at(f, "id")?, 36)?
+        at: field_num(p, f, "at")?
+        length: field_num(p, f, "length")?
+        pitch: field_int(p, f, "pitch")?
+        velocity: field_int(p, f, "velocity")?
+    }
+    if f.get_cloned_str("expression") is .Some(i) {
+        let path: Vec<Point> = []
+        for point in plist_list(p, i, 64)? { path.push(read_point(p, point)?) }
+        n.expression = .Some(move path)
+    }
+    n
+}
+
+priv fn read_recording(p: Archive, at: u64, media: Obj, mut total: u64) -> Recording
+    needs { Mac } fails { Problem } {
+    let f = property_map(p, at)?
+    let clip = Recording {
+        id: read_label(p, field_at(f, "id")?, 36)?
+        style: field_text(p, f, "style")?
+        bpm: field_num(p, f, "sourceBPM")?
+        start: field_num(p, f, "start")?
+    }
+    if !is_uuid(clip.id) { fail .Notice(BAD_CLIP) }
+    if f.get_cloned_str("trimDB") is .Some(i) { clip.trim = .Some(plist_real(p, i)?) }
+    for i in plist_list(p, field_at(f, "peaks")?, 2048)? { clip.peaks.push(plist_real(p, i)?.to_f32()) }
+    let raw = body(p, field_at(f, "source")?, 0x40, 115200000, 1)?
+    total += raw.count
+    if total > FILE_LIMIT || raw.count < 4 || raw.count % 4 != 0 { fail .Notice(BAD_CLIP) }
+    for i in 0..raw.count / 4 {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(p.bytes, raw.at + i * 4))
+        if !(sample.abs() <= 16.0) { fail .Notice("The audio recording contains invalid samples.") }
+    }
+    let data = data_ref(p.bytes[raw.at..raw.at + raw.count])
+    let previous = media.item(clip.id)
+    if !previous.nil() && !previous.query(c"isEqualToData:", data) { fail .Notice(BAD_CLIP) }
+    media.set(clip.id, data)
+    clip
+}
+
+priv fn read_track(p: Archive, at: u64, media: Obj, mut count: u64, mut pcm_bytes: u64)
+    -> Track needs { Mac } fails { Problem } {
+    let f = property_map(p, at)?
+    let t = Track {
+        id: field_text(p, f, "id")?
+        name: field_text(p, f, "name")?
+        sound: field_text(p, f, "sound")?
+        color: field_int(p, f, "color")?
+        samples: field_bool(p, f, "samples")?
+        mute: field_bool(p, f, "mute")?
+        solo: field_bool(p, f, "solo")?
+        level: field_num(p, f, "level")?
+        pan: field_num(p, f, "pan")?
+        tone: field_num(p, f, "tone")?
+        reverb: field_num(p, f, "reverb")?
+        delay: field_num(p, f, "delay")?
+        attack: field_num(p, f, "attack")?
+        release: field_num(p, f, "release")?
+        touch: field_num(p, f, "touch")?
+        motion: field_num(p, f, "motion")?
+        rotary: field_num(p, f, "rotary")?
+        phaser: field_num(p, f, "phaser")?
+        low: field_num(p, f, "low")?
+        high: field_num(p, f, "high")?
+        width: field_num(p, f, "width")?
+        drive: field_num(p, f, "drive")?
+    }
+    let notes = plist_list(p, field_at(f, "notes")?, PART_LIMIT)?
+    count += notes.len()
+    if count > NOTE_LIMIT { fail .Notice(BAD_FILE) }
+    t.notes.reserve(notes.len())
+    for i in notes { t.notes.push(read_note(p, i)?) }
+    if f.get_cloned_str("take") is .Some(i) {
+        if !notes.is_empty() { fail .Notice(BAD_CLIP) }
+        t.take = .Some(read_recording(p, i, media, mut pcm_bytes)?)
+    }
+    t
+}
+
+priv fn decode_project(move bytes: Vec<u8>, title: str, catalog: [Instrument]) -> Project
+    needs { Mac } fails { Problem } {
+    if bytes.len() > FILE_LIMIT { fail .Notice("This project is too large to open safely.") }
+    let media = dict()
+    if bytes.len() >= 4 && std.bytes.load_u32_be(bytes, 0) == 0x4d546864 {
+        if bytes.len() > 64000000 { fail .Notice("Choose a MIDI file up to 64 MB.") }
+        let song = match try midi_score(bytes, limit_text(title, 80), catalog) {
+            .Ok(result) => result.clone()
+            .Err(error) => fail .Notice(explain_midi(error))
+        }
+        identify(mut song)
+        validate(song, catalog)?
+        return Project { song: move song, media, imported: true }
+    }
+    let p = binary_plist(move bytes)?
+    let root = property_map(p, object_index(p, p.root)?)?
+    if field_text(p, root, "format")? != PROJECT_FORMAT || field_int(p, root, "version")? != 1 {
+        fail .Notice("This project was created with an incompatible version of Orbita.")
+    }
+    let f = property_map(p, field_at(root, "session")?)?
+    let m = property_map(p, field_at(f, "meter")?)?
+    let song = Score {
+        title: field_text(p, f, "title")?
+        meter: Meter { numerator: field_int(p, m, "numerator")?, denominator: field_int(p, m, "denominator")? }
+        bpm: field_num(p, f, "bpm")?
+        chords: []
+        swing: field_num(p, f, "swing")?
+        swing_grid: field_int(p, f, "swingGrid")?
+        humanize: field_num(p, f, "humanize")?
+        duck: field_num(p, f, "duck")?
+        master: field_num(p, f, "master")?
+    }
+    for i in plist_list(p, field_at(f, "chords")?, BAR_LIMIT)? { song.chords.push(read_label(p, i, 1024)?) }
+    let notes = 0u64
+    let size = 0u64
+    for i in plist_list(p, field_at(f, "tracks")?, TRACK_LIMIT)? {
+        song.tracks.push(read_track(p, i, media, mut notes, mut size)?)
+    }
+    validate(song, catalog)?
+    let project = Project { song: move song, media }
+    if root.get_cloned_str("recoveryModified") is .Some(i) { project.recovery = .Some(plist_bool(p, i)?) }
+    project
+}

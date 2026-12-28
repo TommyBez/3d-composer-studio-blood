@@ -1,0 +1,47 @@
+namespace lighting
+
+pub struct Texture {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<Pixel>
+}
+
+priv fn dimensions(tex: Texture) -> simd<f32, 2> { v2(real(tex.width),real(tex.height)) }
+
+priv fn texel(tex: Texture, col: u64, row: u64) -> Pixel {
+    let i = std.num.min(col,tex.width.to_u64()-1)
+    let j = std.num.min(row,tex.height.to_u64()-1)
+    tex.data[j*tex.width.to_u64()+i]
+}
+
+priv fn blend(left: Pixel, right: Pixel, t: f32) -> Pixel {
+    rgba(mix3(rgb(left),rgb(right),t),mix(opacity(left),opacity(right),t))
+}
+
+// Normalised coordinates at texel centres, linear interpolation and
+// edge clamping. The device uses its hardware sampler for this operation.
+pub fn sample(tex: Texture, uv: simd<f32, 2>) -> Pixel {
+    assert tex.width != 0 && tex.height != 0
+    let p = uv*dimensions(tex)-0.5
+    let col = x(p).clamp(0.0,real(tex.width-1))
+    let row = y(p).clamp(0.0,real(tex.height-1))
+    let i = col.floor().to_u64()
+    let j = row.floor().to_u64()
+    let top = blend(texel(tex,i,j),texel(tex,i+1,j),fract(col))
+    let bottom = blend(texel(tex,i,j+1),texel(tex,i+1,j+1),fract(col))
+    blend(top,bottom,fract(row))
+}
+
+priv fn half_rgb(p: Pixel) -> simd<f16, 4> { p.rgb }
+priv fn alpha(p: Pixel) -> f16 { p.alpha }
+priv fn limit(c: simd<f16, 4>, lo: f16, hi: f16) -> simd<f16, 4> {
+    std.simd.f16x4.clamp(c,lo,hi)
+}
+priv fn peak(c: simd<f16, 4>) -> f16 {
+    let channels = std.simd.f16x4.to_array(c)
+    h(max(channels[0].to_f32(),max(channels[1].to_f32(),channels[2].to_f32())))
+}
+priv fn ramp(lo: f16, hi: f16, value: f16) -> f16 {
+    let t = h(saturate(((value-lo)/(hi-lo)).to_f32()))
+    t*t*(h(3.0)-h(2.0)*t)
+}

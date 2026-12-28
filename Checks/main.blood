@@ -1,0 +1,56 @@
+namespace checks
+
+// This entry point belongs only to the build. The studio never starts
+// subprocesses, opens the build tree or reads benchmark data.
+priv enum Issue { Message(str) }
+priv bundle Audit = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+
+priv fn require(condition: bool, why: str) fails { Issue } {
+    if !condition { fail .Message(why.clone()) }
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Issue } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { fail .Message("Cannot read $path.") }
+    move data
+}
+
+priv fn source(path: str) -> str needs { std.sys.Fs } fails { Issue } {
+    std.text.from_utf8_slice(read(path)?) ?? fail .Message("Cannot decode $path.")
+}
+
+priv fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Issue } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = 180000000000
+    let .Ok(output) = try std.sys.Process.run_status(cmd) else { fail .Message("Could not run $program.") }
+    if !(output.status is .Code { code: 0 }) { fail .Message("$program returned a nonzero exit status.") }
+    move output
+}
+
+priv fn check() needs { Audit } fails { Issue } {
+    let args = std.os.args()
+    if args.len() == 1 {
+        match args[0] {
+            "app" => package_app()?
+            "models" => prepare_models()?
+            "runtime" => prepare_runtime()?
+            "phrase" => synthetic_voice(".build/ai-command.aiff")?
+            "windows" => check_windows(false)?
+            "launch" => check_release()?
+            "replay" => verify_replay()?
+            "measurements" => verify_measurements()?
+            "examples" => verify_examples()?
+            "ai-check" => check_windows(true)?
+            _ => fail .Message("Unknown build target.")
+        }
+        return
+    }
+    if args.len() == 2 && args[0] == "bundle" { verify_bundle(args[1])?; return }
+    if args.len() == 3 && args[0] == "movies" { compare_movies(args[1],args[2])?; return }
+    fail .Message("Specify a build target, bundle <app> or movies <reference> <current>.")
+}
+
+pub fn main() -> u8 needs { Audit } {
+    if (try check()) is .Err(.Message(why)) { std.sys.Stdio.eprintln(why); return 1 }
+    0
+}

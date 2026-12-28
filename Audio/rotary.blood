@@ -1,0 +1,51 @@
+namespace audio
+
+// Both microphones follow one moving horn and one drum. A chord drives the
+// same off-centre valve, giving the whole organ a single spinning image.
+@derive(Copy)
+pub struct Rotary {
+    enabled: bool = false, rate: f32
+    path: [f32; 200] = [0.0; 200], size: u64, cursor: u64 = 0
+    split: Filter
+    horn: f32 = 0.0, drum: f32 = 0.0
+    fast: f32 = 0.0, speed: f32 = 0.0, depth: f32 = 0.0
+}
+
+pub fn Rotary.new(rate: f32) -> Rotary needs { Math } {
+    Rotary { rate, split: Filter.new(800.0, 0.6, rate), size: (rate * 0.002).min(196.0).to_u64() + 4 }
+}
+
+pub fn Rotary.select(mut cabinet: Rotary, n: Note) {
+    cabinet.enabled = n.sound is .Gospel
+    cabinet.fast = 0.72 + 5.9 * ease((n.motion - 0.3) * 5.0)
+    cabinet.depth = 0.35 + 0.65 * n.motion
+    if cabinet.speed == 0.0 { cabinet.speed = cabinet.fast }
+}
+
+priv fn Rotary.ear(c: Rotary, side: f32, low: f32) -> f32 {
+    let near = sine(c.horn + side)
+    let delay = c.rate * 0.00095 * (1.0 - 0.6 * c.depth * near)
+    let whole = delay.to_u64()
+    let part = delay - whole.to_f32()
+    let at = c.cursor + c.size - whole
+    let current = c.path[at % c.size]
+    let treble = current + part * (c.path[(at - 1) % c.size] - current)
+    let bass = low * (1.0 + 0.22 * c.depth * sine(c.drum - side))
+    (bass + treble * (1.0 + 0.42 * c.depth * near)) / 9.0
+}
+
+pub fn Rotary.render(mut c: Rotary, mut left: [f32], mut right: [f32]) {
+    if !c.enabled { return }
+    let inertia = 1.0 / (0.7 * c.rate)
+    let rest = saturate(0.25)
+    for i in 0..left.len() {
+        c.speed += (c.fast - c.speed) * inertia
+        let _ = step(mut c.horn, c.speed / c.rate)
+        let _ = step(mut c.drum, 0.84 * c.speed / c.rate)
+        let (low, band, high) = c.split.tick(saturate(left[i] * 9.0 + 0.25) - rest)
+        c.path[c.cursor] = high + band
+        left[i] = c.ear(0.0, low)
+        right[i] = c.ear(0.31, low)
+        c.cursor = (c.cursor + 1) % c.size
+    }
+}

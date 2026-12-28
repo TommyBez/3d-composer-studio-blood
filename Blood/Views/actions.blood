@@ -1,0 +1,140 @@
+namespace orbita
+
+priv fn inspect(mut b: Book, id: str) {
+    if !id.is_empty() { select_track(mut b,id) }
+    b.workspace.master = id.is_empty()
+    b.workspace.inspector = true
+}
+
+priv fn workspace_action(mut b: Book, action: str, id: str, twice: bool) {
+    match action {
+        "tracks" => b.workspace.tracks = !b.workspace.tracks
+        "selectTrack" => if twice { inspect(mut b,id) } else { select_track(mut b,id) }
+        "inspectTrack" => inspect(mut b,id)
+        "inspectMaster" => inspect(mut b,"")
+        "closeInspector" => b.workspace.inspector = false
+        "inspector" | "toggleControls" => {
+            if b.workspace.inspector && (action == "inspector" || !b.workspace.master) { b.workspace.inspector = false }
+            else { inspect(mut b,id) }
+        }
+        "arrangement" | "mixer" => reveal(mut b.workspace,action)
+        "piano" | "editNotes" => open_editor(mut b,id)
+        "editor" => {
+            b.workspace.editor = !b.workspace.editor
+            if !b.workspace.editor { b.workspace.hide_stage = false }
+        }
+        "expand" => { b.workspace.editor = true; b.workspace.hide_stage = !b.workspace.hide_stage }
+        "immersive" => b.workspace.immersive = !b.workspace.immersive
+        "collapse" => collapse(mut b.workspace)
+        "pen" => {
+            b.workspace.pen = !b.workspace.pen
+            if !b.workspace.editor || b.workspace.tab != "piano" || b.workspace.immersive {
+                open_editor(mut b,id)
+            }
+        }
+        "snap" => b.workspace.snap = !b.workspace.snap
+        _ => {}
+    }
+}
+
+priv fn reset_or_cancel(mut st: Studio) needs { StudioServices, std.Unsafe } {
+    if listening(st) || ai_busy(st) || st.ai.hands_free { cancel_requests(mut st) }
+    else if st.book.workspace.immersive { st.book.workspace.immersive = false }
+    else if !st.book.selection.is_empty() { st.book.selection.clear() }
+    else { collapse(mut st.book.workspace) }
+}
+
+priv fn change_meter(mut b: Book, item: Target, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let next = b.song.clone()
+    if item.action == "swingGrid" {
+        next.swing_grid = if item.index == 0 { 8 } else { 16 }
+        commit_change(mut b,move next,"swing grid","",catalog)?
+    } else {
+        let .Ok(m) = (try meter(item.id)) else { return }
+        set_meter(mut next,m)
+        commit_change(mut b,move next,"time signature","",catalog)?
+    }
+}
+
+priv fn handle_action(mut ui: Interface, mut st: Studio, item: Target, twice: bool, option: bool)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let action = item.action
+    if action.is_empty() || action == "noop" { return }
+    if typing(ui) && edit_text(ui,action) { sync_text(mut ui,mut st); return }
+    if !ui.panel.kind.is_empty() {
+        panel_action(mut ui,mut st,item,twice)?
+        return
+    }
+    if typing(ui) && action == "escape" { end_field(mut ui,mut st,false)?; return }
+    end_field(mut ui,mut st,true)?
+    let id = if item.id.is_empty() { st.book.selected.clone() } else { item.id.clone() }
+    match action {
+        "project" | "trackMenu" | "meter" | "gridSize" | "noteLength" | "vocalEffect" | "extract" => popup(ui,st,item)
+        "new" | "open" | "save" | "saveAs" | "import" | "saveTake" => project_action(mut st,item)?
+        "guide" | "harmony" | "library" | "instrument" | "settings" | "tempo" | "rename" | "export" |
+        "expression" | "stageOptions" | "voiceOptions" => open_panel(mut ui,mut st,action,item)?
+        "add" => open_panel(mut ui,mut st,"instrument",Target {})?
+        "trackName" => mount_field(mut ui,st,item)
+        "composer" => focus_composer(mut ui,mut st)?
+        "submit" => {
+            let text = st.ai.prompt.clone()
+            send_prompt(mut st,text)?
+        }
+        "voice" | "handsFree" => request_input(mut st,"command",action == "handsFree")?
+        "finishRecording" => end_recording(mut st,false)
+        "cancelCommand" => cancel_requests(mut st)
+        "record" => {
+            if listening(st) { end_recording(mut st,true) }
+            else if st.book.record_midi { player_action(mut st,"arm")? }
+            else { open_panel(mut ui,mut st,"record",item)? }
+        }
+        "dismissNotice" => { st.banner = Banner {}; st.refresh += 1 }
+        "cancelExport" => cancel_job(st.jobs.export_task)
+        "extractPart" => {
+            let modes = ["melody","bass","rhythm"]
+            if item.index < modes.len() { extract_notes(mut st,id,modes[item.index]) }
+        }
+        "play" | "toggle" | "pause" | "stop" | "rewind" | "loop" | "click" | "arm" | "tap" | "undo" | "redo" =>
+            player_action(mut st,action)?
+        "setMeter" | "swingGrid" => change_meter(mut st.book,item,st.library.catalog.items)?
+        "duplicateTrack" => duplicate_track(mut st.book,id,st.library.catalog.items)?
+        "deleteTrack" => remove_track(mut st.book,id,st.library.catalog.items)?
+        "mute" | "solo" => toggle_channel(mut st.book,id,action == "mute",option,st.library.catalog.items)?
+        "trackUp" | "trackDown" | "tint" | "setEffect" | "clipGain" | "clipStart" =>
+            change_channel(mut st.book,id,action,"",item.index,st.library.catalog.items)?
+        "zoomIn" | "zoomOut" => {
+            let current = st.book.workspace.zoom
+            let level = if action == "zoomIn" { current*1.5 } else { current/1.5 }
+            zoom_grid(mut ui,mut st.book,level)
+        }
+        "setGrid" => if item.index < GRID_STEPS.len() { st.book.workspace.quantize = GRID_STEPS[item.index] }
+        "setLength" => if item.index < LENGTH_STEPS.len() { st.book.workspace.length = LENGTH_STEPS[item.index] }
+        "copy" | "cut" | "selectAll" | "paste" | "duplicateNotes" | "deleteNotes" | "quantize" =>
+            note_action(mut st.book,action,st.library.catalog.items)?
+        "projection" => projection_window(mut ui,st)?
+        "escape" => reset_or_cancel(mut st)
+        _ => workspace_action(mut st.book,action,id,twice)
+    }
+    invalidate_all(mut ui)
+    ui.frame_due = true
+}
+
+priv fn action_error(mut ui: Interface, mut st: Studio, error: Problem) needs { Mac } {
+    let text = explanation(error)
+    if ui.panel.kind == "settings" || ui.panel.kind == "harmony" || ui.panel.kind == "tempo" || ui.panel.kind == "rename" {
+        ui.panel.message = text.clone()
+        invalidate(mut ui,TILE_PANEL)
+    } else {
+        dismiss(mut ui)
+        show(mut st,text,true)
+    }
+}
+
+priv fn activate(mut ui: Interface, mut st: Studio, item: Target, twice: bool, option: bool) needs { Desktop, std.Unsafe } {
+    if (try handle_action(mut ui,mut st,item,twice,option)) is .Err(err) { action_error(mut ui,mut st,err) }
+}
+
+priv fn run_command(mut ui: Interface, mut st: Studio, action: str) needs { Desktop, std.Unsafe } {
+    activate(mut ui,mut st,Target { action: action.clone() },false,false)
+}
+

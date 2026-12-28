@@ -1,0 +1,33 @@
+namespace checks
+
+test "Lowering keeps grouped arithmetic, float literals and texture slots" {
+    let source = r#"
+pub fn shade(screen: Plane, u: Camera, image: Texture, light: Texture) -> Pixel {
+    let sample_color = rgb(sample(image,screen.uv))
+    let scale = 1.0f32/(2.0+abs(u.timing.w))
+    return rgba(sample_color*scale+rgb(sample(light,screen.uv)),1.0)
+}
+"#
+    let code = DeviceCode {}
+    let s = scan_shader("fixture",source)?
+    shader_function(mut code,mut s)?
+    assert code.output.contains("fragment half4 shade(Plane screen [[stage_in]], constant Camera& u [[buffer(0)]]")
+    assert code.output.contains("image [[texture(0)]]")
+    assert code.output.contains("light [[texture(1)]]")
+    assert code.output.contains("image.sample(linearSample")
+    assert code.output.contains("1.0f /(2.0 + abs(u . timing . w))")
+    assert s.at == s.tokens.len()
+}
+
+test "Shader varying fields follow declaration order and invalid types fail the build" {
+    let code = DeviceCode {}
+    let t = scan_shader("varying","pub struct Plane { pub clip: V4, pub uv: simd<f32, 2> }")?
+    structures(mut code,mut t)?
+    assert code.output.contains("float4 clip [[position]];")
+    let s = scan_shader("vertex","pub fn screen_vertex(index: u32) -> Plane {\nreturn Plane { uv, clip }\n}")?
+    shader_function(mut code,mut s)?
+    assert code.output.contains("return Plane { clip, uv };")
+    let invalid = scan_shader("invalid","pub fn unsupported(index: u64) -> Pixel {\n}")?
+    assert (try shader_function(mut code,mut invalid)).is_err()
+    assert (try scan_shader("invalid","let one = (0.0")).is_err()
+}

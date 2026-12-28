@@ -1,0 +1,44 @@
+namespace orbita
+
+test "responses ignore reasoning and costs, join text in order and reject truncated edits" {
+    let source = r#"{"type":"message","content":[{"type":"thinking","text":"ignored"},{"type":"text","text":"{\"edits\":["},{"type":"text","text":"\"bpm 111\"]}"}],"stop_reason":"end_turn","usage":{"output_tokens":19}}"#
+    let text = response_text(source) ?? "missing"
+    let changes = answer_lines(text) ?? []
+    assert changes.len() == 1 && changes[0] == "bpm 111"
+    assert (try response_text(source.replace("end_turn", "max_tokens"))) is .Err(_)
+    assert (try response_text("{}")) is .Err(_)
+    assert (try answer_lines("{}")) is .Err(_)
+    assert (try answer_lines(r#"{"edits":["bpm 204", null]}"#)) is .Err(_)
+    assert (try answer_lines(r#"{"edits":["bpm 204"]} []"#)) is .Err(_)
+}
+
+test "voice stream supports both delta dialects and a final correction" {
+    let failed = Transcript { text: "error", finished: false, updated: false }
+    let a = receive_speech("", r#"{"type":"text-delta","delta":"  Portalo "}"#) ?? failed
+    let b = receive_speech(a.text, r#"{"type":"transcript.text.delta","text":"a 120 "}"#) ?? failed
+    let c = receive_speech(b.text, r#"{"type":"response-metadata","id":9}"#) ?? failed
+    let d = receive_speech(c.text, r#"{"type":"finish"}"#) ?? failed
+    let e = receive_speech(c.text, r#"{"type":"finish","text":" A 132 invece. "}"#) ?? failed
+    assert a.updated && b.updated && !b.finished && !c.updated && !c.finished
+    assert d.finished && d.text == "Portalo a 120"
+    assert e.finished && e.text == "A 132 invece."
+    assert (try receive_speech(c.text, r#"{"type":"error","message":"secret"}"#)) is .Err(_)
+}
+
+test "catalog in composer instructions preserves family and instrument order" {
+    let patches = [
+        Instrument { id: "x", name: "One", family: "Plucked", gm: 2, range: .Some([42, 84]), hits: .None },
+        Instrument { id: "kit", name: "Kit", family: "Drums", gm: 5, range: .None, hits: .Some([38, 42]) },
+        Instrument { id: "y", name: "Two", family: "Plucked", gm: 8, range: .None, hits: .None }
+    ]
+    assert composer_rules("Available:\n{{catalog}}\n", patches) == "Available:\nPlucked: x(42-84) y\nDrums: kit(38,42)\n"
+}
+
+test "gateway credential parsing and response limits" {
+    assert key_in_file("OTHER=1\r\n AI_GATEWAY_API_KEY = 'test-x=a' \r\n") == .Some("test-x=a")
+    assert key_in_file("AI_GATEWAY_API_KEY = \n").is_none()
+    assert clean_key("a\nb").is_none() && clean_key("a,b").is_none()
+    assert (try check_gateway(200, 3200)) is .Ok(_)
+    assert (try check_gateway(200, 4000000)) is .Err(_)
+    for code in [302i64, 401, 402, 403, 429, 500] { assert (try check_gateway(code, 1)) is .Err(_) }
+}

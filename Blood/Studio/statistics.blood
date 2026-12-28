@@ -1,0 +1,102 @@
+namespace orbita
+
+// Preserve the reduction order of the Apple Silicon desktop for vocal gain
+// and pitch detection. Combining sums in a different order here changes the
+// last bits of all normalized samples in a take.
+priv fn sum_squares(input: [f32]) -> f32 {
+    let q = [std.simd.f32x4.splat(0.0); 8]
+    let i = 0u64
+    let n = input.len()
+    let width = if n >= 32 { 32u64 } else if n >= 16 { 16u64 } else { 8u64 }
+    while i + width <= n {
+        let merge = width == 32 && i + 64 > n
+        for j in 0..width / 4 {
+            let v = std.simd.f32x4.load_slice(input, i + 4*j)
+            if merge && j >= 4 {
+                q[j-4] = std.simd.f32x4.fma(v, v, q[j-4] + q[j])
+            } else {
+                q[j] = std.simd.f32x4.fma(v, v, q[j])
+            }
+        }
+        i += width
+    }
+    let sum = (q[0] + q[2]) + (q[1] + q[3])
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(input, i)
+        sum = std.simd.f32x4.fma(v, v, sum)
+        i += 4
+    }
+    let lanes = std.simd.f32x4.to_array(sum)
+    if i + 2 <= n {
+        lanes[0] = input[i].fma(input[i], lanes[0])
+        lanes[1] = input[i+1].fma(input[i+1], lanes[1])
+        i += 2
+    }
+    if i < n { lanes[0] = input[i].fma(input[i], lanes[0]) }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+priv fn root_mean_square(input: [f32]) -> f32 {
+    if input.is_empty() { return 0.0 }
+    (sum_squares(input) / input.len().to_f32()).sqrt()
+}
+
+priv fn max_magnitude(input: [f32]) -> f32 {
+    let highest = std.simd.f32x4.splat(0.0)
+    let i = 0u64
+    while i + 4 <= input.len() {
+        let values = std.simd.f32x4.load_slice(input, i)
+        highest = std.simd.f32x4.max(highest, std.simd.f32x4.abs(values))
+        i += 4
+    }
+    let peak = std.simd.f32x4.reduce_max(highest)
+    while i < input.len() {
+        peak = peak.max(input[i].abs())
+        i += 1
+    }
+    peak
+}
+
+@inline
+priv fn add_product4(a: [f32], b: [f32], i: u64, acc: simd<f32,4>) -> simd<f32,4> {
+    std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i), acc)
+}
+
+// Cross correlation at the period estimated by the pitch tracker. Partial
+// windows at either end of a recording can have any number of samples.
+priv fn inner_product(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    if a.len() < 4 {
+        let value = 0.0f32
+        for i in 0..a.len() { value = a[i].fma(b[i], value) }
+        return value
+    }
+    let q = [std.simd.f32x4.splat(0.0); 8]
+    let i = 0u64
+    while i + 32 <= a.len() {
+        for j in 0..8u64 { q[j] = add_product4(a, b, i + 4*j, q[j]) }
+        i += 32
+    }
+    let first = (q[2] + q[3]) + (q[4] + q[5])
+    let second = (q[0] + q[1]) + (q[6] + q[7])
+    while i + 8 <= a.len() {
+        first = add_product4(a, b, i, first)
+        second = add_product4(a, b, i + 4, second)
+        i += 8
+    }
+    let sum = first + second
+    if i + 4 <= a.len() {
+        sum = add_product4(a, b, i, sum)
+        i += 4
+    }
+    let lanes = std.simd.f32x4.to_array(sum)
+    let x = lanes[0] + lanes[1]
+    let y = lanes[2] + lanes[3]
+    if i + 2 <= a.len() {
+        x = a[i].fma(b[i], x)
+        y = a[i+1].fma(b[i+1], y)
+        i += 2
+    }
+    if i < a.len() { a[i].fma(b[i], x+y) } else { x+y }
+}
+

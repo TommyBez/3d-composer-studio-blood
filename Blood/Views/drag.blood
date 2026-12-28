@@ -1,0 +1,133 @@
+namespace orbita
+
+priv fn zoom_grid(mut ui: Interface, mut b: Book, level: f64) {
+    let next = level.clamp(1.0,16.0)
+    if next == b.workspace.zoom { return }
+    // Preserve the beat at the left edge, then center the new grid on
+    // the notes of the selected part (or the top arrangement row).
+    ui.scroll.horizontal *= next/b.workspace.zoom
+    if b.workspace.tab == "piano" { ui.scroll.piano = -1.0 }
+    else { ui.scroll.arrangement = 0.0 }
+    b.workspace.zoom = next
+    invalidate(mut ui,TILE_LOWER)
+}
+
+priv fn ride(mut ui: Interface, mut st: Studio, item: Target, v: f64) needs { Mac, MacMath } fails { Problem } {
+    let value = v.clamp(item.low,item.high)
+    if item.action == "scrollbar" { set_scroll(mut ui,item,value); return }
+    match item.key {
+        "zoom" => zoom_grid(mut ui,mut st.book,MacMath.pow(2.0,value))
+        "velocity" => transform_notes(mut st.book,"velocity",value.round().to_i32(),0,false,"velocity",st.library.catalog.items)?
+        "magnification" => ui.lens.zoom = value.to_f32()
+        "bloom" => ui.lens.glow = value.to_f32()
+        "motionSpeed" => ui.lens.motion = value.to_f32()
+        "correction" => {
+            st.correction = value.round()
+            if !st.testing { settings().put2(c"setObject:forKey:",decimal(st.correction),ns("inputCorrection")) }
+        }
+        "target" => ui.panel.options.target = .Some(value.round())
+        _ => mix_value(mut st.book,item.id,item.key,value,st.library.catalog.items)?
+    }
+    if !ui.panel.kind.is_empty() { invalidate(mut ui,TILE_PANEL); ui.frame_due = true }
+}
+
+priv fn start_fader(mut ui: Interface, mut st: Studio, t: Target, click: Click) needs { Mac, MacMath } fails { Problem } {
+    if click.option || click.twice { ride(mut ui,mut st,t,t.reset)?; return }
+    ui.drag = start_drag(t.clone(),click)
+    ride(mut ui,mut st,t,rail_value(t,click.point,click.point,click.shift))?
+}
+
+priv fn touch_stage(mut ui: Interface, mut st: Studio, click: Click, projection: bool) needs { MacMath } {
+    if click.right { ui.lens = Lens {}; ui.frame_due = true; return }
+    let note = if projection { stage_hit(ui.projection,click.point) } else { stage_hit(ui.main,click.point) }
+    if click.twice {
+        if note is .Some(target) && !st.book.workspace.immersive && !projection { open_editor(mut st.book,target.id) }
+        else { st.book.workspace.immersive = !st.book.workspace.immersive }
+        invalidate_all(mut ui)
+        return
+    }
+    let id = if note is .Some(target) { target.id.clone() } else { "" }
+    let bounds = if projection { ui.projection.bounds } else { ui.layout.stage }
+    ui.drag = start_drag(Target { action: "stage", id: move id, box: bounds },click)
+    ui.drag.lens = ui.lens
+}
+
+priv fn move_stage(mut ui: Interface, p: XY) needs { Mac, MacMath } {
+    let b = ui.drag.target.box
+    let a = ui.drag.start
+    let dx = p.x-a.x
+    let dy = p.y-a.y
+    if !b.valid() || (!ui.drag.moved && dx*dx+dy*dy < 9.0) { return }
+    if !ui.drag.moved {
+        cls(c"NSCursor").get(c"closedHandCursor").send(c"set")
+        ui.hover = .None
+        invalidate(mut ui,TILE_SKY)
+        ui.drag.moved = true
+    }
+    let initial = ui.drag.lens
+    if ui.drag.alt {
+        ui.lens.x = (initial.x+(2.0*dx/b.w).to_f32()).clamp(-0.75,0.75)
+        ui.lens.y = (initial.y-(2.0*dy/b.h).to_f32()).clamp(-0.75,0.75)
+    } else {
+        let start = MacMath.atan2(b.cy()-a.y,a.x-b.cx())
+        let end = MacMath.atan2(b.cy()-p.y,p.x-b.cx())
+        ui.lens.roll = initial.roll+(end-start).to_f32()
+    }
+    ui.frame_due = true
+}
+
+priv fn stage_selected(mut st: Studio, item: Target, option: bool) needs { Mac } {
+    let .Some(i) = track_index(st.book.song,item.id) else { return }
+    select_track(mut st.book,item.id)
+    if option { st.book.workspace.inspector = true }
+    else if !st.book.workspace.tracks && !st.book.workspace.immersive {
+        let name = st.book.song.tracks[i].name.clone()
+        show(mut st,name,false)
+    }
+}
+
+priv fn curve_position(box: Box, p: XY, pressure: bool) -> XY {
+    let x = ((p.x-box.x)/box.w).clamp(0.0,1.0)
+    let y = ((box.bottom()-p.y)/box.h).clamp(0.0,1.0)
+    xy(x,if pressure { y*140.0 } else { y*400.0-200.0 })
+}
+
+priv fn draw_curve(mut ui: Interface, p: XY) {
+    let b = ui.drag.target.box
+    if !b.valid() { return }
+    let pressure = ui.panel.pressure
+    let first = curve_position(b,ui.drag.point,pressure)
+    let last = curve_position(b,p,pressure)
+    draw(mut ui.panel.points.view_of_mut(),pressure,first.x,first.y,last.x,last.y)
+    ui.drag.point = p
+    invalidate(mut ui,TILE_PANEL)
+}
+
+priv fn motion(mut ui: Interface, mut st: Studio, click: Click) needs { StudioServices, std.Unsafe } fails { Problem } {
+    let p = click.point
+    let target = ui.drag.target.clone()
+    let x = p.x-ui.drag.start.x
+    let y = p.y-ui.drag.start.y
+    match target.action {
+        "stage" => move_stage(mut ui,p)
+        "scrollbar" => scroll_drag(mut ui,target,p)
+        "fader" | "panelFader" => {
+            let v = rail_value(target,ui.drag.start,p,click.shift)
+            ride(mut ui,mut st,target,v)?
+        }
+        "resizeEditor" => {
+            st.book.workspace.height = (target.value-y).clamp(195.0,(ui.main.height*0.62).max(205.0))
+            invalidate_all(mut ui)
+        }
+        "notes" | "marquee" | "seek" => move_grid(mut ui,mut st,click)?
+        "tempo" => {
+            if x*x+y*y >= 9.0 || ui.drag.moved {
+                ui.drag.moved = true
+                let v = (target.value+(x-y)/3.0).round().clamp(30.0,260.0)
+                mix_value(mut st.book,"","bpm",v,st.library.catalog.items)?
+            }
+        }
+        "curve" => draw_curve(mut ui,p)
+        _ => {}
+    }
+}

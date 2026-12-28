@@ -1,0 +1,24 @@
+namespace orbita
+
+// The renderer and sound engine use Darwin's single- and double-precision
+// functions. Even a one-ulp difference can change bevel coverage or a sample.
+@repr(C) @derive(Copy)
+priv struct Direction { sine: f32, cosine: f32 }
+
+priv extern service MacMath {
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+    fn log(x: f64) -> f64 = "log"
+    fn exp(x: f64) -> f64 = "exp"
+    fn sinf(x: f32) -> f32 = "sinf"
+    // Darwin math.h returns __float2 in sine, cosine order for __sincosf.
+    fn direction(x: f32) -> Direction = "__sincosf_stret"
+    fn expf(x: f32) -> f32 = "expf"
+    fn logf(x: f32) -> f32 = "logf"
+    fn powf(x: f32, y: f32) -> f32 = "powf"
+    fn log10f(x: f32) -> f32 = "log10f"
+    fn log2(value: f64) -> f64 = "log2"
+    fn log10(value: f64) -> f64 = "log10"
+    fn pow(base: f64, exponent: f64) -> f64 = "pow"
+}

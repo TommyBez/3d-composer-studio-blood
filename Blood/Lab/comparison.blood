@@ -1,0 +1,132 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct Alternative {
+    turn: u64
+    model: str
+    changes: Vec<str>
+    failure: Option<str> = .None
+}
+
+priv fn rehearsal_mode(turn: u64) -> str {
+    match turn { 4 => "rhythm", 7 => "melody", 9 => "vocal", _ => "" }
+}
+
+priv fn bar_checks(t: Track, chords: bool) -> bool {
+    let tones: Vec<Vec<i64>> = if chords { [[2,5,9,0],[2,5,9,0],[5,9,0,4],[7,11,2]] } else { [[2],[2],[5],[7]] }
+    for i in 0..4u64 {
+        let stack = false
+        let pcs = Set.new<i64>()
+        let times = Map.new<u64,u64>()
+        for n in t.notes {
+            if (n.at/4.0).to_u64() != i { continue }
+            let _ = pcs.insert(n.pitch%12)
+            let key = n.at.to_bits()
+            let next = (times.get(key) ?? 0)+1
+            if next >= 3 { stack = true }
+            times.insert(key,next)
+        }
+        if chords && !stack { return false }
+        for tone in tones[i] { if !pcs.contains(tone) { return false } }
+    }
+    true
+}
+
+priv fn check_turnaround(t: Track) -> bool {
+    if t.sound != "live" && t.sound != "rock" && t.sound != "jazz" { return false }
+    let kick = 0u64
+    let snare = false
+    let hats = false
+    let ending: Vec<i64> = []
+    let prior: Vec<i64> = []
+    for n in t.notes {
+        if n.pitch == 36 && (n.at-n.at.round()).abs() < 0.08 { kick += 1 }
+        if n.pitch == 38 || n.pitch == 39 { snare = true }
+        if n.pitch == 42 || n.pitch == 46 { hats = true }
+        let value = ((n.at-(n.at/4.0).floor()*4.0)*16.0).to_i64()*128+n.pitch
+        if n.at >= 14.0 { ending.push(value) }
+        if n.at >= 10.0 && n.at < 12.0 { prior.push(value) }
+    }
+    kick >= 12 && snare && hats && !ending.is_empty() && ending != prior
+}
+
+priv fn arrangement_failure(i: u64, old: Score, focus: str, words: [str], catalog: [Instrument]) -> str {
+    let .Ok(edit) = (try propose(old,catalog,focus,[],words)) else { return "invalid transaction" }
+    let s = edit.session
+    let mode = rehearsal_mode(i)
+    if mode.is_empty() {
+        if !edit.actions.is_empty() { return "capture or transport" }
+    } else if edit.actions.len() != 1 || edit.actions[0].kind != "record" || edit.actions[0].mode != mode {
+        return "capture or transport"
+    }
+    let extra = match i { 0 | 2 | 4 | 5 | 6 | 8 => 1u64, _ => 0u64 }
+    let touched = i == 1 || i == 3 || i == 10
+    let mismatch = "harmony, tempo, or unrelated track"
+    if s.tracks.len() != old.tracks.len()+extra || s.bpm != 122.0 || s.chords != ["Dm7","Dm7","Fmaj7","G"] ||
+       s.meter != old.meter || s.master != old.master || s.duck != old.duck || s.swing != old.swing || s.humanize != old.humanize {
+        return mismatch
+    }
+    for k in 0..old.tracks.len() {
+        let t = s.tracks[k]
+        if t.id != old.tracks[k].id || ((!touched || t.id != focus) && t != old.tracks[k]) { return mismatch }
+    }
+    if s.tracks.is_empty() { return "no tracks" }
+    let t = s.tracks[s.tracks.len()-1]
+    let sync = 0i64
+    let ghost = false
+    let slide = false
+    let keys = Set.new<i64>()
+    let starts = Set.new<u64>()
+    let upper = 0u64
+    let accents = 0i64
+    let hits = 0i64
+    let plain = 0i64
+    let rests = 0i64
+    for n in t.notes {
+        let d = (n.at.round()-n.at).abs()
+        if d > 0.12 { sync += 1 }
+        if d > 0.38 { accents += n.velocity; hits += 1 }
+        if d < 0.12 { plain += n.velocity; rests += 1 }
+        if n.velocity <= 50 && n.length <= 0.51 { ghost = true }
+        if n.expression is .Some(curve) {
+            for p in curve { if p.cents >= 40 || p.cents <= -40 { slide = true } }
+        }
+        let _ = keys.insert(n.pitch)
+        let _ = starts.insert(n.at.to_bits())
+        if n.pitch >= 67 { upper += 1 }
+    }
+    let patch = catalog[patch_number(catalog,t.sound)]
+    match i {
+        0 => if patch.family != "Synths" || sync < 4 || !bar_checks(t,true) { return "synth voicing or syncopation" }
+        1 => if (t.sound != "organ" && t.sound != "gospel") || t.rotary <= 0.0 || t.phaser <= 0.0 || t.notes != old.tracks[0].notes {
+            return "organ, effects, or note preservation"
+        }
+        2 => if (t.sound != "electric" && t.sound != "pick" && t.sound != "slap" && t.sound != "fretless") ||
+                sync < 4 || !bar_checks(t,false) { return "electric bass, chord roots, or syncopation" }
+        3 => if t.sound != old.tracks[old.tracks.len()-1].sound || !slide || !ghost { return "bass slide or ghost notes" }
+        4 => if t.sound != "house" || !t.notes.is_empty() || edit.subject != .Some(t.id.clone()) { return "house piano arming" }
+        5 => if t.notes.len() < 8 || keys.len() < 4 || starts.len() < 8 || upper < t.notes.len()/2 { return "upper-register arpeggio" }
+        6 => if t.sound != "tamb" || hits < 4 || (rests > 0 && accents*rests <= plain*hits) { return "offbeat tambourine accents" }
+        8 => if !check_turnaround(t) { return "acoustic disco pulse or turnaround" }
+        10 => {
+            let wet = false
+            for line in words { if line.starts_with("reverb ") { wet = true } }
+            if wet && t.reverb > 0.0 && t.reverb <= 0.45 && t.take is .Some(clip) && clip.style == "bright" { return "" }
+            return "vocal timbre or reverb"
+        }
+        _ => {}
+    }
+    ""
+}
+
+priv fn compare_turn(rows: [Alternative], i: u64, old: Score, focus: str, catalog: [Instrument]) fails { Problem } {
+    let models = Set.new<str>()
+    for row in rows {
+        if row.turn != i+1 { continue }
+        let text = arrangement_failure(i,old,focus,row.changes,catalog)
+        if text != (row.failure ?? "") { fail .Notice("Changed result on turn ${i+1}, ${row.model} ($text).") }
+        let _ = models.insert(row.model.clone())
+    }
+    if models.len()*11 != rows.len() { fail .Notice("Missing archived comparison data.") }
+}
+

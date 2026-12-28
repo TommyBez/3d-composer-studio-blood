@@ -1,0 +1,164 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct Performance {
+    tones: Vec<Tone>
+    chords: Vec<str>
+    bpm: f64
+    bar: f64
+    mode: str
+    offset: f64
+    quantize: f64
+    follow: bool
+}
+
+priv fn nearest(note: i64, chord: Chord) -> i64 {
+    let candidate = note
+    let best = 128i64
+    for degree in chord.intervals {
+        let shift = delta(chord.root + degree - note)
+        if shift.abs() < best {
+            candidate = note + shift
+            best = shift.abs()
+        }
+    }
+    candidate
+}
+
+priv fn median(mut values: [f64]) -> f64 {
+    if values.is_empty() { return 0.0 }
+    std.slice.sort_f64(mut values)
+    values[values.len() / 2]
+}
+
+priv fn transcribe(p: Performance) -> Vec<Note> fails { ScoreError } {
+    let result: Vec<Note> = []
+    let previous: Vec<i64> = []
+    let pitches = [t.midi for t in p.tones]
+    let mid = median(mut pitches)
+    let shift = if p.mode == "bass" { 12 * ((39.0 - mid) / 12.0).round().to_i64() } else { 0i64 }
+    let rate = p.bpm / 60.0
+    let span = p.bar * p.chords.len().to_f64()
+    for i in 0..p.tones.len() {
+        let tone = p.tones[i]
+        let raw = tone.start * rate + p.offset
+        let at = snapped(raw, p.quantize)
+        if at < -0.15 || at >= span { continue }
+        at = at.max(0.0)
+        let n = result.len()
+        if n > 0 && result[n - 1].at >= at {
+            at = (result[n - 1].at + 0.035).max(raw)
+            if at >= span { continue }
+        }
+        let chord = parse_chord(p.chords[(at / p.bar).to_u64()])?
+        let velocity = (40.0 + 75.0 * tone.level.clamp(0.0, 1.0).sqrt()).round().to_i64()
+        let duration = (tone.end - tone.start) * rate
+        if i + 1 < p.tones.len() {
+            duration = duration.min((p.tones[i + 1].start - tone.start) * rate * 0.94)
+        }
+        duration = (span - at).min(duration.max(0.055))
+        if p.mode == "rhythm" {
+            previous = voice(chord, previous)
+            // Share the accent across the voicing and lean into the top voice.
+            let strength = velocity.to_f64() / previous.len().to_f64().max(1.0).pow(0.36)
+            for j in 0..previous.len() {
+                let when = at + j.to_f64() * 0.004
+                let emphasis = if j + 1 == previous.len() { 2i64 } else { -1i64 }
+                let v = strength.round().to_i64() + emphasis
+                if when < span { result.push(placed(when, previous[j], duration, std.num.clamp(v, 1, 127))) }
+            }
+        } else {
+            let pitch = tone.midi.round().to_i64() + shift
+            if p.follow { pitch = nearest(pitch, chord) }
+            let note = placed(at, std.num.clamp(pitch, 0, 127), duration, velocity)
+            note.expression = tone.expression.clone()
+            // Quantizing a monophonic melody must not introduce overlaps.
+            if n > 0 && result[n - 1].at + result[n - 1].length > at {
+                result[n - 1].length = at - result[n - 1].at
+            }
+            result.push(move note)
+        }
+        if result.len() > PART_LIMIT { fail .TooLong }
+    }
+    result
+}
+
+@repr(C) @derive(Copy)
+pub struct PitchFrame { pub hz: f64, pub confidence: f64 }
+
+// WORLD uses a 5 ms grid. SwiftF0 supplies one point per 16 ms. Retain
+// finer bends from the denser analysis only in the same supported register.
+priv fn refine(guide: [PitchFrame], mut f0: [f64]) needs { MacMath } {
+    for frame in guide {
+        if frame.confidence >= 0.6 { break }
+    } else { return }
+    let last = guide.len() - 1
+    for i in 0..f0.len() {
+        let frame = i * 240
+        let closest = std.num.min(last, (frame + 384) / 768)
+        let near = guide[closest]
+        if near.confidence < 0.6 {
+            if f0[i] > 0.0 {
+                for j in std.num.max(4u64, closest) - 4..=std.num.min(last, closest + 4) {
+                    if guide[j].confidence >= 0.6 && MacMath.log2(guide[j].hz / f0[i]).abs() < 0.16 { break }
+                } else { f0[i] = 0.0 }
+            }
+            continue
+        }
+        let index = std.num.min(last, frame / 768)
+        let left = guide[index]
+        let right = guide[std.num.min(last, index + 1)]
+        let pitch = near.hz
+        if left.confidence.min(right.confidence) > 0.5 && MacMath.log2(left.hz / right.hz).abs() < 0.1 {
+            pitch = left.hz + (right.hz - left.hz) * (frame % 768).to_f64() / 768.0
+        }
+        if f0[i] <= 0.0 || MacMath.log2(pitch / f0[i]).abs() > 0.045 { f0[i] = pitch }
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct Tuning {
+    pub seconds: f64, pub start: f64, pub bpm: f64, pub bar: f64, pub harmony: i32
+}
+
+priv fn adjusted(f0: [f64], t: Tuning, chords: [Chord], style: str, mut out: [f64]) -> f32 needs { MacMath } {
+    let semitones: Vec<f64> = []
+    for hz in f0 {
+        semitones.push(if hz > 0.0 { 69.0 + 12.0 * MacMath.log2(hz / 440.0) } else { 0.0 })
+    }
+    let drift = 0.0f64
+    let window = Vec.filled(17, 0.0f64)
+    for i in 0..f0.len() {
+        if f0[i] <= 0.0 {
+            drift = 0.0
+            out[i] = f0[i]
+            continue
+        }
+        let a = std.num.max(i, 8u64) - 8
+        let b = std.num.min(i + 9, f0.len())
+        for j in a..b { window[j - a] = semitones[j] }
+        let smooth = median(mut window[..b - a])
+        let anchor = if smooth > 0.0 { smooth } else { semitones[i] }
+        let correction = anchor.round() - anchor
+        let change = match style {
+            "bright" => 12.0 + 0.54 * correction
+            "deep" => -12.0 + 0.54 * correction
+            "natural" => 0.82 * correction
+            "choir" => {
+                let beat = (t.seconds + i.to_f64() * 0.005) * t.bpm / 60.0 + t.start
+                let chord = chords[(beat / t.bar).to_u64() % chords.len()]
+                let wanted = nearest(anchor.round().to_i64() + t.harmony.to_i64(), chord)
+                wanted.to_f64() - anchor + (if t.harmony > 0 { 0.045 } else { -0.06 })
+            }
+            _ => 0.0
+        }
+        if i == 0 || f0[i - 1] == 0.0 { drift = change } else { drift += (change - drift) * 0.24 }
+        out[i] = f0[i] * MacMath.pow(2.0, drift / 12.0)
+    }
+    match style {
+        "bright" => 1.16
+        "deep" => 0.86
+        "choir" => if t.harmony < 0 { 0.92 } else { 1.055 }
+        _ => 1.0
+    }
+}

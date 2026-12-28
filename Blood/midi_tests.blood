@@ -1,0 +1,74 @@
+namespace orbita
+
+priv fn file_with_events(events: [u8]) -> Vec<u8> {
+    let file: Vec<u8> = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96]
+    file.push_str("MTrk")
+    file.push_u32_be(events.len().to_u32())
+    file.push_bytes(events)
+    file
+}
+
+test "MIDI variable-length deltas round trip at all prefix boundaries" {
+    let bytes: Vec<u8> = []
+    let values: [u32; 8] = [0, 127, 128, 16383, 16384, 2097151, 2097152, 0xfffffff]
+    for value in values { delta_time(mut bytes, value) }
+    let input = std.bytes.Reader.new(bytes)
+    for value in values { assert read_delta(mut input)? == value }
+    assert input.is_empty()
+}
+
+test "MIDI rejects incomplete tracks, malformed status and oversized deltas" {
+    let catalog = test_catalog()
+    let file = file_with_events([0, 0x90, 60, 90, 96, 60, 0, 0, 0xff, 0x2f, 0])
+    for n in 0..file.len() {
+        assert (try midi_score(file[..n], "test", catalog)).is_err()
+    }
+    let broken: Vec<Vec<u8>> = [
+        [0, 60, 90], [0, 0x90, 60], [0, 0x80, 128, 1], [0, 0xff, 0x51, 3, 0, 0, 0],
+        [0, 0xff, 3, 50, 1], [0, 0xf0, 127, 0], [0, 0xf0, 1, 1, 0, 60, 90],
+        [0x80, 0x80, 0x80, 0x80, 1], [0, 0xff, 0x58, 4, 4, 31, 24, 8]
+    ]
+    for events in broken {
+        assert (try midi_score(file_with_events(events), "test", catalog)).is_err()
+    }
+}
+
+test "type zero MIDI resolves held and repeated keys and separates channels" {
+    let file = file_with_events([
+        0, 0xc0, 16, 0, 0xb0, 64, 127, 0, 0x90, 60, 90, 48, 60, 0,
+        48, 60, 95, 48, 60, 0, 48, 0xb0, 64, 0, 0, 0x99, 36, 110, 96, 0xff, 0x2f, 0
+    ])
+    let s = midi_score(file, "Pedale", test_catalog())?
+    assert s.tracks.len() == 2
+    assert s.tracks[0].sound == "organ"
+    assert s.tracks[0].notes.len() == 2
+    assert s.tracks[0].notes[0].length == 1.0
+    assert s.tracks[0].notes[1].length == 1.0
+    assert s.tracks[1].sound == "live"
+    assert s.tracks[1].notes[0].length == 1.0
+}
+
+test "conductor, expressive performances, accents and port rollover survive SMF" {
+    let catalog = test_catalog()
+    let hits: Vec<u8> = [i.to_u8() for i in 0..128u64]
+    let song = Score { title: "Notte 🌘", meter: Meter { numerator: 7, denominator: 8 },
+        chords: ["E♭maj7", "Dm7"], humanize: 0.0, bpm: 132.0 }
+    for i in 0..17u64 {
+        let t = channel("p$i", catalog[0], i.to_i64())
+        let n = placed(0.25, 60, 1.5, 95)
+        n.expression = .Some([Point { cents: -35, pressure: 80 }, Point { cents: 85, pressure: 120 }])
+        t.notes.push(move n)
+        song.tracks.push(move t)
+    }
+    let raw = midi_file(song, catalog, hits, false)?
+    let sheet = midi_score(raw, "test", catalog)?
+    assert sheet.title == song.title
+    assert sheet.bpm == 132.0
+    assert sheet.chords == song.chords
+    assert sheet.tracks.len() == 17
+    assert sheet.tracks[15].notes[0].expression.is_none()
+    let played = midi_score(midi_file(song, catalog, hits, true)?, "test", catalog)?
+    assert played.tracks[16].notes[0].velocity == 95
+    assert played.tracks[16].notes[0].at == 0.25
+    assert played.tracks[16].notes[0].expression.is_some()
+}

@@ -1,0 +1,121 @@
+namespace orbita
+
+// The wheel, pointer and accessibility actions all operate on the same
+// interval in points. The clock only affects visibility, never the offset.
+priv struct Viewport {
+    key: str
+    label: str
+    area: Box
+    extra: f64
+    step: f64
+    vertical: bool = true
+    corner: bool = false
+}
+
+priv fn scroll_tile(key: str) -> u64 {
+    match key {
+        "scrollTracks" => TILE_LEFT
+        "scrollInspector" => TILE_RIGHT
+        "scrollMixer" | "scrollTime" | "scrollRows" => TILE_LOWER
+        _ => TILE_PANEL
+    }
+}
+
+priv fn scroll_position(ui: Interface, key: str) -> f64 {
+    match key {
+        "scrollTime" => ui.scroll.horizontal
+        "scrollRows" => if ui.grid.piano { ui.scroll.piano } else { ui.scroll.arrangement }
+        "scrollTracks" => ui.scroll.list
+        "scrollInspector" => ui.scroll.controls
+        "scrollMixer" => ui.scroll.mixer
+        "scrollGroups" => ui.panel.scroll_group
+        _ => ui.panel.scroll
+    }
+}
+
+priv fn show_indicators(mut ui: Interface, tile: u64) {
+    if ui.scroll.indicators_until > 0.0 && ui.scroll.indicator_tile != tile {
+        let old = ui.scroll.indicator_tile
+        invalidate(mut ui,old)
+    }
+    ui.scroll.indicator_tile = tile
+    ui.scroll.indicators_until = ui.last_tick+0.85
+    invalidate(mut ui,tile)
+}
+
+priv fn set_scroll(mut ui: Interface, bar: Target, position: f64) {
+    let v = position.clamp(0.0,bar.high)
+    match bar.key {
+        "scrollTime" => ui.scroll.horizontal = v
+        "scrollRows" => if ui.grid.piano { ui.scroll.piano = v } else { ui.scroll.arrangement = v }
+        "scrollTracks" => ui.scroll.list = v
+        "scrollInspector" => ui.scroll.controls = v
+        "scrollMixer" => ui.scroll.mixer = v
+        "scrollGroups" => ui.panel.scroll_group = v
+        "scrollItems" | "scrollGuide" | "scrollChords" => ui.panel.scroll = v
+        _ => return
+    }
+    show_indicators(mut ui,scroll_tile(bar.key))
+}
+
+priv fn scroll_by(mut ui: Interface, key: str, distance: f64) {
+    let offset = scroll_position(ui,key)
+    let tile = scroll_tile(key)
+    for item in ui.tiles[tile].targets {
+        if item.action != "scrollbar" || item.key != key { continue }
+        let bar = item.clone()
+        set_scroll(mut ui,bar,offset+distance)
+        return
+    }
+}
+
+priv fn scroll_drag(mut ui: Interface, bar: Target, p: XY) {
+    let delta = if bar.vertical { p.y-ui.drag.start.y } else { p.x-ui.drag.start.x }
+    let length = if bar.vertical { bar.rail.h } else { bar.rail.w }
+    set_scroll(mut ui,bar,bar.value+delta*bar.high/(length-bar.thumb).max(1.0))
+}
+
+priv fn draw_scroll(c: Canvas, mut hits: Vec<Target>, ui: Interface, port: Viewport) needs { Graphics } {
+    let v = port.area
+    if !v.valid() || port.extra <= 0.0 { return }
+    let vertical = port.vertical
+    let gap = if port.corner { 13.0f64 } else { 2.0f64 }
+    let rail = if vertical { rect(v.right()-11.0,v.y+1.0,11.0,v.h-gap) }
+               else { rect(v.x+1.0,v.bottom()-11.0,v.w-gap,11.0) }
+    let size = if vertical { rail.h } else { rail.w }
+    let span = if vertical { v.h } else { v.w }
+    if size < 24.0 { return }
+    let thumb = (size*span/(span+port.extra)).clamp(20.0,size-1.0)
+    let value = scroll_position(ui,port.key).clamp(0.0,port.extra)
+    let start = (size-thumb)*value/port.extra
+    let box = if vertical { rect(rail.x,rail.y+start,rail.w,thumb) }
+              else { rect(rail.x+start,rail.y,thumb,rail.h) }
+    let tile = scroll_tile(port.key)
+    let held = ui.drag.target.action == "scrollbar" && ui.drag.target.key == port.key
+    let hover = box.contains(ui.mouse) && (tile == TILE_PANEL || ui.panel.kind.is_empty())
+    if held || hover || (ui.scroll.indicator_tile == tile && ui.scroll.indicators_until > 0.0) {
+        let edge = if hover || held { 1.0f64 } else { 2.5f64 }
+        let handle = if vertical { box.inset(edge,1.0) } else { box.inset(1.0,edge) }
+        let r = handle.h.min(handle.w)*0.5
+        round_box(c,handle.inset(-1.0,-1.0),r+1.0,0,0.35)
+        round_box(c,handle,r,WHITE,if held { 0.82 } else if hover { 0.64 } else { 0.42 })
+    }
+    // Only the handle intercepts clicks. Notes next to the overlay remain editable.
+    hits.push(Target {
+        action: "scrollbar", key: port.key.clone(), tip: port.label.clone()
+        index: if vertical { 1 } else { 0 }
+        box, rail, value, high: port.extra, step: port.step, vertical, thumb
+    })
+}
+
+priv fn draw_scrollers(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Graphics } {
+    let g = ui.grid
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollTime", label: "Timeline position", area: g.music, extra: g.dx
+        vertical: false, corner: g.dy > 0.0, step: g.unit
+    })
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollRows", label: if g.piano { "Pitch rows" } else { "Track rows" }
+        area: g.music, extra: g.dy, corner: g.dx > 0.0, step: g.height
+    })
+}

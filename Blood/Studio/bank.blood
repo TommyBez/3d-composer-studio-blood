@@ -1,0 +1,108 @@
+namespace orbita
+
+@derive(std.Json, Copy)
+priv struct SampleRegion {
+    key: u32
+    velocity: u32
+    offset: u32
+    length: u32
+    @std.Json(rename: "loop")
+    loop_at: u32
+    cents: f32
+}
+
+@derive(std.Json)
+priv struct SampleMap {
+    sound: str
+    regions: Vec<SampleRegion>
+}
+
+@derive(Copy)
+priv struct Bank { raw: std.ffi.MutPtr<audio.Library>, count: u64 = 0 }
+
+priv extern service Workers {
+    fn global(priority: i64, flags: u64) -> Obj = "dispatch_get_global_queue"
+    @objc_block("repeatable")
+    fn action(handler: u64 -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+    fn apply(iterations: u64, queue: Obj, handler: objc.ObjcBlock<fn(u64) -> ()>) = "dispatch_apply"
+    @objc_block("once")
+    fn task(handler: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    fn submit(queue: Obj, handler: objc.OnceBlock<fn() -> ()>) = "dispatch_async"
+}
+
+priv fn region_size(map: SampleMap) -> u64 {
+    let n = 0u64
+    for z in map.regions { n += z.length.to_u64() }
+    n
+}
+
+priv fn read_samples(work: Obj, bank: std.ffi.MutPtr<audio.Library>, state: Obj)
+    needs { Mac, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    let .Ok(regions) = try std.json.decode_bytes<Vec<SampleRegion>>(work.item("zones").bytes()) else { fail .Notice(ASSET_ERROR) }
+    let .Ok(slots) = try std.json.decode_bytes<Vec<u32>>(work.item("patches").bytes()) else { fail .Notice(ASSET_ERROR) }
+    let .Some(pcm) = audio.decode_instrument(contents(work.item("url")).bytes()) else { fail .Notice(ASSET_ERROR) }
+    let zones = [audio.Zone {
+        key: z.key, velocity: z.velocity, offset: z.offset, length: z.length, loop_at: z.loop_at, cents: z.cents
+    } for z in regions]
+    let _ = Mac.enter(state)
+    defer { let _ = Mac.leave(state) }
+    if !audio.bank_add(bank, slots, pcm, zones) { fail .Notice(ASSET_ERROR) }
+    state.set("count", number(state.item("count").as_int() + zones.len()))
+}
+
+// Long decodes first. A worker owns one temporary PCM buffer at a time.
+// The immutable bank is shared only once every worker has returned.
+priv fn load_bank(root: Obj, catalog: [Instrument]) -> Bank
+    needs { Mac, Workers, objc.BlockRuntime, audio.Heap, audio.Words, std.Unsafe } fails { Problem } {
+    let scope = Mac.pool()
+    defer Mac.pop(scope)
+    let directory = root.child("Studio")
+    let data = contents(directory.child("Bank.json")).bytes()
+    let .Ok(maps) = try std.json.decode_bytes<Vec<SampleMap>>(data) else { fail .Notice(ASSET_ERROR) }
+    maps.sort_by { a, b => region_size(b).cmp(region_size(a)) }
+    let state = dict()
+    let queue = array()
+    let sounds = Set.new<str>()
+    for entry in maps {
+        let slots: Vec<u32> = []
+        for patch in catalog {
+            if patch.samples is .Some(sound) && sound == entry.sound { slots.push(patch.index.to_u32()) }
+        }
+        if slots.is_empty() || sounds.contains(entry.sound) { fail .Notice(ASSET_ERROR) }
+        let _ = sounds.insert(entry.sound.clone())
+        let work = dict()
+        work.set("url", directory.child("${entry.sound}.flac"))
+        work.set("patches", data_ref(std.json.encode(slots)))
+        work.set("zones", data_ref(std.json.encode(entry.regions)))
+        queue.add(work)
+    }
+    for patch in catalog {
+        if patch.samples is .Some(sound) && !sounds.contains(sound) { fail .Notice(ASSET_ERROR) }
+    }
+    let raw = audio.bank_create()
+    let address = raw.raw()
+    let job = Workers.action() { _ =>
+        loop {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let work = dequeue(queue)
+            if work.nil() { break }
+            let handle = std.ffi.MutPtr.from_raw<audio.Library>(address)
+            if (try read_samples(work, handle, state)) is .Err(e) {
+                let _ = Mac.enter(state)
+                state.set("error", ns(explanation(e)))
+                let _ = Mac.leave(state)
+                break
+            }
+        }
+    }
+    defer objc.block_release(move job)
+    Workers.apply(std.num.min(4u64, maps.len()), Workers.global(0, 0), job)
+    let count = state.item("count").as_int()
+    if !state.item("error").nil() || count != 557 {
+        audio.bank_free(raw)
+        let message = state.item("error").text()
+        fail .Notice(if message.is_empty() { ASSET_ERROR } else { move message })
+    }
+    Bank { raw, count }
+}

@@ -1,0 +1,148 @@
+namespace orbita
+
+priv const TRACK_LIMIT: u64 = 64
+priv const BAR_LIMIT: u64 = 128
+priv const PART_LIMIT: u64 = 32768
+priv const NOTE_LIMIT: u64 = 131072
+priv const RATE: f64 = 48000.0
+
+priv enum ScoreError {
+    Invalid
+    Chord(str)
+    Pitch(str)
+    Empty
+    DoesNotFit
+    TooLong
+    TooManyTracks
+    NoVocal
+    History
+    Capture
+    TooLarge
+}
+
+priv fn reason(error: ScoreError) -> str {
+    match error {
+        .Invalid => "That change could not be played. Try asking for one part at a time."
+        .Chord(label) => "Unknown chord “$label”. Try Dm7, G13 or Cmaj9/E."
+        .Pitch(label) => "Unknown pitch “$label”."
+        .Empty => "The proposed part has no notes."
+        .DoesNotFit => "Some notes do not fit this instrument or loop. The score is unchanged."
+        .TooLong => "Too many notes in one track."
+        .TooManyTracks => "This project already has 64 tracks."
+        .NoVocal => "Record a vocal take first."
+        .History => "Ask for undo or redo separately."
+        .Capture => "Record one part at a time."
+        .TooLarge => "The change is too large. Try a shorter passage."
+    }
+}
+
+// IDs are assigned by the document host only when a new note enters the studio.
+// The empty id is never persisted. Existing UUIDs survive every transformation.
+@derive(Eq, std.Json)
+priv struct Note {
+    id: str = ""
+    at: f64
+    pitch: i64
+    length: f64
+    velocity: i64
+    @std.Json(omit_empty: true)
+    expression: Option<Vec<Point>> = .None
+}
+
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct Point { pub cents: i16, pub pressure: i16 }
+
+@derive(Copy, Eq, std.Json)
+priv struct Meter { numerator: i64 = 4, denominator: i64 = 4 }
+
+priv fn bar_span(m: Meter) -> f64 {
+    m.numerator.to_f64() * 4.0 / m.denominator.to_f64()
+}
+
+// The immutable PCM is held once per source id in the document archive.
+// Editing, undo and the model's plan therefore never copy the recording.
+@derive(Eq, std.Json)
+priv struct Recording {
+    id: str
+    style: str = "original"
+    @std.Json(rename: "sourceBPM")
+    bpm: f64
+    @std.Json(rename: "trimDB", omit_empty: true)
+    trim: Option<f64> = .None
+    start: f64 = 0.0
+    peaks: Vec<f32> = []
+}
+
+@derive(Eq, std.Json)
+priv struct Track {
+    id: str
+    name: str
+    sound: str
+    color: i64
+    notes: Vec<Note> = []
+    @std.Json(omit_empty: true)
+    take: Option<Recording> = .None
+    samples: bool = true
+    mute: bool = false
+    solo: bool = false
+    level: f64 = 0.68
+    pan: f64 = 0.5
+    tone: f64 = 0.5
+    reverb: f64 = 0.17
+    delay: f64 = 0.0
+    attack: f64 = 0.5
+    release: f64 = 0.5
+    touch: f64 = 0.5
+    motion: f64 = 0.5
+    rotary: f64 = 0.0
+    phaser: f64 = 0.0
+    low: f64 = 0.0
+    high: f64 = 0.0
+    width: f64 = 1.0
+    drive: f64 = 0.0
+}
+
+@derive(Eq, std.Json)
+priv struct Score {
+    title: str = "Untitled"
+    bpm: f64 = 120.0
+    meter: Meter = Meter {}
+    chords: Vec<str> = ["C", "C", "C", "C"]
+    tracks: Vec<Track> = []
+    swing: f64 = 0.0
+    humanize: f64 = 0.14
+    duck: f64 = 0.16
+    master: f64 = 0.83
+    @std.Json(rename: "swingGrid")
+    swing_grid: i64 = 16
+}
+
+priv fn beats(s: Score) -> f64 { s.chords.len().to_f64() * bar_span(s.meter) }
+
+priv fn track_index(s: Score, id: str) -> Option<u64> {
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sort_notes(mut track: Track) {
+    track.notes.sort_by { a, b =>
+        if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { a.pitch.cmp(b.pitch) }
+    }
+}
+
+priv fn placed(at: f64, pitch: i64, length: f64, velocity: i64) -> Note {
+    Note { at, pitch, length, velocity }
+}
+
+priv fn limit_text(text: str, count: u64) -> str {
+    if text.len() <= count { return text.clone() }
+    let i = 0u64
+    let pos = 0u64
+    while i < count && pos < text.len() {
+        pos = std.text.next_grapheme(text, pos)
+        i += 1
+    }
+    text[..pos].clone()
+}

@@ -1,0 +1,158 @@
+namespace orbita
+
+priv fn background_lanes(c: Canvas, g: PianoGrid, song: Score, selected: str, solo: bool) needs { Graphics } {
+    let count = if g.piano { g.rows.len() } else { song.tracks.len() }
+    for i in 0..count {
+        let y = g.top+i.to_f64()*g.height
+        if y+g.height <= g.music.y || y >= g.music.bottom() { continue }
+        if g.piano {
+            let p = g.rows[i]
+            let white = if g.pitched { white_key(p) } else { i%2 == 0 }
+            fill(c,rect(g.music.x,y,g.music.w,g.height),if white { 0x1b1d22 } else { 0x15161b },1.0)
+            fill(c,rect(g.music.x,y+g.height-0.5,g.music.w,0.5),WHITE,if p%12 == 0 { 0.16 } else { 0.065 })
+        } else {
+            let t = song.tracks[i]
+            let active = !t.mute && (!solo || t.solo)
+            let alpha = if !active { 0.021f64 } else if selected == t.id { 0.114f64 } else { 0.052f64 }
+            round_box(c,rect(g.left,y+1.0,g.width,g.height-2.0),3.0,tint(t.color),alpha)
+        }
+    }
+}
+
+priv fn draw_ruler(c: Canvas, g: PianoGrid, song: Score, step: f64) needs { Paint } {
+    fill(c,g.ruler,DESK,1.0)
+    let beat = 4.0/song.meter.denominator.to_f64()
+    let units = if g.piano { std.num.max(1u64,(bar_span(song.meter)/step).round().to_u64()) } else { song.meter.numerator.to_u64() }
+    for i in 0..song.chords.len() {
+        let x = g.left+i.to_f64()*g.bar
+        if x+g.bar < g.music.x || x > g.music.right() { continue }
+        if g.bar/units.to_f64() > 5.0 {
+            for j in 1..units {
+                let pos = x.round()+(g.bar*j.to_f64()/units.to_f64()).round()
+                let base = j.to_f64()*step/beat
+                let strong = g.piano && base-base.floor() < 0.0001
+                fill(c,rect(pos,g.music.y,0.7,g.music.h),WHITE,if strong { 0.115 } else { 0.045 })
+            }
+        }
+        fill(c,rect(x.round(),g.music.y,1.0,g.music.h),WHITE,if g.piano { 0.18 } else { 0.094 })
+        fill(c,rect(x.round(),g.ruler.y+5.0,1.0,g.ruler.h-10.0),WHITE,0.11)
+        label(c,"${i+1}",rect(x+8.0,g.ruler.y,23.0,g.ruler.h),10.5,MEDIUM,0x898c97)
+        let inset = if g.bar > 100.0 { 31.0f64 } else { 23.0f64 }
+        label(c,song.chords[i],rect(x+inset,g.ruler.y,g.bar-inset-4.0,g.ruler.h),12.5,SEMI,0xdddfe7)
+    }
+    fill(c,rect(g.box.x,g.ruler.y,g.music.x-g.box.x,g.ruler.h),DESK,1.0)
+    fill(c,rect(g.box.x,g.ruler.bottom()-1.0,g.box.w,1.0),WHITE,0.065)
+}
+
+priv fn bend_trace(c: Canvas, r: Box, points: [Point]) needs { Graphics } {
+    if r.w <= 49.0 || points.len() <= 1 { return }
+    pen(c,0,0.57,1.2)
+    for i in 0..points.len() {
+        let x = r.x+24.0+i.to_f64()*(r.w-31.0)/(points.len()-1).to_f64()
+        let y = r.cy()-points[i].cents.to_f64().clamp(-110.0,110.0)/220.0*(r.h-3.0)
+        if i == 0 { Graphics.start(c.ctx,x,y) } else { Graphics.line(c.ctx,x,y) }
+    }
+    Graphics.trace(c.ctx)
+}
+
+priv fn piano_keys(c: Canvas, g: PianoGrid, st: Studio, t: Track) needs { Paint } {
+    let width = g.music.x-g.box.x
+    fill(c,rect(g.box.x,g.music.y,width,g.music.h),0x121318,1.0)
+    for i in 0..g.rows.len() {
+        let p = g.rows[i]
+        let top = g.top+i.to_f64()*g.height
+        if top+g.height <= g.music.y || top > g.music.bottom() { continue }
+        let black = g.pitched && !white_key(p)
+        let key = rect(g.box.x,top,width-1.0,g.height-1.0)
+        let down = st.equipment.keys.preview.contains(p.to_i64()) || st.equipment.keys.notes.contains(p.to_i64())
+        let bg = if down { tint(t.color) } else if black { 0x22242a } else { 0x32353c }
+        round_box(c,key,2.0,bg,1.0)
+        let pitch = if g.pitched { pitch_name(p.to_i64()) } else { keyboard_label(st.library.catalog,t.sound,p.to_i64()) }
+        centered(c,pitch,key.inset(2.0,0.0),10.0,MEDIUM,if down { WELL } else if p%12 == 0 { LIME } else { 0xd5d6d8 })
+    }
+}
+
+priv fn piano_content(c: Canvas, g: PianoGrid, st: Studio, d: Drag) needs { Paint } {
+    let .Some(idx) = selected_index(st.book) else { return }
+    let track = st.book.song.tracks[idx]
+    for n in track.notes {
+        let r = note_box(g,n)
+        if !r.overlap(g.music).valid() { continue }
+        let selected = st.book.selection.contains(n.id)
+        let alpha = if selected { 1.0 } else { 0.49+n.velocity.to_f64()/252.0 }
+        round_box(c,r,3.0,if selected { WHITE } else { tint(track.color) },alpha)
+        if r.w > 33.0 {
+            Graphics.save(c.ctx)
+            Graphics.alpha(c.ctx,0.76)
+            label(c,pitch_name(n.pitch),r.inset(4.0,0.0),9.0,SEMI,0)
+            Graphics.restore(c.ctx)
+        }
+        if n.expression is .Some(points) { bend_trace(c,r,points) }
+        if r.w > 15.0 { fill(c,rect(r.right()-3.5,r.y+2.5,1.2,r.h-5.0),0,0.3) }
+    }
+    if d.target.action == "marquee" {
+        let box = selection_box(d)
+        fill(c,box,LIME,0.10)
+        border(c,box,0.0,LIME,1.0,1.0)
+    }
+    piano_keys(c,g,st,track)
+}
+
+priv fn audio_lane(c: Canvas, g: PianoGrid, source: Recording, media: Obj, y: f64, color: u32, active: bool) needs { Paint } {
+    let span = take_beats(source,media)*g.unit/std.num.max(1u64,source.peaks.len()).to_f64()
+    for j in 0..source.peaks.len() {
+        let x = g.left+source.start*g.unit+j.to_f64()*span
+        if x > g.music.right() { break }
+        if x+span < g.music.x { continue }
+        let distance = ((source.peaks[j].to_f64()*1.8).min(1.0)*g.height*0.43).max(1.0)
+        fill(c,rect(x,y+g.height*0.5-distance,span.max(1.0),distance*2.0),color,if active { 0.87 } else { 0.25 })
+    }
+}
+
+priv fn arrange_content(c: Canvas, g: PianoGrid, book: Book, solo: bool) needs { Paint } {
+    let span = beats(book.song)
+    for i in 0..book.song.tracks.len() {
+        let y = g.top+i.to_f64()*g.height
+        if y+g.height <= g.music.y || y >= g.music.bottom() { continue }
+        let t = book.song.tracks[i]
+        let color = tint(t.color)
+        let active = !t.mute && (!solo || t.solo)
+        if t.take is .Some(clip) { audio_lane(c,g,clip,book.media,y,color,active); continue }
+        let low = 127i64
+        let high = 0i64
+        for n in t.notes { low = std.num.min(low,n.pitch); high = std.num.max(high,n.pitch) }
+        let range = (high-low).to_f64().max(2.0)
+        let h = (g.height*0.12).clamp(1.7,3.2)
+        for n in t.notes {
+            let x = g.left+n.at*g.unit
+            if x > g.music.right() || x+n.length*g.unit < g.music.x { continue }
+            let dy = ((high+low).to_f64()*0.5-n.pitch.to_f64())/range
+            let cy = y+g.height*0.5+dy*(g.height-h-6.0)
+            let w = ((span-n.at).min(n.length)*g.unit-1.0).max(2.0)
+            let alpha = if active { 0.46+0.53*n.velocity.to_f64()/120.0 } else { 0.2 }
+            round_box(c,rect(x,cy-h*0.5,w,h),h.min(2.4)*0.5,color,alpha.min(1.0))
+        }
+    }
+    fill(c,rect(g.box.x,g.music.y,g.music.x-g.box.x,g.music.h),0x121318,1.0)
+    for i in 0..book.song.tracks.len() {
+        let y = g.top+(i.to_f64()+0.5)*g.height
+        disc(c,g.box.x+10.0,y,6.0,tint(book.song.tracks[i].color),1.0)
+    }
+}
+
+priv fn draw_grid(c: Canvas, mut hits: Vec<Target>, st: Studio, g: PianoGrid, drag: Drag) needs { Paint } {
+    if !g.box.valid() { return }
+    let solo = has_solo(st.book.song)
+    crop(c,g.box)
+    fill(c,g.box,0x101115,1.0)
+    crop(c,rect(g.box.x,g.music.y,g.box.w,g.music.h))
+    background_lanes(c,g,st.book.song,st.book.selected,solo)
+    uncrop(c)
+    draw_ruler(c,g,st.book.song,st.book.workspace.quantize)
+    crop(c,rect(g.box.x,g.music.y,g.box.w,g.music.h))
+    if g.piano { piano_content(c,g,st,drag) } else { arrange_content(c,g,st.book,solo) }
+    uncrop(c)
+    uncrop(c)
+    hit(mut hits,g.box,"grid","")
+    hit(mut hits,g.ruler,"ruler","Click to seek · double-click for harmony")
+}

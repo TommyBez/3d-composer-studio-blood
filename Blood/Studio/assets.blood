@@ -1,0 +1,109 @@
+namespace orbita
+
+priv const ASSET_ERROR: str = "The studio library is incomplete. Rebuild Orbita with its resources."
+
+@derive(std.Json)
+priv struct Drum { key: i64, name: str }
+
+@derive(std.Json)
+priv struct Catalog {
+    items: Vec<Instrument>
+    kit: Vec<Drum>
+    @std.Json(rename: "standardHit")
+    remap: Map<str, i64>
+}
+
+priv struct Library {
+    root: Obj
+    catalog: Catalog
+    examples: Vec<Starter>
+    rules: str
+    groups: Vec<str>
+    hits: Vec<u8>
+}
+
+priv fn symbol_for(family: str) -> str {
+    match family {
+        "Keyboards" => "pianokeys"
+        "Guitars & plucked" => "guitars"
+        "Basses" => "waveform.path"
+        "Drum kits" => "circle.grid.3x3"
+        "Strings" => "lines.measurement.horizontal"
+        "Mallets & bells" => "bell"
+        "Percussion" => "circle.hexagongrid"
+        "Woodwinds" => "wind"
+        "Brass" => "music.quarternote.3"
+        "Voices" => "mic"
+        _ => "waveform"
+    }
+}
+
+priv fn typical_key(patch: Instrument) -> i64 {
+    let keys = percussion(patch)
+    if !keys.is_empty() { return keys[0] }
+    if patch.family == "Basses" { 36 } else { 60 }
+}
+
+priv fn patch_number(items: [Instrument], id: str) -> u64 {
+    for i in 0..items.len() { if items[i].id == id { return i } }
+    0
+}
+
+priv fn instrument_list(root: Obj) -> Catalog needs { Mac } fails { Problem } {
+    let bytes = contents(root.child("Instruments.json")).bytes()
+    let .Ok(catalog) = try std.json.decode_bytes<Catalog>(bytes) else { fail .Notice(ASSET_ERROR) }
+    if catalog.items.len() != 142 || catalog.kit.is_empty() { fail .Notice(ASSET_ERROR) }
+    let notes = Set.new<i64>()
+    for drum in catalog.kit {
+        if drum.key < 0 || drum.key > 127 || notes.contains(drum.key) || drum.name.is_empty() { fail .Notice(ASSET_ERROR) }
+        let _ = notes.insert(drum.key)
+    }
+    let ids: Set<str> = Set.new()
+    for i in 0..catalog.items.len() {
+        let patch = catalog.items[i]
+        if patch.index != i.to_i64() || ids.contains(patch.id) { fail .Notice(ASSET_ERROR) }
+        let _ = ids.insert(patch.id.clone())
+        if patch.family == "Drum kits" { catalog.items[i].hits = .Some([d.key for d in catalog.kit]) }
+    }
+    catalog
+}
+
+priv fn opening_song() -> Score needs { Mac } fails { Problem } {
+    let .Ok(first) = try night_drive() else { fail .Notice(ASSET_ERROR) }
+    identify(mut first)
+    first
+}
+
+priv fn starting_points(root: Obj, catalog: [Instrument]) -> Vec<Starter> needs { Mac } fails { Problem } {
+    let featured = contents(root.child("Miniatures.json")).bytes()
+    let others = contents(root.child("Starters.json")).bytes()
+    let .Ok(scripts) = try std.json.decode_bytes<Vec<Vec<str>>>(featured) else { fail .Notice(ASSET_ERROR) }
+    let .Ok(arrangements) = try std.json.decode_bytes<Vec<Arrangement>>(others) else { fail .Notice(ASSET_ERROR) }
+    let list: Vec<Starter> = [Starter { group: "Featured", song: opening_song()? }]
+    for script in scripts {
+        let draft = propose(Score {}, catalog, "", [], script)?
+        list.push(Starter { group: "Featured", song: draft.session })
+    }
+    for raw in arrangements {
+        let .Ok(example) = try expand_song(raw, catalog) else { fail .Notice(ASSET_ERROR) }
+        list.push(move example)
+    }
+    for item in mut list {
+        identify(mut item.song)
+        validate(item.song, catalog)?
+    }
+    list
+}
+
+priv fn open_library(root: Obj) -> Library needs { Mac } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let catalog = instrument_list(root)?
+    let examples = starting_points(root, catalog.items)?
+    let .Ok(template) = try std.text.from_utf8_slice(contents(root.child("Composer.txt")).bytes()) else { fail .Notice(ASSET_ERROR) }
+    if template.is_empty() { fail .Notice(ASSET_ERROR) }
+    let rules = composer_rules(template, catalog.items)
+    let groups = families(catalog.items)
+    let hits = [(catalog.remap.get_cloned_str("$i") ?? i).to_u8() for i in 0i64..128i64]
+    Library { root, catalog: move catalog, examples: move examples, rules: move rules, groups: move groups, hits: move hits }
+}

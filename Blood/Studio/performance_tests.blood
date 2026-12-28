@@ -1,0 +1,77 @@
+namespace orbita
+
+priv fn test_tracker() -> Tracker needs { Mac } fails { Problem } {
+    tracker_at(test_resources())?
+}
+
+priv fn solo_note() -> Vec<f32> needs { MacMath } {
+    let source = Vec.filled(48000, 0.0f32)
+    for i in 2000u64..46000u64 {
+        let x = 6.283185307179586 * 220.0 * i.to_f64() / 48000.0
+        source[i] = (0.25 * MacMath.sin(x) + 0.11 * MacMath.sin(2.0 * x) + 0.05 * MacMath.sin(3.0 * x)).to_f32()
+    }
+    source
+}
+
+test "voice path decodes the studio FLAC and preserves concurrent MIDI" {
+    provide { std.Unsafe } {
+        provide { Mac, SoundFile, MacMath, vocal.World, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let pcm = mono_input(file_url("Benchmarks/Fixtures/Backlit.flac"))?
+            assert pcm.len() > 48000 && max_magnitude(pcm) > 0.01
+            assert (try mono_input(file_url("Resources/Chords.json"))).is_err()
+            let model = test_tracker()?
+            let catalog = test_catalog()
+            catalog.push(Instrument { id: "saw", name: "Saw", family: "Synth", gm: 81, range: .Some([12, 96]), hits: .None })
+            let base = Score { tracks: [channel("keys", catalog[0], 0)] }
+            let take = interpret_take(pcm, base, TakeRequest { mode: "vocal", expand: true }, catalog, model)?
+            let .Some(rec) = take.part.take else { assert false; return }
+            assert rec.peaks.len() >= 1024 && rec.trim.is_some()
+            let request = TakeRequest { mode: "melody", selected: "keys", tempo: .Some(90.0) }
+            let notes = interpret_take(solo_note(), base, request, catalog, model)?
+            assert notes.reuse && notes.part.notes.len() == 1
+            assert notes.part.notes[0].pitch == 57 && notes.part.notes[0].length < 1.6
+            let live = base.clone()
+            live.tracks[0].pan = 0.2
+            let (combined, focus) = merge_performance(base, live, notes, catalog)?
+            assert focus == "keys" && combined.tracks.len() == 1 && combined.tracks[0].pan == 0.2
+            live.tracks[0].notes.push(placed(1.0, 64, 0.5, 95))
+            identify(mut live)
+            let (merged, selected) = merge_performance(base, live, notes, catalog)?
+            assert selected == "take1" && merged.tracks.len() == 2 && merged.tracks[0] == live.tracks[0]
+            live.chords[0] = "G"
+            assert (try merge_performance(base, live, notes, catalog)).is_err()
+        }
+    }
+}
+
+test "voice path prepares the five styles in stereo and stretches a dry take" {
+    provide { std.Unsafe } {
+        provide { Mac, SoundFile, MacMath, vocal.World } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let model = test_tracker()?
+            let pcm = solo_note()
+            let song = Score { bpm: 120.0, chords: ["Dm7", "G7"] }
+            let take = Recording { id: uuid(), bpm: 120.0, start: 0.25 }
+            for style in ["original", "natural", "bright", "deep", "choir"] {
+                take.style = style.clone()
+                let result = prepare_take(pcm, model, take, song)?
+                assert result.start == 6000 && result.left.len() == 48000
+                assert valid_pcm(result.left, 1.0) && root_mean_square(result.left) > 0.01
+                if style == "original" { assert result.left == pcm }
+                if style == "bright" || style == "deep" || style == "choir" {
+                    assert result.right.len() == 48000 && result.right != result.left
+                    assert valid_pcm(result.right, 1.0) && root_mean_square(result.right) > 0.01
+                } else { assert result.right.is_empty() }
+            }
+            take.style = "original"
+            take.bpm = 90.0
+            let fast = prepare_take(pcm, model, take, song)?
+            assert fast.left.len() == 36000 && root_mean_square(fast.left) > 0.01
+            let f0 = dry_pitch(fast.left)?
+            assert (f0[70] - 220.0).abs() < 5.0
+        }
+    }
+}

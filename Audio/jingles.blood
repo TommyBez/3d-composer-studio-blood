@@ -1,0 +1,121 @@
+namespace audio
+
+// A seeded sequence of contacts excites different pieces of metal. Slow
+// movement controls the number of impacts. The resonances are independent
+// of their rate, so an accented shake is brighter as well as louder.
+@derive(Copy)
+pub struct Jingles {
+    modes: [Bank; 2]
+    rng: Noise
+    // Seven pieces of metal. The last lane stays silent.
+    hits: [f32; 8]
+    contact: f32
+    damping: f32
+    energy: f32
+    rate: f32
+    second: f32
+    time: f32
+    speed: f32
+    reversing: bool
+    gain: f32
+}
+
+pub fn Jingles.new(key: u32, sr: f32, seed: u32, color: f32, velocity: f32) -> Jingles needs { Math } {
+    let cymbal = (key is 42 | 46 | 49)
+    let snare = key == 38
+    let reversing = key == 54 || key == 70 || snare
+    let rng = Noise { state: seed.rotate_left(11) | 1 }
+    let freqs: [f32; 7] = if snare {
+        [2890.0, 3270.0, 3690.0, 4251.0, 4540.0, 4710.0, 5390.0]
+    } else if cymbal {
+        [3350.0, 4159.0, 4540.0, 4680.0, 5379.0, 6430.0, 8240.0]
+    } else if key == 54 {
+        [3980.0, 5200.0, 7030.0, 8430.0, 9850.0, 10480.0, 12690.0]
+    } else {
+        [2930.0, 4320.0, 5460.0, 5880.0, 6550.0, 8040.0, 11270.0]
+    }
+    let q: f32 = if key == 70 { 3.0 } else if cymbal { 11.7 } else if snare { 7.5 } else { 18.0 }
+    let filters = [Filter.new(freqs[0], q, sr); 7]
+    for i in 0..7u64 {
+        filters[i] = Filter.new(freqs[i] * (0.89 + 0.22 * color + 0.016 * rng.next()), q, sr)
+    }
+    Jingles {
+        modes: [Bank.new([filters[0], filters[1], filters[2], filters[3]]),
+                Bank.new([filters[4], filters[5], filters[6], filters[6]])],
+        rng,
+        hits: [0.0; 8],
+        contact: pole(if cymbal { 0.0039 } else { 0.0016 }, sr),
+        damping: pole(
+            if cymbal {
+                0.37
+            } else if snare {
+                0.046
+            } else {
+                0.031
+            },
+            sr,
+        ),
+        energy: if cymbal { 0.64 + velocity * 0.24 } else { 0.99 },
+        rate: (if cymbal {
+            1550.0
+        } else if key == 70 {
+            6230.0
+        } else {
+            2770.0
+        }) / sr,
+        second: if snare {
+            0.024 + 0.006 * rng.next()
+        } else {
+            0.028 + 0.014 * rng.next()
+        },
+        time: 0.0,
+        speed: 1.0 / sr,
+        reversing,
+        gain: if cymbal {
+            0.073
+        } else if snare {
+            0.071
+        } else {
+            0.307
+        },
+    }
+}
+
+pub fn Jingles.is_silent(voice: Jingles) -> bool {
+    !voice.reversing && voice.energy * voice.gain < INAUDIBLE
+}
+
+pub fn Jingles.render(mut voice: Jingles, mut left: [f32; 32], mut right: [f32; 32]) {
+    for i in 0..CHUNK {
+        let (a, b) = voice.tick()
+        left[i] += a
+        right[i] += b
+    }
+}
+
+priv fn Jingles.tick(mut voice: Jingles) -> (f32, f32) {
+    voice.time += voice.speed
+    voice.energy *= voice.damping
+    if voice.reversing && voice.time > voice.second {
+        voice.energy += 0.45
+        voice.reversing = false
+    }
+    let probability = voice.rate * (0.38 + 0.62 * voice.energy)
+    if voice.rng.next() < 2.0 * probability - 1.0 {
+        let bin = (voice.rng.state.rotate_left(16) % 7).to_u64()
+        voice.hits[bin] = (voice.hits[bin] + 0.72 + voice.rng.next() * 0.43).min(1.63)
+    }
+    let noise = splat(voice.rng.next())
+    let contact = splat(voice.contact)
+    let bands = [splat(0.0); 2]
+    for i in 0..2u64 {
+        let hit = load4(voice.hits, i * 4)
+        bands[i] = voice.modes[i].tick(noise * hit).1
+        store4(hit * contact, mut voice.hits, i * 4)
+    }
+    // Even pieces lean to one side and odd ones to the other.
+    let even = quad([0.39, -0.42, 0.39, -0.42])
+    let (center, side) = sums((bands[0] + bands[1]), (bands[0] + bands[1]) * even)
+    let amp = voice.energy * voice.gain
+    ((center - side) * amp, (center + side) * amp)
+}

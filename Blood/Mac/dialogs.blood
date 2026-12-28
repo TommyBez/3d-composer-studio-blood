@@ -1,0 +1,154 @@
+namespace orbita
+
+priv fn file_types(extensions: [str]) -> Obj needs { Mac } {
+    let list = array()
+    for ext in extensions {
+        let type = if ext == "audio" { cls(c"UTType").one(c"typeWithIdentifier:",ns("public.audio")) }
+            else { cls(c"UTType").one(c"typeWithFilenameExtension:",ns(ext)) }
+        list.add(type)
+    }
+    list
+}
+
+priv fn open_dialog(audio: bool) -> Obj needs { Mac } {
+    let panel = cls(c"NSOpenPanel").get(c"openPanel")
+    let title = if audio { "Choose an audio recording" } else { "Open a project or MIDI sequence" }
+    let types = if audio { file_types(["audio"]) } else { file_types(["orbita","mid","midi"]) }
+    if types.count() > 0 { panel.put(c"setAllowedContentTypes:",types) }
+    panel.put(c"setTitle:",ns(title))
+    panel.set_flag(c"setAllowsMultipleSelection:",false)
+    if panel.word(c"runModal") == 1 { panel.get(c"URL") } else { Obj {} }
+}
+
+priv fn save_dialog(title: str, file: str, ext: str) -> Obj needs { Mac } {
+    let panel = cls(c"NSSavePanel").get(c"savePanel")
+    panel.put(c"setTitle:",ns(title))
+    panel.put(c"setNameFieldStringValue:",ns("$file.$ext"))
+    let types = file_types([ext.clone()])
+    if types.count() > 0 { panel.put(c"setAllowedContentTypes:",types) }
+    panel.set_flag(c"setCanCreateDirectories:",true)
+    if panel.word(c"runModal") == 1 { panel.get(c"URL") } else { Obj {} }
+}
+
+priv fn choose_destination(st: Studio, kind: str) -> Obj needs { Mac } {
+    if kind == "stems" {
+        let panel = cls(c"NSOpenPanel").get(c"openPanel")
+        panel.put(c"setTitle:",ns("Choose a destination for the stems"))
+        panel.put(c"setPrompt:",ns("Export Stems"))
+        panel.set_flag(c"setCanChooseFiles:",false)
+        panel.set_flag(c"setCanChooseDirectories:",true)
+        panel.set_flag(c"setCanCreateDirectories:",true)
+        if panel.word(c"runModal") != 1 { return Obj {} }
+        return stem_folder(panel.get(c"URL"),st.book.song.title)
+    }
+    save_dialog("Export ${export_title(kind)}",safe_name(st.book.song.title),export_extension(kind))
+}
+
+priv fn ask_user(title: str, message: str, buttons: [str], warning: bool) -> u64 needs { Mac } {
+    let alert = make(c"NSAlert")
+    alert.put(c"setMessageText:",ns(title))
+    alert.put(c"setInformativeText:",ns(message))
+    alert.set_int(c"setAlertStyle:",if warning { 0 } else { 1 })
+    for name in buttons {
+        let button = alert.one(c"addButtonWithTitle:",ns(name))
+        if name == "Cancel" { button.put(c"setKeyEquivalent:",ns("\u{1b}")) }
+        if name == "Discard Changes" { button.set_flag(c"setHasDestructiveAction:",true) }
+    }
+    alert.word(c"runModal")
+}
+
+priv fn save_current(mut st: Studio, rename: bool) -> bool needs { Mac, Disk, audio.Words, std.Unsafe } {
+    release_keys(mut st)
+    let url = if rename { Obj {} } else { st.book.document }
+    if url.nil() {
+        if st.testing { return false }
+        url = save_dialog("Save Orbita Project",safe_name(st.book.song.title),"orbita")
+    }
+    if url.nil() { return false }
+    if (try save_book(mut st,url)) is .Err(err) { show(mut st,explanation(err),true); return false }
+    true
+}
+
+priv fn prompt_save(mut st: Studio, title: str, detail: str) -> bool needs { Mac, Disk, audio.Words, std.Unsafe } {
+    if !st.book.dirty || st.testing { return true }
+    let result = ask_user("Save “${st.book.song.title}” before $title?",detail,["Save","Cancel","Discard Changes"],false)
+    if result == 1000 { return save_current(mut st,false) }
+    result == 1002
+}
+
+priv fn can_replace(mut st: Studio) -> bool needs { Mac, Disk, audio.Words, std.Unsafe } {
+    if !st.testing && working(st) {
+        let detail = "This cancels the pending recording or command. You can save completed edits before switching."
+        if ask_user("Switch projects while work is in progress?",detail,["Keep Working","Switch Projects"],true) != 1001 {
+            return false
+        }
+    }
+    release_keys(mut st)
+    prompt_save(mut st,"switching projects","Switching projects replaces the automatic recovery copy.")
+}
+
+priv fn can_quit(mut st: Studio) -> bool needs { Mac, Disk, audio.Words, std.Unsafe } {
+    if !st.testing && (working(st) || !st.jobs.export_task.nil()) {
+        let detail = "Quitting cancels unfinished recordings, commands and exports. Completed edits will be kept."
+        if ask_user("Quit while work is in progress?",detail,["Keep Working","Quit"],true) != 1001 { return false }
+    }
+    release_keys(mut st)
+    if st.jobs.recovery.blocked {
+        return prompt_save(mut st,"quitting","Automatic recovery is unavailable, so unsaved changes will be lost.")
+    }
+    if (try flush_recovery(mut st)) is .Err(error) {
+        if !st.book.dirty { return true }
+        if st.testing { return false }
+        let title = "Automatic recovery failed. Save your changes before closing?"
+        let response = ask_user(title,explanation(error),["Save As…","Cancel","Discard Changes"],true)
+        if response == 1000 { return save_current(mut st,true) }
+        return response == 1002
+    }
+    true
+}
+
+priv fn open_url(mut st: Studio, url: Obj, mode: str) needs { Engine, std.Unsafe } {
+    if url.nil() { return }
+    let ext = std.text.ascii_lower_str(url.get(c"pathExtension").text())
+    let score = ext == "orbita" || ext == "mid" || ext == "midi"
+    if !mode.is_empty() || !score {
+        import_recording(mut st,url,if mode.is_empty() { "vocal" } else { mode })
+    } else if st.jobs.pending_file.nil() && can_replace(mut st) { read_book(mut st,url) }
+}
+
+priv fn save_original(mut st: Studio, id: str, url: Obj) needs { Mac, Disk, SoundFile } fails { Problem } {
+    if url.nil() { return }
+    let .Some(i) = track_index(st.book.song,id) else { return }
+    let .Some(source) = st.book.song.tracks[i].take else { return }
+    let dry = samples_of(st.book.media.item(source.id))
+    if dry.is_empty() { fail .Notice("The original recording is unavailable.") }
+    let stereo = Stereo { left: dry.clone(), right: move dry }
+    let stage = staging_file(url)
+    defer discard_stage(stage)
+    write_wav(stereo,stage,Obj {})?
+    commit_file(stage,url)?
+    show(mut st,"Original exported",false)
+}
+
+priv fn project_action(mut st: Studio, item: Target) needs { StudioServices, std.Unsafe } fails { Problem } {
+    match item.action {
+        "new" | "emptyProject" => if can_replace(mut st) { load_book(mut st,Score {},Obj {},Obj {},false,false)? }
+        "save" | "saveAs" => { let _ = save_current(mut st,item.action == "saveAs") }
+        "open" | "import" => if !st.testing {
+            let sound = item.action == "import"
+            let url = open_dialog(sound)
+            let mode = if sound && item.id.is_empty() { "vocal" } else { item.id.clone() }
+            open_url(mut st,url,mode)
+        }
+        "saveTake" => if !st.testing && track_index(st.book.song,item.id) is .Some(i) {
+            let name = safe_name(st.book.song.tracks[i].name)
+            let url = save_dialog("Save original take","$name Original","wav")
+            save_original(mut st,item.id,url)?
+        }
+        "licenses" => if !st.testing {
+            let path = st.library.root.child("Licenses")
+            cls(c"NSWorkspace").get(c"sharedWorkspace").put(c"activateFileViewerSelectingURLs:",objects([path]))
+        }
+        _ => {}
+    }
+}

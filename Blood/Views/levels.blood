@@ -1,0 +1,173 @@
+namespace orbita
+
+priv fn db_label(level: f64, master: bool) -> str needs { MacMath } {
+    let factor = if master { 20.0f64 } else { 40.0f64 }
+    let db = if level < 0.001 { "−∞" } else { fixed_decimal(factor*MacMath.log10(level),1) }
+    if master { "$db dB" } else { db }
+}
+
+priv fn signed_db(v: f64, places: u8) -> str {
+    let db = fixed_decimal(v,places)
+    if v < 0.0 { "$db dB" } else { "+$db dB" }
+}
+
+priv fn control_value(key: str, v: f64) -> str {
+    if key == "low" || key == "high" { return signed_db(v,1) }
+    if key == "pan" {
+        let n = (v*200.0-100.0).round().to_i64()
+        if n == 0 { return "C" }
+        return if n < 0 { "L ${0-n}" } else { "R $n" }
+    }
+    "${(v*100.0).round().to_i64()}%"
+}
+
+// A meter is a fixed row of dim segments plus a second, lit copy clipped
+// to the current peak. Only the clip changes while the song plays.
+priv struct LevelMeter {
+    box: Box
+    channel: u64
+    vertical: bool
+    ink: u32
+    bins: u64
+    clip: Obj = Obj {}
+    lit: u64 = 0
+}
+
+priv fn paint_meter(c: Canvas, m: LevelMeter, lit: bool) needs { Graphics } {
+    let b = m.box
+    let step = (if m.vertical { b.h } else { b.w })/m.bins.to_f64()
+    for j in 0..m.bins {
+        let at = j.to_f64()*step
+        let piece = if m.vertical { rect(b.x,b.bottom()-at-step,b.w,step-1.0) }
+            else { rect(b.x+at,b.y,step-1.0,b.h) }
+        let progress = j.to_f64()/m.bins.to_f64()
+        let color = if !lit { WHITE } else if progress > 0.964 { ALERT } else if progress > 0.86 { 0xffcd6b } else { m.ink }
+        round_box(c,piece,0.4,color,if lit { 1.0 } else { 0.115 })
+    }
+}
+
+priv fn gain_display(c: Canvas, mut meters: Vec<LevelMeter>, b: Box, first: u64, stereo: bool, upright: bool, ink: u32)
+    needs { Graphics } {
+    let count = if stereo { 2u64 } else { 1u64 }
+    let span = if upright { b.h } else { b.w }
+    let extent = if upright { b.w } else { b.h }
+    if span < 6.0 || extent <= 2.0*(count-1).to_f64() { return }
+    let thick = (extent-2.0*(count-1).to_f64())/count.to_f64()
+    let bins = std.num.max(6u64,(span/4.0).to_u64())
+    for ch in 0..count {
+        let offset = ch.to_f64()*(thick+2.0)
+        let box = if upright { rect(b.x+offset,b.y,thick,b.h) } else { rect(b.x,b.y+offset,b.w,thick) }
+        if !box.overlap(c.bounds).valid() { continue }
+        let m = LevelMeter { box, channel: first+ch, vertical: upright, ink, bins }
+        paint_meter(c,m,false)
+        meters.push(move m)
+    }
+}
+
+priv fn mount_meters(mut tile: Tile, move meters: Vec<LevelMeter>, scale: f64, cache: Obj)
+    needs { Paint, std.Unsafe } fails { Problem } {
+    for old in tile.meters { old.clip.send(c"removeFromSuperlayer") }
+    tile.meters = move meters
+    if tile.meters.is_empty() { return }
+    tile.layer.set_flag(c"setMasksToBounds:",true)
+    for m in mut tile.meters {
+        let b = m.box
+        let c = begin_canvas(b,scale,cache)?
+        paint_meter(c,m,true)
+        let image = end_canvas(c)
+        defer Graphics.free(image)
+        let bar = cls(c"CALayer").get(c"layer")
+        bar.set_box(c"setFrame:",rect(0.0,0.0,b.w,b.h))
+        bar.set_float(c"setContentsScale:",scale)
+        bar.put(c"setContents:",image)
+        let clip = cls(c"CALayer").get(c"layer")
+        clip.set_flag(c"setMasksToBounds:",true)
+        clip.set_flag(c"setHidden:",true)
+        clip.put(c"addSublayer:",bar)
+        tile.layer.put(c"addSublayer:",clip)
+        m.clip = clip
+    }
+}
+
+priv fn update_meters(mut tile: Tile, st: Studio) needs { Mac, MacMath } {
+    for m in mut tile.meters {
+        let peak = st.equipment.levels[m.channel].to_f64()
+        let unit = (20.0*MacMath.log10(peak.max(0.00001))+48.0)/48.0
+        let lit = (unit.clamp(0.0,1.0)*m.bins.to_f64()).ceil().to_u64()
+        if lit == m.lit { continue }
+        m.lit = lit
+        m.clip.set_flag(c"setHidden:",lit == 0)
+        if lit == 0 { continue }
+        let b = m.box
+        let fraction = lit.to_f64()/m.bins.to_f64()
+        let w = if m.vertical { b.w } else { b.w*fraction }
+        let h = if m.vertical { b.h*fraction } else { b.h }
+        m.clip.set_box(c"setFrame:",rect(b.x-tile.bounds.x,tile.bounds.bottom()-b.bottom(),w,h))
+    }
+}
+
+priv fn slider(key: str, id: str, b: Box, tip: str, value: f64, reset: f64, low: f64, high: f64, thumb: f64) -> Target {
+    Target { action: "fader", key: key.clone(), id: id.clone(), box: b, rail: b, tip: tip.clone(), value, reset, low, high, thumb }
+}
+
+priv fn fader(c: Canvas, mut hits: Vec<Target>, ui: Interface, move item: Target, rgb: u32, center: bool) needs { Paint } {
+    let b = item.box
+    let size = item.thumb
+    let span = (b.w-size).max(1.0)
+    let pos = ((item.value-item.low)/(item.high-item.low)).clamp(0.0,1.0)*span
+    let base = if center { span*0.5 } else { 0.0 }
+    let held = ui.drag.target.action == "fader" && ui.drag.target.key == item.key &&
+        ui.drag.target.id == item.id && ui.drag.target.box == b
+    let lit = held || b.contains(ui.mouse) && (ui.panel.kind.is_empty() || item.action == "panelFader")
+    round_box(c,rect(b.x,b.cy()-1.5,b.w,3.0),1.5,WHITE,0.115)
+    round_box(c,rect(b.x+pos.min(base),b.cy()-1.5,(pos-base).abs()+size*0.5,3.0),1.5,rgb,if lit { 1.0 } else { 0.8 })
+    shadow(c,2.0,1.0,0.38)
+    disc(c,b.x+pos+size*0.5,b.cy(),if held { size*1.24 } else { size },if lit { WHITE } else { rgb },1.0)
+    uncrop(c)
+    hits.push(move item)
+}
+
+priv fn rail_value(t: Target, anchor: XY, p: XY, precise: bool) -> f64 {
+    let span = (t.rail.w-t.thumb).max(1.0)
+    let range = t.high-t.low
+    let value = if precise { t.value+(p.x-anchor.x)/span*range*0.125 }
+        else { t.low+(p.x-t.rail.x-t.thumb/2.0)/span*range }
+    value.clamp(t.low,t.high)
+}
+
+priv fn knob(c: Canvas, mut hits: Vec<Target>, ui: Interface, b: Box, id: str, key: str, title: str, v: f64,
+             reset: f64, rgb: u32) needs { Paint } {
+    let eq = key == "low" || key == "high"
+    let low = if eq { -12.0f64 } else { 0.0f64 }
+    let high = if eq { 12.0f64 } else if key == "width" { 2.0f64 } else { 1.0f64 }
+    let text = control_value(key,v)
+    let size = if b.w > 142.0 { 12.0f64 } else { 11.0f64 }
+    let cap = rect(b.x,b.y,b.w,15.0)
+    label(c,title,cap,size,REGULAR,BRIGHT)
+    digits(c,text,cap,11.0,REGULAR,QUIET,1)
+    let bar = rect(b.x,b.y+17.0,b.w,16.0)
+    let item = slider(key,id,bar,"$title · $text",v,reset,low,high,8.0)
+    fader(c,mut hits,ui,move item,rgb,eq || key == "pan")
+}
+
+priv fn mute_solo(c: Canvas, mut hits: Vec<Target>, ui: Interface, t: Track, x: f64, y: f64) needs { Paint } {
+    for k in 0..2u64 {
+        let b = rect(x+25.0*k.to_f64(),y-10.0,21.0,20.0)
+        let mute = k == 0
+        let on = if mute { t.mute } else { t.solo }
+        let over = hot(ui,b)
+        let bg = if !on { WHITE } else if mute { ALERT } else { 0xffe07a }
+        let text = if on { WELL } else if over { BRIGHT } else { QUIET }
+        plate(c,b,5.0,bg,if on { 1.0 } else if over { 0.13 } else { 0.035 },if on { 0.0 } else { 0.055 })
+        centered(c,if mute { "M" } else { "S" },b,10.5,BOLD,text)
+        let hint = if mute { if on { "Unmute" } else { "Mute" } } else if on { "Unsolo" } else { "Solo" }
+        specify(mut hits,b,if mute { "mute" } else { "solo" },t.id,0,"$hint ${t.name}")
+    }
+}
+
+priv fn fit_hits(mut hits: Vec<Target>, begin: u64, viewport: Box) {
+    for i in begin..hits.len() {
+        let visible = hits[i].box.overlap(viewport)
+        hits[i].box = visible
+    }
+}

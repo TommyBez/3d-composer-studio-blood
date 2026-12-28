@@ -1,0 +1,249 @@
+namespace orbita
+
+// Resolve the method implementation before each typed call. On arm64 a
+// double returns in d0 and an object returns in x0. Blood 0.0.22 and LLVM
+// can merge distinct declarations of objc_msgSend under -O3. A typed IMP
+// preserves the per-selector ABI, including homogeneous geometry structs.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Obj { pub raw: u64 = 0 }
+
+@repr(C) @derive(Copy, Eq)
+pub struct XY { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+@repr(C) @derive(Copy, Eq)
+pub struct Box { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub extern service Mac {
+    fn accessibility(target: Obj, notification: Obj) = "NSAccessibilityPostNotification"
+    fn metaclass(object: Obj) -> Obj = "object_getClass"
+    fn lookup(cls: Obj, sel: u64) -> u64 = "class_getMethodImplementation"
+    fn cls(name: std.ffi.CStr) -> Obj = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn alloc_class(base: Obj, name: std.ffi.CStr, extra: u64) -> Obj = "objc_allocateClassPair"
+    fn method(cls: Obj, selector: u64, address: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register(cls: Obj) = "objc_registerClassPair"
+    fn associated(object: Obj, key: u64) -> Obj = "objc_getAssociatedObject"
+    fn associate(object: Obj, key: u64, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    fn enter(object: Obj) -> i32 = "objc_sync_enter"
+    fn leave(object: Obj) -> i32 = "objc_sync_exit"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(token: u64) = "objc_autoreleasePoolPop"
+    fn keep(object: Obj) -> Obj = "objc_retain"
+    fn drop(object: Obj) = "objc_release"
+    fn auto(object: Obj) -> Obj = "objc_autorelease"
+
+    @indirect fn get(fp: u64, object: Obj, sel: u64) -> Obj
+    @indirect fn get1(fp: u64, object: Obj, sel: u64, a: Obj) -> Obj
+    @indirect fn get2(fp: u64, object: Obj, sel: u64, a: Obj, b: Obj) -> Obj
+    @indirect fn get3(fp: u64, object: Obj, sel: u64, a: Obj, b: Obj, c: Obj) -> Obj
+    @indirect fn getn(fp: u64, object: Obj, sel: u64, n: u64) -> Obj
+    @indirect fn getd(fp: u64, object: Obj, sel: u64, d: f64) -> Obj
+    @indirect fn getr(fp: u64, object: Obj, sel: u64, move rect: Box) -> Obj
+    @indirect fn getp(fp: u64, object: Obj, sel: u64, move pair: XY) -> Obj
+    @indirect fn bool(fp: u64, object: Obj, sel: u64) -> bool
+    @indirect fn query(fp: u64, object: Obj, sel: u64, a: Obj) -> bool
+    @indirect fn word(fp: u64, object: Obj, sel: u64) -> u64
+    @indirect fn real(fp: u64, object: Obj, sel: u64) -> f64
+    @indirect fn pair(fp: u64, object: Obj, sel: u64) -> XY
+    @indirect fn rect(fp: u64, object: Obj, sel: u64) -> Box
+    @indirect fn send(fp: u64, object: Obj, sel: u64)
+    @indirect fn put(fp: u64, object: Obj, sel: u64, a: Obj)
+    @indirect fn put2(fp: u64, object: Obj, sel: u64, a: Obj, b: Obj)
+    @indirect fn put3(fp: u64, object: Obj, sel: u64, a: Obj, b: Obj, c: Obj)
+    @indirect fn setb(fp: u64, object: Obj, sel: u64, a: bool)
+    @indirect fn setn(fp: u64, object: Obj, sel: u64, a: u64)
+    @indirect fn setd(fp: u64, object: Obj, sel: u64, a: f64)
+    @indirect fn setp(fp: u64, object: Obj, sel: u64, move pair: XY)
+    @indirect fn setr(fp: u64, object: Obj, sel: u64, move rect: Box)
+    @indirect fn utf8(fp: u64, object: Obj, sel: u64) -> Option<std.ffi.CStr>
+    @indirect fn string(fp: u64, object: Obj, sel: u64, bytes: [u8], encoding: u64) -> Obj
+    @indirect fn data(fp: u64, object: Obj, sel: u64, bytes: [u8]) -> Obj
+    @indirect fn read(fp: u64, object: Obj, sel: u64, mut bytes: [u8])
+    fn log(text: std.ffi.CStr) -> i32 = "puts"
+    fn quit(code: i32) = "exit"
+    fn now() -> f64 = "CFAbsoluteTimeGetCurrent"
+    fn ticks() -> u64 = "mach_absolute_time"
+}
+
+priv fn imp(obj: Obj, selector: u64) -> u64 needs { Mac } {
+    assert !obj.nil()
+    Mac.lookup(Mac.metaclass(obj), selector)
+}
+priv fn cls(name: std.ffi.CStr) -> Obj needs { Mac } { Mac.cls(name) }
+priv fn sel(name: std.ffi.CStr) -> u64 needs { Mac } { Mac.sel(name) }
+
+pub fn Obj.nil(obj: Obj) -> bool { obj.raw == 0 }
+pub fn Obj.get(obj: Obj, key: std.ffi.CStr) -> Obj needs { Mac } {
+    if obj.nil() { return Obj {} }
+    let s = sel(key)
+    Mac.get(imp(obj, s), obj, s)
+}
+pub fn Obj.one(obj: Obj, key: std.ffi.CStr, arg: Obj) -> Obj needs { Mac } {
+    if obj.nil() { return Obj {} }
+    let s = sel(key)
+    Mac.get1(imp(obj, s), obj, s, arg)
+}
+pub fn Obj.two(obj: Obj, key: std.ffi.CStr, a: Obj, b: Obj) -> Obj needs { Mac } {
+    if obj.nil() { return Obj {} }
+    let s = sel(key)
+    Mac.get2(imp(obj, s), obj, s, a, b)
+}
+pub fn Obj.indexed(obj: Obj, key: std.ffi.CStr, n: u64) -> Obj needs { Mac } {
+    if obj.nil() { return Obj {} }
+    let s = sel(key)
+    Mac.getn(imp(obj, s), obj, s, n)
+}
+pub fn Obj.send(obj: Obj, key: std.ffi.CStr) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.send(imp(obj, s), obj, s)
+}
+pub fn Obj.put(obj: Obj, key: std.ffi.CStr, arg: Obj) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.put(imp(obj, s), obj, s, arg)
+}
+pub fn Obj.put2(obj: Obj, key: std.ffi.CStr, a: Obj, b: Obj) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.put2(imp(obj, s), obj, s, a, b)
+}
+pub fn Obj.set_flag(obj: Obj, key: std.ffi.CStr, b: bool) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.setb(imp(obj, s), obj, s, b)
+}
+pub fn Obj.set_int(obj: Obj, key: std.ffi.CStr, n: u64) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.setn(imp(obj, s), obj, s, n)
+}
+pub fn Obj.set_float(obj: Obj, key: std.ffi.CStr, n: f64) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.setd(imp(obj, s), obj, s, n)
+}
+pub fn Obj.set_pair(obj: Obj, key: std.ffi.CStr, p: XY) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.setp(imp(obj, s), obj, s, p)
+}
+pub fn Obj.set_box(obj: Obj, key: std.ffi.CStr, r: Box) needs { Mac } {
+    if obj.nil() { return }
+    let s = sel(key)
+    Mac.setr(imp(obj, s), obj, s, r)
+}
+pub fn Obj.flag(obj: Obj, key: std.ffi.CStr) -> bool needs { Mac } {
+    if obj.nil() { return false }
+    let s = sel(key)
+    Mac.bool(imp(obj, s), obj, s)
+}
+pub fn Obj.query(obj: Obj, key: std.ffi.CStr, a: Obj) -> bool needs { Mac } {
+    if obj.nil() { return false }
+    let s = sel(key)
+    Mac.query(imp(obj, s), obj, s, a)
+}
+pub fn Obj.word(obj: Obj, key: std.ffi.CStr) -> u64 needs { Mac } {
+    if obj.nil() { return 0 }
+    let s = sel(key)
+    Mac.word(imp(obj, s), obj, s)
+}
+pub fn Obj.double(obj: Obj, key: std.ffi.CStr) -> f64 needs { Mac } {
+    if obj.nil() { return 0.0 }
+    let s = sel(key)
+    Mac.real(imp(obj, s), obj, s)
+}
+pub fn Obj.pair(obj: Obj, key: std.ffi.CStr) -> XY needs { Mac } {
+    if obj.nil() { return XY {} }
+    let s = sel(key)
+    Mac.pair(imp(obj, s), obj, s)
+}
+pub fn Obj.rect(obj: Obj, key: std.ffi.CStr) -> Box needs { Mac } {
+    if obj.nil() { return Box {} }
+    let s = sel(key)
+    Mac.rect(imp(obj, s), obj, s)
+}
+
+// Methods returning Foundation values return a borrow valid through the
+// current autorelease pool. A persistent owner must acquire it explicitly.
+pub fn Obj.keep(obj: Obj) -> Obj needs { Mac } { Mac.keep(obj) }
+pub fn Obj.drop(obj: Obj) needs { Mac } { Mac.drop(obj) }
+pub fn Obj.auto(obj: Obj) -> Obj needs { Mac } { Mac.auto(obj) }
+pub fn Obj.replace(mut slot: Obj, value: Obj) needs { Mac } {
+    let owned = value.keep()
+    slot.drop()
+    slot = owned
+}
+pub fn Obj.clear(mut slot: Obj) needs { Mac } {
+    slot.drop()
+    slot = Obj {}
+}
+pub fn Obj.attach(obj: Obj, key: std.ffi.CStr, value: Obj) needs { Mac } {
+    Mac.associate(obj, sel(key), value, 1)
+}
+pub fn Obj.attached(obj: Obj, key: std.ffi.CStr) -> Obj needs { Mac } {
+    Mac.associated(obj, sel(key))
+}
+
+priv fn alloc(name: std.ffi.CStr) -> Obj needs { Mac } { cls(name).get(c"alloc") }
+priv fn make(name: std.ffi.CStr) -> Obj needs { Mac } { cls(name).get(c"new").auto() }
+priv fn ns(text: str) -> Obj needs { Mac } {
+    let receiver = alloc(c"NSString")
+    let selector = sel(c"initWithBytes:length:encoding:")
+    Mac.string(imp(receiver, selector), receiver, selector, text, 4).auto()
+}
+priv fn data_ref(bytes: [u8]) -> Obj needs { Mac } {
+    let receiver = cls(c"NSData")
+    let selector = sel(c"dataWithBytes:length:")
+    Mac.data(imp(receiver, selector), receiver, selector, bytes)
+}
+pub fn Obj.bytes(obj: Obj) -> Vec<u8> needs { Mac } {
+    let data = Vec.filled(obj.word(c"length"), 0u8)
+    if !data.is_empty() {
+        let s = sel(c"getBytes:length:")
+        Mac.read(imp(obj, s), obj, s, mut data)
+    }
+    data
+}
+pub fn Obj.text(obj: Obj) -> str needs { Mac } {
+    if obj.nil() { return "" }
+    let s = sel(c"UTF8String")
+    if Mac.utf8(imp(obj, s), obj, s) is .Some(bytes) { return bytes.to_str() ?? "" }
+    ""
+}
+pub fn Obj.is_kind(obj: Obj, name: std.ffi.CStr) -> bool needs { Mac } { obj.query(c"isKindOfClass:", cls(name)) }
+priv fn number(value: u64) -> Obj needs { Mac } { cls(c"NSNumber").indexed(c"numberWithUnsignedLongLong:", value) }
+priv fn decimal(value: f64) -> Obj needs { Mac } {
+    let receiver = cls(c"NSNumber")
+    let selector = sel(c"numberWithDouble:")
+    Mac.getd(imp(receiver, selector), receiver, selector, value)
+}
+priv fn dict() -> Obj needs { Mac } { cls(c"NSMutableDictionary").get(c"dictionary") }
+priv fn array() -> Obj needs { Mac } { cls(c"NSMutableArray").get(c"array") }
+pub fn Obj.item(obj: Obj, key: str) -> Obj needs { Mac } { obj.one(c"objectForKey:", ns(key)) }
+pub fn Obj.set(obj: Obj, key: str, value: Obj) needs { Mac } {
+    if value.nil() { obj.put(c"removeObjectForKey:", ns(key)) } else { obj.put2(c"setObject:forKey:", value, ns(key)) }
+}
+pub fn Obj.count(obj: Obj) -> u64 needs { Mac } { obj.word(c"count") }
+pub fn Obj.at(obj: Obj, index: u64) -> Obj needs { Mac } {
+    if index < obj.count() { obj.indexed(c"objectAtIndex:", index) } else { Obj {} }
+}
+pub fn Obj.add(obj: Obj, item: Obj) needs { Mac } { if !item.nil() { obj.put(c"addObject:", item) } }
+priv fn objects(items: [Obj]) -> Obj needs { Mac } {
+    let list = array()
+    for item in items { list.add(item) }
+    list
+}
+priv fn file_url(path: str) -> Obj needs { Mac } { cls(c"NSURL").one(c"fileURLWithPath:", ns(path)) }
+pub fn Obj.path(url: Obj) -> str needs { Mac } { url.get(c"path").text() }
+pub fn Obj.child(url: Obj, name: str) -> Obj needs { Mac } { url.one(c"URLByAppendingPathComponent:", ns(name)) }
+pub fn Obj.parent(url: Obj) -> Obj needs { Mac } { url.get(c"URLByDeletingLastPathComponent") }
+priv fn contents(url: Obj) -> Obj needs { Mac } { cls(c"NSData").one(c"dataWithContentsOfURL:", url) }
+priv fn bundle() -> Obj needs { Mac } { cls(c"NSBundle").get(c"mainBundle") }
+priv fn uuid() -> str needs { Mac } { cls(c"NSUUID").get(c"UUID").get(c"UUIDString").text() }
+priv fn report(text: str) needs { Mac } {
+    let obj = ns(text)
+    let s = sel(c"UTF8String")
+    if !obj.nil() && Mac.utf8(imp(obj, s), obj, s) is .Some(bytes) { let _ = Mac.log(bytes) }
+}
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
+priv fn xy(x: f64, y: f64) -> XY { XY { x, y } }

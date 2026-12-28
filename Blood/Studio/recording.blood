@@ -1,0 +1,161 @@
+namespace orbita
+
+priv const VOCALS_NOT_READY: str = "Recording did not start because vocals were rendering. Try again."
+priv fn awaiting_vocals(st: Studio) -> bool { !st.equipment.clip_job.nil() && !st.equipment.transport.playing }
+
+priv fn listening(st: Studio) -> bool { !st.mic.mode.is_empty() }
+
+priv fn remaining_beats(mic: RecordingState) -> i64 {
+    if mic.count is .Some(clock) && !clock.ready { return beats_left(clock) }
+    0
+}
+
+priv fn clear_input(mut st: Studio) needs { Mac, Workers, objc.BlockRuntime, audio.Words, std.Unsafe } {
+    close_input(st.mic.receiver)
+    st.mic.receiver.clear()
+    if st.book.recording && available(st.equipment) {
+        audio.looping(st.equipment.player.device, st.equipment.repeat)
+        audio.metronome(st.equipment.player.device, st.equipment.click)
+    }
+    st.mic = RecordingState {}
+    st.book.recording = false
+    st.refresh += 1
+}
+
+priv fn cancel_requests(mut st: Studio) needs { StudioServices, std.Unsafe } {
+    if listening(st) { clear_input(mut st) }
+    cancel_composition(mut st.ai)
+    supersede(mut st.jobs.analysis)
+    st.refresh += 1
+}
+
+priv fn stop_listening(mut st: Studio) needs { StudioServices, std.Unsafe } {
+    if st.mic.mode == "command" { clear_input(mut st) }
+    stop_dialogue(mut st.ai)
+    st.refresh += 1
+}
+
+// The Record shortcut and a full take keep an existing hands-free session.
+// Finish, pause or a seek explicitly leave it. A command always ends it.
+priv fn end_recording(mut st: Studio, resuming: bool) needs { StudioServices, std.Unsafe } {
+    if !listening(st) { return }
+    defer clear_input(mut st)
+    if !resuming || st.mic.mode == "command" { st.ai.hands_free = false }
+    if st.mic.mode == "command" {
+        if st.mic.gate.start.is_some() {
+            end_voice(mut st.ai, finish_phrase(mut st.mic.gate))
+        } else if !composing(st.ai) && st.ai.voices.is_empty() {
+            show(mut st, "No command detected", false)
+        }
+        return
+    }
+    if st.mic.take.len() < 4096 {
+        show(mut st, "Recording too short.", false)
+        return
+    }
+    let dry = sound_data(st.mic.take)
+    let backup = dict()
+    backup.set("pcm", dry)
+    backup.set("bpm", decimal(st.book.song.bpm))
+    st.jobs.last_take.replace(backup)
+    let options = TakeRequest {
+        mode: st.mic.mode.clone(), selected: st.mic.track.clone(), quantize: note_grid(st.book), follow: st.book.workspace.follow
+    }
+    begin_analysis(mut st, options, dry, Obj {}, "capture")
+}
+
+priv fn request_input(mut st: Studio, mode: str, continuous: bool) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if listening(st) {
+        if st.mic.mode == "command" && mode != "command" {
+            if st.mic.gate.start.is_some() && !st.ai.voices.is_empty() {
+                if (try st.ai.voices.pop()) is .Ok(stream) { finish_recognition(mut stream, false) }
+            }
+            clear_input(mut st)
+        }
+        else { end_recording(mut st,false); return }
+    }
+    if st.testing || composing(st.ai) || !st.jobs.analysis.nil() || !st.jobs.pending_file.nil() { return }
+    if mode != "command" && !available(st.equipment) {
+        show(mut st, "Preparing instruments…", false)
+        return
+    }
+    if mode != "command" && awaiting_vocals(st) { fail .Notice(VOCALS_NOT_READY) }
+    let key = if mode == "command" { resolve_key()? } else { "" }
+    if mode == "command" { st.ai.hands_free = continuous }
+    st.ai.transcript = ""
+    st.jobs.serial += 1
+    st.mic = RecordingState { mode: mode.clone(), token: st.jobs.serial, credential: move key, input_id: st.input.clone() }
+    st.book.recording = mode != "command"
+    authorize_input(st.inbox, st.mic.token)
+    st.refresh += 1
+}
+
+priv fn grant_input(mut st: Studio, event: Obj) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if st.testing || !listening(st) || st.mic.token != event.token() { return }
+    job_error(event)?
+    if st.mic.mode == "command" { st.mic.detector = new_detector(st.library.root.child("Models"))? }
+    st.mic.receiver.replace(open_input(st.inbox, st.mic.token, st.mic.input_id))
+    st.mic.deadline = Mac.now() + 8.0
+}
+
+priv fn prepare_count(mut st: Studio) needs { Engine, std.Unsafe } fails { Problem } {
+    if !available(st.equipment) { fail .Notice("Start playback before recording.") }
+    schedule_score(mut st)?
+    if awaiting_vocals(st) { fail .Notice(VOCALS_NOT_READY) }
+    st.mic.track = st.book.selected.clone()
+    let device = st.equipment.player.device
+    audio.looping(device, true)
+    audio.metronome(device, true)
+    let last = beats(st.book.song) - bar_span(st.book.song.meter)
+    move_cursor(mut st, last)
+    start_transport(mut st, true)?
+    if !st.equipment.transport.playing { fail .Notice("Start playback before recording.") }
+    let meter = st.book.song.meter
+    let beat = frames_per_beat(st.book.song) * 4.0 / meter.denominator.to_f64()
+    st.mic.latency = compensation(st.equipment.output).to_i64()
+    st.mic.count = .Some(count_in(beat, meter.numerator, st.correction, st.mic.latency))
+    st.mic.limit = std.num.min(28800000u64, frame_count(st.book.song).to_u64())
+}
+
+priv fn capture_take(mut st: Studio, input: [f32], host: f64) needs { StudioServices, std.Unsafe } {
+    let .Some(count) = st.mic.count else { return }
+    let stamp = audio.transport_host(st.equipment.player.device)
+    let output = if stamp == 0 { std.f64.NAN } else { host_seconds(stamp) }
+    let clock = count
+    let skip = skip_count(mut clock, input.len().to_i64(), host, output, audio.latency().to_i64()).to_u64()
+    if clock.ready && !count.ready { audio.metronome(st.equipment.player.device, st.equipment.click) }
+    st.mic.count = .Some(clock)
+    if !clock.ready { return }
+    let n = std.num.min(input.len() - skip, st.mic.limit - st.mic.take.len())
+    st.mic.take.reserve(n)
+    for i in 0..n { st.mic.take.push(input[skip+i]) }
+    if st.mic.take.len() == st.mic.limit { end_recording(mut st,true) }
+}
+
+priv fn receive_input(mut st: Studio, input: [f32], host: f64) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !listening(st) || input.is_empty() { return }
+    if meter_input(mut st.mic.meter, input, mut st.mic.peaks) { st.refresh += 1 }
+    if !st.mic.received {
+        st.mic.received = true
+        if st.book.recording { prepare_count(mut st)? }
+    }
+    if st.mic.mode == "command" {
+        let result = command_samples(mut st.ai, mut st.mic.gate, mut st.mic.detector, st.mic.credential, input)?
+        match result {
+            .Waiting => {}
+            .Detected => if !st.ai.hands_free { clear_input(mut st) }
+            .Timeout => {
+                clear_input(mut st)
+                show(mut st, "No speech detected. Check the input level.", false)
+            }
+        }
+    } else { capture_take(mut st, input, host) }
+}
+
+priv fn microphone_packet(mut st: Studio, event: Obj) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !listening(st) || event.token() != st.mic.token { return }
+    job_error(event)?
+    let host = event.item("host")
+    let stamp = if host.nil() { std.f64.NAN } else { host.double(c"doubleValue") }
+    receive_input(mut st, samples_of(event.item("pcm")), stamp)?
+}

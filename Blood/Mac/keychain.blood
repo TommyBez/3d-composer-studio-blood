@@ -1,0 +1,73 @@
+namespace orbita
+
+priv extern service Vault {
+    @c_symbol("kSecClass") fn item_class() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecClassGenericPassword") fn password() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecAttrAccount") fn account() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecAttrService") fn service_name() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecReturnData") fn return_data() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecValueData") fn data() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecAttrAccessible") fn access() -> std.ffi.Ptr<Obj>
+    @c_symbol("kSecAttrAccessibleWhenUnlockedThisDeviceOnly") fn local() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<Obj>
+    fn find(query: Obj, mut result: Obj) -> i32 = "SecItemCopyMatching"
+    fn update(query: Obj, attributes: Obj) -> i32 = "SecItemUpdate"
+    fn add(item: Obj, unused: u64) -> i32 = "SecItemAdd"
+    fn delete(query: Obj) -> i32 = "SecItemDelete"
+}
+
+// Resolve relative to the application, never to an open document or cwd.
+priv fn development_key() -> Option<str> needs { Mac } {
+    let process = cls(c"NSProcessInfo").get(c"processInfo")
+    let env = process.get(c"environment").item(KEY_NAME)
+    if !env.nil() && clean_key(env.text()) is .Some(k) { return .Some(k.clone()) }
+    let app = bundle().get(c"bundleURL")
+    let dist = app.parent()
+    if app.get(c"pathExtension").text() != "app" || dist.get(c"lastPathComponent").text() != "dist" { return .None }
+    let file = contents(dist.parent().child(".env.local"))
+    if file.nil() || file.word(c"length") >= 65536 { return .None }
+    key_in_file(file.bytes())
+}
+
+priv fn key_record() -> Obj needs { Mac, Vault, std.Unsafe } {
+    let record = dict()
+    record.put2(c"setObject:forKey:", Vault.password().read(), Vault.item_class().read())
+    record.put2(c"setObject:forKey:", ns(KEY_SERVICE), Vault.service_name().read())
+    record.put2(c"setObject:forKey:", ns(KEY_NAME), Vault.account().read())
+    record
+}
+
+priv fn resolve_key() -> str needs { Mac, Vault, std.Unsafe } fails { Problem } {
+    if development_key() is .Some(key) { return key.clone() }
+    let query = key_record()
+    query.put2(c"setObject:forKey:", Vault.yes().read(), Vault.return_data().read())
+    let result = Obj {}
+    if Vault.find(query, mut result) == 0 {
+        defer result.drop()
+        if result.is_kind(c"NSData") && result.word(c"length") < 1024 {
+            let text = std.text.from_utf8_slice(result.bytes()) ?? ""
+            if clean_key(text) is .Some(value) { return value.clone() }
+        }
+    }
+    fail .Notice("Add your AI Gateway key in Settings to use the composer.")
+}
+
+priv fn store_key(text: str) needs { Mac, Vault, std.Unsafe } fails { Problem } {
+    let .Some(key) = clean_key(text) else { fail .Notice("Check the AI Gateway key.") }
+    let record = key_record()
+    let data = data_ref(key)
+    let attributes = dict()
+    attributes.put2(c"setObject:forKey:", data, Vault.data().read())
+    let code = Vault.update(record, attributes)
+    if code == -25300 {
+        record.put2(c"setObject:forKey:", data, Vault.data().read())
+        record.put2(c"setObject:forKey:", Vault.local().read(), Vault.access().read())
+        code = Vault.add(record, 0)
+    }
+    if code != 0 { fail .Notice("The key could not be saved to Keychain.") }
+}
+
+priv fn forget_key() needs { Mac, Vault, std.Unsafe } fails { Problem } {
+    let code = Vault.delete(key_record())
+    if code != 0 && code != -25300 { fail .Notice("The key could not be removed from Keychain.") }
+}

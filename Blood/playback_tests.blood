@@ -1,0 +1,17 @@
+namespace orbita
+
+test "scheduled frames follow swing, stable unisons and loop boundaries" {
+    let clock = Timing { span: 24000.0, swing: 0.6, humanize: 0.0, grid: 0.25, frames: 96000, identity: strip_identity("keys"), kit: false }
+    let key = Key { at: 0.25, length: 0.5, pitch: 60, velocity: 127 }
+    let notes: [Key; 4] = [key, Key { pitch: 57, ..key }, key, Key { at: 3.99999, ..key }]
+    let output: Vec<Event> = [perform(clock, key, 0) for _ in 0..4u64]
+    assert order_performance(clock, notes, mut output.view_of_mut())
+    assert output[0].frame == 7200
+    assert output[0].length == 12000
+    assert output[0].velocity == 1.0
+    assert output[0].index == 1
+    assert output[1].index == 0
+    assert output[2].index == 2
+    assert output[3].frame == 95999
+    assert output[2].seed != output[1].seed
+}

@@ -1,0 +1,130 @@
+namespace orbita
+
+priv extern service Network {
+    @c_symbol("orb_refuse_redirect")
+    fn redirect() -> std.ffi.CFn<fn(Obj, u64, Obj, Obj, Obj, Obj, u64) -> ()>
+    @indirect fn respond(fp: u64, block: u64, url_request: Obj)
+    @objc_block("once")
+    fn reply(handler: (Obj, Obj, Obj) -> ()) -> objc.OnceBlock<fn(Obj, Obj, Obj) -> ()>
+    @objc_block("once")
+    fn message(handler: (Obj, Obj) -> ()) -> objc.OnceBlock<fn(Obj, Obj) -> ()>
+    @objc_block("once")
+    fn sent(handler: Obj -> ()) -> objc.OnceBlock<fn(Obj) -> ()>
+    @indirect fn post(fp: u64, session: Obj, sel: u64, request: Obj, handler: objc.OnceBlock<fn(Obj, Obj, Obj) -> ()>) -> Obj
+    @indirect fn receive(fp: u64, socket: Obj, sel: u64, handler: objc.OnceBlock<fn(Obj, Obj) -> ()>)
+    @indirect fn send(fp: u64, socket: Obj, sel: u64, data: Obj, handler: objc.OnceBlock<fn(Obj) -> ()>)
+    @indirect fn close(fp: u64, socket: Obj, sel: u64, code: i64, reason: Obj)
+}
+
+// The system supplies this completion block solely for the duration of the
+// delegate callback. Passing nil rejects every redirect, including same-host.
+@c_fn("orb_refuse_redirect")
+priv fn refuse_redirect(receiver: Obj, selector: u64, session: Obj, task: Obj, response: Obj, request: Obj, block: u64) {
+    if block == 0 { return }
+    provide { std.Unsafe } {
+        provide { Network } {
+            let invoke = std.ffi.Ptr.from_raw<u64>(block).read_at(2)
+            Network.respond(invoke, block, Obj {})
+        }
+    }
+}
+
+priv fn web_session() -> Obj needs { Mac, Network } {
+    let delegate = cls(c"OrbitaNetworkDelegate")
+    if delegate.nil() {
+        delegate = Mac.alloc_class(cls(c"NSObject"), c"OrbitaNetworkDelegate", 0)
+        install(delegate, c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:",
+            Network.redirect().raw(), c"v@:@@@@@?")
+        Mac.register(delegate)
+    }
+    let settings = cls(c"NSURLSessionConfiguration").get(c"ephemeralSessionConfiguration")
+    settings.put(c"setURLCache:", Obj {})
+    settings.set_flag(c"setHTTPShouldSetCookies:", false)
+    settings.set_float(c"setTimeoutIntervalForRequest:", 80.0)
+    settings.set_float(c"setTimeoutIntervalForResource:", 140.0)
+    let session = cls(c"NSURLSession")
+    let s = sel(c"sessionWithConfiguration:delegate:delegateQueue:")
+    Mac.get3(imp(session, s), session, s, settings, delegate.get(c"new").auto(), Obj {})
+}
+
+priv fn web_url(url: str) -> Obj needs { Mac } { cls(c"NSURL").one(c"URLWithString:", ns(url)) }
+
+priv fn message_request(body: str, api_key: str, affinity: str) -> Obj needs { Mac } {
+    let req = cls(c"NSMutableURLRequest").one(c"requestWithURL:", web_url("${GATEWAY}messages"))
+    let set = c"setValue:forHTTPHeaderField:"
+    req.put(c"setHTTPMethod:", ns("POST"))
+    req.put2(set, ns("Bearer $api_key"), ns("Authorization"))
+    req.put2(set, ns("application/json"), ns("Content-Type"))
+    req.put2(set, ns("2023-06-01"), ns("anthropic-version"))
+    req.put2(set, ns(affinity), ns("x-session-affinity"))
+    req.put(c"setHTTPBody:", data_ref(body))
+    req
+}
+
+// No error description or provider metadata is forwarded to the UI. The
+// request token prevents a cancelled operation from touching a new project.
+priv fn start_post(session: Obj, request: Obj, inbox: Obj, token: u64) -> Obj needs { Mac, Network, objc.BlockRuntime } {
+    let queue = inbox.keep()
+    let handler = Network.reply() { data, response, error =>
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer queue.drop()
+        let event = notice("reply", token)
+        if error.nil() && response.is_kind(c"NSHTTPURLResponse") {
+            event.set("status", number(response.word(c"statusCode")))
+            event.set("data", data)
+        }
+        enqueue(queue, event)
+    }
+    defer objc.once_block_release(move handler)
+    let s = sel(c"dataTaskWithRequest:completionHandler:")
+    let task = Network.post(imp(session, s), session, s, request, handler)
+    task.send(c"resume")
+    task
+}
+
+priv fn speech_socket(session: Obj, api_key: str) -> Obj needs { Mac } {
+    let protocols = objects([ns(SPEECH_PROTOCOL), ns("${SPEECH_AUTH}$api_key")])
+    let socket = session.two(c"webSocketTaskWithURL:protocols:", web_url(SPEECH_URL), protocols)
+    socket.set_int(c"setMaximumMessageSize:", SPEECH_MAX)
+    socket
+}
+
+priv fn await_message(socket: Obj, inbox: Obj, token: u64) needs { Mac, Network, objc.BlockRuntime } {
+    let queue = inbox.keep()
+    let handler = Network.message() { packet, error =>
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer queue.drop()
+        let event = notice("speech", token)
+        if error.nil() && !packet.nil() {
+            if packet.word(c"type") == 0 { event.set("data", packet.get(c"data")) }
+            else { event.set("data", data_ref(packet.get(c"string").text())) }
+        }
+        enqueue(queue, event)
+    }
+    defer objc.once_block_release(move handler)
+    let s = sel(c"receiveMessageWithCompletionHandler:")
+    Network.receive(imp(socket, s), socket, s, handler)
+}
+
+priv fn send_packet(socket: Obj, value: Obj, inbox: Obj, token: u64) needs { Mac, Network, objc.BlockRuntime } {
+    let key = if value.is_kind(c"NSString") { c"initWithString:" } else { c"initWithData:" }
+    let packet = alloc(c"NSURLSessionWebSocketMessage").one(key, value).auto()
+    let queue = inbox.keep()
+    let handler = Network.sent() { error =>
+        defer queue.drop()
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        enqueue(queue, notice(if error.nil() { "voiceSent" } else { "speech" }, token))
+    }
+    defer objc.once_block_release(move handler)
+    let s = sel(c"sendMessage:completionHandler:")
+    Network.send(imp(socket, s), socket, s, packet, handler)
+}
+
+priv fn close_socket(socket: Obj, done: bool) needs { Mac, Network } {
+    if socket.nil() { return }
+    let s = sel(c"cancelWithCloseCode:reason:")
+    Network.close(imp(socket, s), socket, s, if done { 1000 } else { 1001 }, Obj {})
+}

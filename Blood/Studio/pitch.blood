@@ -1,0 +1,148 @@
+namespace orbita
+
+// SwiftF0 (Lars Nieradzik), three log-frequency projections, 16 ms hop.
+// The full residual network and both output heads run in the neural package.
+priv struct FilterBank {
+    window: Vec<f32>
+    index: Vec<u32>
+    weight: Vec<f32>
+    plan: neural.Spectrum
+}
+priv struct Tracker { banks: Vec<FilterBank>, frequencies: Vec<f64>, network: Option<neural.SwiftF0> }
+
+priv fn read_bank(mut r: std.bytes.Reader, scale: u64) -> FilterBank fails { Problem } {
+    let n = 1u64 << scale
+    let size = (r.u32_le() ?? 0).to_u64()
+    let count = (r.u32_le() ?? 0).to_u64()
+    if size != n || count == 0 || count > 4096 || r.remaining() < size * 4 + count * 8 { fail .Notice(BAD_PITCH) }
+    let window = [f32.from_bits(r.u32_le() ?? 0) for _ in 0..n]
+    let index = [r.u32_le() ?? 0 for _ in 0..count]
+    let weight = [f32.from_bits(r.u32_le() ?? 0) for _ in 0..count]
+    for value in window { if !value.is_finite() || value < 0.0 || value > 1.0 { fail .Notice(BAD_PITCH) } }
+    for value in weight { if !value.is_finite() || value < 0.0 || value > 1.0 { fail .Notice(BAD_PITCH) } }
+    for bin in index { if bin.to_u64() >= 128 * (size / 2 + 1) { fail .Notice(BAD_PITCH) } }
+    FilterBank { window: move window, index: move index, weight: move weight, plan: neural.pitch_spectrum(scale) }
+}
+
+priv fn tracker(model_dir: Obj, filters: [u8]) -> Tracker needs { Mac } fails { Problem } {
+    let r = std.bytes.Reader.new(filters)
+    let .Some(signature) = r.take(8) else { fail .Notice(BAD_PITCH) }
+    if (std.text.from_utf8_slice(signature) ?? "") != "ORB-F001" { fail .Notice(BAD_PITCH) }
+    let banks: Vec<FilterBank> = [read_bank(mut r, 10)?, read_bank(mut r, 11)?, read_bank(mut r, 9)?]
+    if r.remaining() != 95 * 8 { fail .Notice(BAD_PITCH) }
+    let frequencies = [f64.from_bits(r.u64_le() ?? 0) for _ in 0..95u64]
+    for hz in frequencies { if !hz.is_finite() { fail .Notice(BAD_PITCH) } }
+    let weights = contents(model_dir.child("SwiftF0.f32")).bytes()
+    let .Ok(network) = try neural.swift_f0(weights) else { fail .Notice(BAD_MODEL) }
+    Tracker { banks: move banks, frequencies: move frequencies, network: .Some(move network) }
+}
+
+// Zero-phase decimation for a completed recording. The streaming detector
+// instead carries its 192 samples of history forward between packets.
+priv fn resample_voice(pcm: [f32]) -> Vec<f32> needs { MacMath } fails { Problem } {
+    if pcm.len() < 2048 || pcm.len() > 28800000 { fail .Notice("Record a longer phrase.") }
+    let out = Vec.filled((pcm.len() + 2) / 3, 0.0f32)
+    let kernel = voice_filter()
+    let scratch = Vec.filled(32768 * 3 + 2 * TAP_RADIUS, 0.0f32)
+    let start = 0u64
+    while start < out.len() {
+        let n = std.num.min(32768u64, out.len() - start)
+        for i in 0..n * 3 + 2 * TAP_RADIUS {
+            let frame = start * 3 + i
+            scratch[i] = if frame < TAP_RADIUS || frame - TAP_RADIUS >= pcm.len() {
+                0.0
+            } else { pcm[frame - TAP_RADIUS] }
+        }
+        downsample_3(scratch,kernel,mut out[start..start+n])
+        start += n
+    }
+    out
+}
+
+priv fn projection(bank: FilterBank, input: [f32], first: u64, n: u64,
+                   mut tensor_out: [f32]) {
+    let size = bank.window.len()
+    let magnitude = Vec.filled(size, 0.0f32)
+    let imaginary = Vec.filled(size, 0.0f32)
+    let bands = Vec.filled(128, 0.0f32)
+    for j in 0..n {
+        let center = (first + j) * 256
+        bank.plan.measure(input, center, bank.window, mut magnitude, mut imaginary)
+        for i in 0..128u64 { bands[i] = 0.00000001 }
+        for k in 0..bank.index.len() {
+            let bin = bank.index[k].to_u64()
+            bands[bin & 127] += bank.weight[k] * magnitude[bin >> 7]
+        }
+        for k in 0..128u64 { tensor_out[k*n+j] = neural.band_level(bands[k]) }
+    }
+}
+
+priv fn analysis_features(model: Tracker, signal: [f32], first: u64, n: u64)
+    -> Vec<f32> {
+    let features = Vec.filled(384*n,0.0f32)
+    for i in 0..3u64 {
+        projection(model.banks[i],signal,first,n,mut features[i*128*n..(i+1)*128*n])
+    }
+    move features
+}
+
+priv fn predict_pitches(model: Tracker, signal: [f32], first: u64, n: u64)
+    -> Vec<PitchFrame> needs { MacMath } fails { Problem } {
+    let .Some(network) = model.network else { fail .Notice(BAD_MODEL) }
+    let features = analysis_features(model,signal,first,n)
+    let .Ok(prediction) = try neural.predict(network,features,n) else { fail .Notice(BAD_PITCH) }
+    let logits = prediction.scores
+    let low = 0u64
+    let high = 94u64
+    let f_min = MacMath.log(62.0)
+    let f_max = MacMath.log(1200.0)
+    while low < 94 && model.frequencies[low] < f_min { low += 1 }
+    while high > low && model.frequencies[high] > f_max { high -= 1 }
+    let frames: Vec<PitchFrame> = []
+    for i in 0..n {
+        let winner = 0u64
+        let best = low
+        for k in 1..95u64 {
+            let score = logits[k*n+i]
+            if score > logits[winner*n+i] { winner = k }
+            if k >= low && k <= high && score > logits[best*n+i] { best = k }
+        }
+        let total = 0.0f64
+        let sum = 0.0f64
+        let left = if best > low { best - 1 } else { low }
+        for k in left..std.num.min(high, best + 1) + 1 {
+            let p = MacMath.exp((logits[k*n+i] - logits[best*n+i]).to_f64())
+            total += p
+            sum += p * model.frequencies[k]
+        }
+        let sample = (first + i) * 256
+        let q = if winner < low || winner > high { 0.0 } else { prediction.confidence[i].to_f64() }
+        for value in signal[sample..sample + 256] {
+            if value.abs() >= 0.001 { break }
+        } else { q = 0.0 }
+        frames.push(PitchFrame { hz: MacMath.exp(sum / total), confidence: q })
+    }
+    frames
+}
+
+priv fn track_pitch(model: Tracker, signal: [f32]) -> Vec<PitchFrame> needs { MacMath } fails { Problem } {
+    if signal.len() < 256 || signal.len() > 9600000 { fail .Notice(BAD_PITCH) }
+    let n = signal.len() / 256
+    let result: Vec<PitchFrame> = []
+    result.reserve(n)
+    let first = 0u64
+    while first < n {
+        let end = std.num.min(first + 496, n)
+        let origin = first - std.num.min(first, 8u64)
+        let limit = std.num.min(n, end + 8)
+        let block = predict_pitches(model, signal, origin, limit - origin)?
+        for i in first..end { result.push(block[i - origin]) }
+        first = end
+    }
+    result
+}
+
+priv fn tracker_at(root: Obj) -> Tracker needs { Mac } fails { Problem } {
+    let models = root.child("Models")
+    tracker(models,contents(models.child("Filters.bin")).bytes())?
+}

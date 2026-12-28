@@ -1,0 +1,192 @@
+namespace vocal
+
+// WORLD DIO, M. Morise (see LICENSE.txt). Both accepted sample rates are
+// reduced to 12 kHz before analysis. Each candidate uses two crossings of
+// the filtered signal and two crossings of its derivative.
+priv const ANALYSIS_RATE: f64 = 12000.0
+priv const MIN_HZ: f64 = 62.0
+priv const MAX_HZ: f64 = 1200.0
+priv const RANGE: f64 = 0.16
+
+priv fn filter_pass(mut data: Vec<f64>, rate: u64) {
+    let a: [f64; 3] = if rate == 4 { [1.4499664446880227, -0.98943497080950582, 0.24578252340690215] }
+        else { [0.041156734567757189, -0.42599112459189636, 0.041037215479961225] }
+    let b: [f64; 2] = if rate == 4 { [0.036710750339322612, 0.11013225101796784] }
+        else { [0.16797464681802227, 0.50392394045406674] }
+    let w0 = 0.0f64
+    let w1 = 0.0f64
+    let w2 = 0.0f64
+    for v in mut data {
+        let feedback = std.f64.fma(a[1], w1, std.f64.fma(a[0], w0, v))
+        let w = std.f64.fma(a[2], w2, feedback)
+        let feedforward = std.f64.fma(b[0], w, b[1] * w0)
+        v = std.f64.fma(b[0], w2, std.f64.fma(b[1], w1, feedforward))
+        w2 = w1
+        w1 = w0
+        w0 = w
+    }
+    data.reverse()
+}
+
+priv fn reduce_rate(x: [f64], rate: u64) -> Vec<f64> {
+    let n = x.len()
+    let tmp = zeros(n + 18)
+    for i in 0..9u64 {
+        tmp[i] = 2.0 * x[0] - x[9 - i]
+        tmp[n + 9 + i] = 2.0 * x[n - 1] - x[n - 2 - i]
+    }
+    for i in 0..n { tmp[i + 9] = x[i] }
+    filter_pass(mut tmp, rate)
+    filter_pass(mut tmp, rate)
+    let first = n - ((n - 1) / rate) * rate
+    let y = [tmp[first + i * rate + 8] for i in 0..1 + n / rate]
+    let mean = 0.0f64
+    for v in y { mean += v }
+    mean /= y.len().to_f64()
+    for v in mut y { v -= mean }
+    y
+}
+
+priv fn high_pass(mut p: Transform, signal: [f64]) -> Vec<Complex> needs { World } {
+    let result = bins(p.n)
+    forward(mut p, signal, mut result)
+    let response = zeros(p.n)
+    let radius = (ANALYSIS_RATE / 50.0).round().to_u64()
+    let count = radius * 2 + 1
+    let sum = 0.0f64
+    for i in 0..count {
+        let x = 0.5 - 0.5 * World.cos((i + 1).to_f64() * TAU / (count + 1).to_f64())
+        response[(i + p.n - radius) % p.n] = x
+        sum += x
+    }
+    for v in mut response { v = -v / sum }
+    response[0] += 1.0
+    let filter = bins(p.n)
+    forward(mut p, response, mut filter)
+    for i in 0..result.len() { result[i] = product(result[i], filter[i]) }
+    result
+}
+
+priv fn crossings(x: [f64], times: [f64]) -> Vec<f64> {
+    let locations: Vec<f64> = []
+    let intervals: Vec<f64> = []
+    let previous = -1.0f64
+    for i in 1..x.len() {
+        if x[i - 1] <= 0.0 || x[i] > 0.0 { continue }
+        let edge = i.to_f64() - x[i - 1] / (x[i] - x[i - 1])
+        if previous >= 0.0 {
+            locations.push((previous + edge) / 2.0 / ANALYSIS_RATE)
+            intervals.push(ANALYSIS_RATE / (edge - previous))
+        }
+        previous = edge
+    }
+    if locations.len() < 3 { return [] }
+    let out = zeros(times.len())
+    interpolate(locations, intervals, times, mut out)
+    out
+}
+
+priv struct Estimate { hz: Vec<f64>, scores: Vec<f64> }
+
+priv fn estimate(x: [Complex], mut p: Transform, count: u64, times: [f64], limit: f64) -> Estimate needs { World } {
+    let window = (ANALYSIS_RATE / limit / 2.0).round().to_u64()
+    let low = nuttall(window * 4)
+    let filter = bins(p.n)
+    forward(mut p, low, mut filter)
+    let half = p.n / 2
+    for i in 0..half { filter[i] = product(x[i], filter[i]) }
+    // Preserve the Nyquist boundary of WORLD's mirrored low-pass transform.
+    filter[half] = product(x[half], filter[half - 1])
+    filter[half - 1] = filter[half]
+    let wave = zeros(p.n)
+    inverse(mut p, filter, mut wave)
+    let offset = window * 2
+    let data = wave.slice(offset, count + offset)
+    let fall = crossings(data, times)
+    for value in mut data { value = -value }
+    let rise = crossings(data, times)
+    for i in 0..count - 1 { data[i] -= data[i + 1] }
+    data.truncate(count - 1)
+    let peak = crossings(data, times)
+    for value in mut data { value = -value }
+    let dip = crossings(data, times)
+    let result = Estimate { hz: zeros(times.len()), scores: Vec.filled(times.len(), 100000.0f64 / GUARD) }
+    if fall.is_empty() || rise.is_empty() || peak.is_empty() || dip.is_empty() { return result }
+    for i in 0..times.len() {
+        let f = (fall[i] + rise[i] + peak[i] + dip[i]) / 4.0
+        if f > limit || f < limit / 2.0 || f < MIN_HZ || f > MAX_HZ { continue }
+        let deviations = [fall[i] - f, rise[i] - f, peak[i] - f, dip[i] - f]
+        let first = std.f64.fma(deviations[0], deviations[0], deviations[1] * deviations[1])
+        let third = std.f64.fma(deviations[2], deviations[2], first)
+        let square = std.f64.fma(deviations[3], deviations[3], third)
+        result.hz[i] = f
+        result.scores[i] = (square / 3.0).sqrt() / (f + GUARD)
+    }
+    result
+}
+
+priv fn extrapolate(bands: [Estimate], current: f64, past: f64, i: u64) -> f64 {
+    let reference = std.f64.fma(current, 3.0, -past) / 2.0
+    let value = bands[0].hz[i]
+    for band in bands {
+        if (reference - band.hz[i]).abs() < (reference - value).abs() { value = band.hz[i] }
+    }
+    if reference <= 0.0 || (1.0 - value / reference).abs() > RANGE { 0.0 } else { value }
+}
+
+priv fn contour(bands: [Estimate], n: u64) -> Vec<f64> {
+    let result = zeros(n)
+    // 2 * round(200 / 62) + 1 frames at the 5 ms hop.
+    if n <= 14 { return result }
+    let stable = zeros(n)
+    let last = 0.0f64
+    for i in 7..n - 7 {
+        let best = 0u64
+        for j in 1..bands.len() { if bands[j].scores[i] < bands[best].scores[i] { best = j } }
+        let value = bands[best].hz[i]
+        if ((value - last) / (GUARD + value)).abs() < RANGE { stable[i] = value }
+        last = value
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 3..n - 3 {
+        for j in i - 3..i + 4 {
+            if stable[j] == 0.0 { break }
+        } else { result[i] = stable[i] }
+        let valid = result[i] != 0.0
+        if result[i - 1] == 0.0 && valid { starts.push(i) }
+        if result[i - 1] != 0.0 && !valid { ends.push(i - 1) }
+    }
+    for i in 0..ends.len() {
+        let limit = if i + 1 == ends.len() { n - 1 } else { ends[i + 1] }
+        for j in ends[i]..limit {
+            result[j + 1] = extrapolate(bands, result[j], result[j - 1], j + 1)
+            if result[j + 1] == 0.0 { break }
+        }
+    }
+    for k in 0..starts.len() {
+        let i = starts.len() - 1 - k
+        let limit = if i == 0 { 1u64 } else { starts[i - 1] }
+        let j = starts[i]
+        while j > limit {
+            result[j - 1] = extrapolate(bands, result[j], result[j + 1], j - 1)
+            if result[j - 1] == 0.0 { break }
+            j -= 1
+        }
+    }
+    result
+}
+
+priv fn dio(x: [f64], rate: u64, times: [f64]) -> Vec<f64> needs { World } {
+    let signal = reduce_rate(x, rate / 12000)
+    let first = MIN_HZ * World.pow(2.0, 0.5)
+    let size = fft_size(signal.len() + 481 + 4 * (1.0 + ANALYSIS_RATE / first / 2.0).to_u64())
+    let p = transform(size)
+    let spectrum = high_pass(mut p, signal)
+    let bands: Vec<Estimate> = []
+    for i in 1..10u64 {
+        let limit = MIN_HZ * World.pow(2.0, i.to_f64() / 2.0)
+        bands.push(estimate(spectrum, mut p, signal.len(), times, limit))
+    }
+    contour(bands, times.len())
+}

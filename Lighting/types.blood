@@ -1,0 +1,54 @@
+namespace lighting
+
+// CPU and GPU share these inputs and varyings. RGB uses the first three lanes
+// of a SIMD register on the CPU. The fourth lane has no colour or alpha role.
+@derive(Copy)
+pub struct V4 { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
+@derive(Copy)
+pub struct Pixel { pub rgb: simd<f16, 4>, pub alpha: f16 }
+
+@derive(Copy)
+pub struct Camera {
+    pub canvas: V4
+    pub timing: V4
+    pub center: V4
+    pub look: V4
+}
+
+@derive(Copy)
+pub struct Particle {
+    pub position: V4
+    pub radius: V4
+    pub color: V4
+    pub detail: V4
+}
+
+@derive(Copy)
+pub struct Vertex {
+    pub dir: V4
+    pub side: V4
+}
+
+@derive(Copy)
+pub struct Plane {
+    pub clip: V4
+    pub uv: simd<f32, 2>
+}
+
+@derive(Copy)
+pub struct Solid {
+    pub clip: V4
+    pub local: simd<f32, 4>
+    pub normal: simd<f32, 4>
+    pub eye: simd<f32, 4>
+    pub pigment: Pixel
+    pub material: V4
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub clip: V4
+    pub uv: simd<f32, 2>
+    pub pigment: Pixel
+    pub age: f32
+}

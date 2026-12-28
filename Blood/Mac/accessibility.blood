@@ -1,0 +1,191 @@
+namespace orbita
+
+// The studio paints into CALayers. Present its real hit targets as AppKit
+// controls, with stable object identities across playback and meter updates.
+// A field being edited remains an actual NSTextField (or NSSecureTextField).
+priv fn register_controls() needs { Mac, AppKit } {
+    let base = cls(c"NSAccessibilityElement")
+    let button = Mac.alloc_class(base,c"OrbitaButton",0)
+    install(button,c"accessibilityPerformPress",AppKit.control().raw(),c"B@:")
+    Mac.register(button)
+    let slider_type = Mac.alloc_class(base,c"OrbitaSlider",0)
+    install(slider_type,c"accessibilityPerformIncrement",AppKit.control().raw(),c"B@:")
+    install(slider_type,c"accessibilityPerformDecrement",AppKit.control().raw(),c"B@:")
+    install(slider_type,c"accessibilityValue",AppKit.level().raw(),c"@@:")
+    install(slider_type,c"setAccessibilityValue:",AppKit.adjust().raw(),c"v@:@")
+    Mac.register(slider_type)
+}
+
+// AppKit may hold a control past the end of a redraw. Dispatch by object
+// identity and check the active panel before mutating the document.
+priv fn accessible_event(control: Obj, op: u64, value: Obj) -> bool needs { Mac } {
+    let parent = control.get(c"accessibilityParent")
+    let inbox = parent.attached(c"inbox")
+    if inbox.nil() || !parent.get(c"accessibilityChildren").query(c"containsObject:",control) { return false }
+    let event = notice("accessible",op)
+    event.set("element",control)
+    if !value.nil() { event.set("value",value) }
+    enqueue(inbox,event)
+    true
+}
+
+@c_fn("orb_access_control")
+priv fn accessible_control(control: Obj, cmd: u64) -> bool {
+    provide { std.Unsafe } { provide { Mac } { accessible_event(control,cmd,Obj {}) } }
+}
+
+@c_fn("orb_access_level")
+priv fn accessible_level(control: Obj, cmd: u64) -> Obj {
+    provide { std.Unsafe } { provide { Mac } { control.attached(c"actual") } }
+}
+
+@c_fn("orb_access_adjust")
+priv fn accessible_adjust(control: Obj, cmd: u64, value: Obj) {
+    provide { std.Unsafe } { provide { Mac } {
+        if value.is_kind(c"NSNumber") { let _ = accessible_event(control,cmd,value) }
+    } }
+}
+
+priv fn is_fader(t: Target) -> bool { t.action == "fader" || t.action == "panelFader" || t.action == "scrollbar" }
+
+priv fn access_identifier(t: Target) -> str {
+    let name = t.action.clone()
+    if !t.key.is_empty() { name.push(".${t.key}") }
+    if !t.id.is_empty() { name.push(".${t.id}") }
+    if t.index != 0 { name.push(".${t.index}") }
+    name
+}
+
+priv fn accessible_label(t: Target) -> str {
+    if is_fader(t) { return t.tip.split(" · ")[0].clone() }
+    if t.action == "tempo" { return "Tempo, ${fixed_decimal(t.value,1)} BPM" }
+    if t.action == "dismiss" { return "Close (Esc)" }
+    t.tip.clone()
+}
+
+priv fn access_description(t: Target) -> str {
+    if t.action == "scrollbar" { return "${(100.0*t.value/t.high).round().to_i64()}%" }
+    let parts = t.tip.split(" · ")
+    if parts.len() > 1 { return parts[1].clone() }
+    match t.key {
+        "velocity" => "${t.value.round().to_i64()}"
+        "target" => "${t.value.round().to_i64()} LUFS"
+        "correction" => "${t.value.round().to_i64()} ms"
+        _ => control_value(t.key,t.value)
+    }
+}
+
+priv fn control_node(t: Target, parent: Obj) -> Obj needs { Mac } {
+    let slider = is_fader(t)
+    let element = make(if slider { c"OrbitaSlider" } else { c"OrbitaButton" })
+    element.set_flag(c"setAccessibilityElement:",true)
+    element.put(c"setAccessibilityParent:",parent)
+    element.put(c"setAccessibilityWindow:",parent.get(c"window"))
+    let role = if t.action == "scrollbar" { "AXScrollBar" } else if slider { "AXSlider" } else { "AXButton" }
+    element.put(c"setAccessibilityRole:",ns(role))
+    if slider { element.set_int(c"setAccessibilityOrientation:",if t.vertical { 1 } else { 2 }) }
+    element.put(c"setAccessibilityIdentifier:",ns(access_identifier(t)))
+    element.set_flag(c"setAccessibilityEnabled:",true)
+    if slider {
+        element.put(c"setAccessibilityMinValue:",decimal(t.low))
+        element.put(c"setAccessibilityMaxValue:",decimal(t.high))
+    }
+    element
+}
+
+priv fn accessible_target(t: Target, popover: bool) -> bool {
+    if !t.box.valid() || t.action.is_empty() || t.action == "noop" || t.action == "curve" ||
+       t.action == "ruler" || t.action == "grid" || t.action == "resizeEditor" { return false }
+    if t.action == "dismiss" && popover { return true }
+    !t.tip.is_empty()
+}
+
+priv fn bind_controls(mut tile: Tile, hits: [Target], parent: Obj, height: f64, popover: bool) -> bool needs { Mac } {
+    let resized = height != tile.parent_height
+    tile.parent_height = height
+    let changed = tile.controls.len() != hits.len()
+    let nodes: Vec<Obj> = []
+    for i in 0..hits.len() {
+        let target = hits[i]
+        let previous = if i < tile.controls.len() { tile.controls[i] } else { Obj {} }
+        if !accessible_target(target,popover) {
+            if !previous.nil() { changed = true }
+            nodes.push(Obj {})
+            continue
+        }
+        let reuse = !previous.nil() && same_control(target,tile.targets[i])
+        let node = if reuse { previous } else { control_node(target,parent) }
+        if !reuse { changed = true }
+        if !reuse || resized || target.box != tile.targets[i].box {
+            node.set_box(c"setAccessibilityFrameInParentSpace:",target.box.flipped(height))
+        }
+        if !reuse || target.tip != tile.targets[i].tip || target.value != tile.targets[i].value {
+            node.put(c"setAccessibilityLabel:",ns(accessible_label(target)))
+            if is_fader(target) {
+                node.attach(c"actual",decimal(target.value))
+                node.put(c"setAccessibilityValueDescription:",ns(access_description(target)))
+                if reuse { Mac.accessibility(node,ns("AXValueChanged")) }
+            }
+        }
+        nodes.push(node)
+    }
+    if changed {
+        // Keep even the temporarily hidden underlying controls alive while
+        // a popover owns the window's navigation order.
+        tile.layer.attach(c"controls",objects(nodes))
+        tile.controls = move nodes
+    }
+    changed
+}
+
+priv fn publish_controls(mut ui: Interface) needs { Mac } {
+    if !ui.access_dirty { return }
+    let parent = ui.main.view
+    let children = array()
+    for i in 0..ui.tiles.len() {
+        if i < TILE_PANEL && !ui.panel.kind.is_empty() { continue }
+        let tile = ui.tiles[i]
+        for j in 0..tile.controls.len() {
+            if typing(ui) && tile.targets[j].action == ui.field.kind { continue }
+            children.add(tile.controls[j])
+        }
+    }
+    children.add(ui.field.native)
+    parent.put(c"setAccessibilityChildren:",children)
+    Mac.accessibility(parent,ns("AXLayoutChanged"))
+    ui.access_dirty = false
+}
+
+priv fn adjust_accessible(mut ui: Interface, mut st: Studio, event: Obj, node: Obj, item: Target)
+    needs { Mac, MacMath } fails { Problem } {
+    let step = match item.key {
+        "correction" | "target" | "velocity" => 1.0f64
+        "low" | "high" => 0.5
+        "zoom" => 0.25
+        _ => item.step
+    }
+    let direction = if event.token() == sel(c"accessibilityPerformIncrement") { step } else { -step }
+    let value = if event.token() == sel(c"setAccessibilityValue:") {
+        event.item("value").double(c"doubleValue")
+    } else { node.attached(c"actual").double(c"doubleValue") + direction }
+    if !value.is_finite() { return }
+    let next = value.clamp(item.low,item.high)
+    ride(mut ui,mut st,item,next)?
+    node.attach(c"actual",decimal(next))
+    invalidate_all(mut ui)
+}
+
+priv fn apply_accessible(mut ui: Interface, mut st: Studio, event: Obj) needs { Desktop, std.Unsafe } fails { Problem } {
+    let node = event.item("element")
+    if node.nil() { return }
+    for i in 0..ui.tiles.len() {
+        if i < TILE_PANEL && !ui.panel.kind.is_empty() { continue }
+        for j in 0..ui.tiles[i].controls.len() {
+            if ui.tiles[i].controls[j] != node { continue }
+            let item = ui.tiles[i].targets[j].clone()
+            if is_fader(item) { adjust_accessible(mut ui,mut st,event,node,item)? }
+            else { activate(mut ui,mut st,item,false,false) }
+            return
+        }
+    }
+}

@@ -1,0 +1,18 @@
+namespace audio
+
+test "oscillator phase, folding, pitch and stable unison" {
+    provide { Math } {
+        for i in -300i32..300 {
+            let x = i.to_f32() * 0.01
+            assert (sine(x) - Math.sin(TAU * x)).abs() < 0.00001
+            assert lane(sines(splat(x)), 2) == sine(x)
+        }
+        let g = Gesture {}
+        g.push(0.0, 100.0)
+        g.push(100.0, 50.0)
+        g.start(0.5, 0.5, RATE)
+        let (pitch, pressure) = g.tick()
+        assert pressure == 0.75
+        assert pitch > 1.02 && pitch < 1.04
+    }
+}

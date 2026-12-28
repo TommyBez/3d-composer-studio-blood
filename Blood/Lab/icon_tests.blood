@@ -1,0 +1,32 @@
+namespace orbita
+
+test "Small ICNS icons switch between literals and repeated pixels without crossing a plane" {
+    let literal = [i.to_u8() for i in 0..128u64]
+    let lane = literal.clone()
+    lane.append_copy(Vec.filled(130,197u8))
+    lane.append_copy([8u8,8,2,2,2].to_vec())
+    let out: Vec<u8> = []
+    icon_encode(mut out,lane)
+    assert out[0] == 127 && out[1..129] == literal
+    assert out[129..] == [255u8,197,1,8,8,128,2]
+}
+
+test "All ten full-size and Retina icons render and reopen as an AppKit image" {
+    provide { std.Unsafe } { provide { IconPaint, MacMath, Disk } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        icon_set(false)?
+        let image = contents(file_url(".build/Orbita.icns")).bytes()
+        assert image.len() > 900000 && std.bytes.load_u32_be(image,0) == 0x69636e73
+        assert std.bytes.load_u32_be(image,4).to_u64() == image.len()
+        let offset = 8u64
+        let count = 0u64
+        while offset < image.len() {
+            let length = std.bytes.load_u32_be(image,offset+4).to_u64()
+            assert length > 8 && length <= image.len()-offset
+            offset += length
+            count += 1
+        }
+        assert count == 11 && offset == image.len()
+    } }
+}

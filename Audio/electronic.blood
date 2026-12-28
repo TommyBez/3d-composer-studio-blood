@@ -1,0 +1,237 @@
+namespace audio
+
+// Interpolate slow controls over the samples before the next control point.
+priv fn segment(start: f32, next: f32) -> [f32; 32] {
+    let slope = (next - start) / CHUNK.to_f32()
+    let values = [0.0f32; 32]
+    for i in 0..CHUNK { values[i] = start + slope * i.to_f32() }
+    values
+}
+
+priv fn fall(t: f32, seconds: f32) -> f32 needs { Math } {
+    Math.exp(-t.max(0.0) / seconds)
+}
+
+@derive(Copy)
+pub struct Circuit {
+    gesture: Gesture, noise: Noise
+    hz: f32, rate: f32, velocity: f32, energy: f32
+    touch: f32, motion: f32, tied: bool, glide: f32
+    elapsed: f32, end: f32, chunks: u32 = 0, sway: f32
+    pitch: [f32; 32] = [0.0; 32]
+    pressure: [f32; 32] = [1.0; 32]
+    bent: Option<f32> = .None
+}
+
+priv fn Circuit.new(n: Note) -> Circuit {
+    let noise = Noise { state: n.seed }
+    let sway = noise.next().abs()
+    Circuit {
+        gesture: n.gesture, noise, hz: n.hz, rate: n.rate, velocity: n.v
+        energy: (n.touch * 0.68 + 0.32 * n.v).clamp(0.01, 1.0)
+        touch: n.touch, motion: n.motion, tied: n.glide != 0.0
+        glide: if n.gesture.present() { 0.0 } else { n.glide }
+        elapsed: n.elapsed, end: n.elapsed + n.gate, sway
+    }
+}
+pub fn Circuit.time(k: Circuit) -> f32 { k.elapsed + (k.chunks * CHUNK.to_u32()).to_f32() / k.rate }
+pub fn Circuit.next(k: Circuit) -> f32 { k.time() + CHUNK.to_f32() / k.rate }
+
+pub fn Circuit.line(k: Circuit, at: f32 -> f32 from { at }) -> [f32; 32] needs { Math } {
+    segment(at(k.time()), at(k.next()))
+}
+
+pub fn Circuit.tune(mut k: Circuit, bend: (Circuit, f32) -> f32 from { bend }) needs { Math } {
+    let cycle = k.hz / k.rate
+    let to = cycle * Math.exp2(bend(k, k.next()) / 12.0)
+    let start = k.bent ?? (cycle * Math.exp2(bend(k, k.time()) / 12.0))
+    k.pitch = segment(start, to)
+    k.bent = .Some(to)
+    if k.gesture.present() {
+        for i in 0..CHUNK {
+            let (ratio, force) = k.gesture.tick()
+            k.pitch[i] *= ratio
+            k.pressure[i] = force
+        }
+    }
+}
+
+pub fn Circuit.slide(k: Circuit, t: f32, seconds: f32) -> f32 needs { Math } {
+    if k.glide == 0.0 { 0.0 } else { k.glide * fall(t, seconds) }
+}
+
+pub fn Circuit.vibrato(k: Circuit, t: f32, speed: f32, depth: f32, delay: f32) -> f32 {
+    let own: f32 = if k.gesture.present() { 0.2 } else { 1.0 }
+    own * depth * ease((t - delay) * 2.6) * sine(t * speed + k.sway)
+}
+
+pub fn Circuit.open(k: Circuit, octaves: f32) -> f32 needs { Math } {
+    Math.exp2((k.energy - 0.6) * octaves)
+}
+
+@derive(Copy)
+pub struct Lanes { last: Option<simd<f32, 4>> = .None }
+
+pub fn Lanes.follow(mut lanes: Lanes, key: Circuit, at: f32 -> simd<f32, 4> from { at }) -> [simd<f32, 4>; 32] needs { Math } {
+    let end = at(key.next())
+    let start = lanes.last ?? at(key.time())
+    lanes.last = .Some(end)
+    let slope = (end - start) * splat(1.0 / CHUNK.to_f32())
+    let values = [splat(0.0); 32]
+    for i in 0..CHUNK { values[i] = start + slope * splat(i.to_f32()) }
+    values
+}
+
+// Electronics dispatch, levels and octave compensation.
+@derive(Copy)
+priv enum Patch {
+    Church(Church)
+    Gospel(Gospel)
+    Supersaw(Supersaw)
+    Acid(Acid)
+    Sync(Sync)
+    Hoover(Hoover)
+    Chip(Chip)
+    Theremin(Theremin)
+    Stab(Stab)
+    Synthbrass(Synthbrass)
+    Synthstrings(Synthstrings)
+    Glass(Glass)
+    Sweep(Sweep)
+    Vox(Vox)
+    Reese(Reese)
+    Eight(Eight)
+    Fmbass(Fmbass)
+    Wobble(Wobble)
+}
+
+@derive(Copy)
+pub struct Electronic { key: Circuit, patch: Patch }
+pub fn Electronic.play(n: Note) -> (Electronic, f32, f32, f32) needs { Math } {
+    let key = Circuit.new(n)
+    let (patch, rise, release, level, tilt): (Patch, f32, f32, f32, f32) = match n.sound {
+        .Church => (Patch.Church(Church.new(mut key)), 0.004, 1.15, 0.044, -0.7)
+        .Gospel => (Patch.Gospel(Gospel.new(mut key)), 0.0012, 0.09, 0.050, -0.1)
+        .Supersaw => (Patch.Supersaw(Supersaw.new(mut key)), 0.004, 0.42, 0.052, 0.1)
+        .Acid => (Patch.Acid(Acid.new(mut key)), 0.0022, 0.075, 0.272, -0.6)
+        .Sync => (Patch.Sync(Sync.new(mut key)), 0.004, 0.24, 0.115, 0.3)
+        .Hoover => (Patch.Hoover(Hoover.new(mut key)), 0.012, 0.5, 0.157, -0.3)
+        .Chip => (Patch.Chip(Chip.new(mut key)), 0.0008, 0.05, 0.193, 0.1)
+        .Theremin => (Patch.Theremin(Theremin.new(mut key)), 0.062, 0.3, 0.144, 0.1)
+        .Stab => (Patch.Stab(Stab.new(mut key)), 0.0012, 0.2, 0.106, 0.9)
+        .Synthbrass => (Patch.Synthbrass(Synthbrass.new(mut key)), 0.011, 0.3, 0.102, 0.0)
+        .Synthstrings => (Patch.Synthstrings(Synthstrings.new(mut key)), 0.075, 0.95, 0.092, -0.4)
+        .Glass => (Patch.Glass(Glass.new(mut key)), 0.004, 1.6, 0.069, 0.1)
+        .Sweep => (Patch.Sweep(Sweep.new(mut key)), 0.11, 1.5, 0.086, 0.0)
+        .Vox => (Patch.Vox(Vox.new(mut key)), 0.07, 0.8, 0.190, -2.6)
+        .Reese => (Patch.Reese(Reese.new(mut key)), 0.006, 0.14, 0.308, -0.4)
+        .Eight => (Patch.Eight(Eight.new(mut key)), 0.0012, 0.2, 0.223, -1.0)
+        .Fmbass => (Patch.Fmbass(Fmbass.new(mut key)), 0.0012, 0.13, 0.599, -0.2)
+        _ => (Patch.Wobble(Wobble.new(mut key)), 0.004, 0.11, 0.236, -0.2)
+    }
+    let octaves = Math.log2(n.hz / 261.6)
+    let gain = level * n.v * Math.exp2(tilt * octaves / 6.02)
+    (Electronic { key, patch }, rise, release, gain)
+}
+
+pub fn Electronic.render(mut e: Electronic, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    left = [0.0; 32]
+    right = [0.0; 32]
+    e.patch = match e.patch {
+        .Church(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Church(patch)
+        }
+        .Gospel(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Gospel(patch)
+        }
+        .Supersaw(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Supersaw(patch)
+        }
+        .Acid(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Acid(patch)
+        }
+        .Sync(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Sync(patch)
+        }
+        .Hoover(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Hoover(patch)
+        }
+        .Chip(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Chip(patch)
+        }
+        .Theremin(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Theremin(patch)
+        }
+        .Stab(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Stab(patch)
+        }
+        .Synthbrass(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Synthbrass(patch)
+        }
+        .Synthstrings(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Synthstrings(patch)
+        }
+        .Glass(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Glass(patch)
+        }
+        .Sweep(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Sweep(patch)
+        }
+        .Vox(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Vox(patch)
+        }
+        .Reese(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Reese(patch)
+        }
+        .Eight(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Eight(patch)
+        }
+        .Fmbass(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Fmbass(patch)
+        }
+        .Wobble(model) => {
+            let patch = model
+            patch.render(mut e.key, mut left, mut right)
+            Patch.Wobble(patch)
+        }
+    }
+    for i in 0..CHUNK {
+        left[i] *= e.key.pressure[i]
+        right[i] *= e.key.pressure[i]
+    }
+    e.key.chunks += 1
+}

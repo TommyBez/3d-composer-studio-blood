@@ -1,0 +1,91 @@
+namespace factory
+
+// Only this optional developer tool needs an Ogg/Vorbis and Opus decoder
+// and a FLAC writer. Use libsndfile's frame API for both, loading it here
+// rather than requiring it to build the studio or its tests.
+@repr(C) @derive(Copy)
+priv struct FileInfo {
+    frames: i64 = 0
+    rate: i32 = 0
+    channels: i32 = 0
+    format: i32 = 0
+    sections: i32 = 0
+    seekable: i32 = 0
+}
+
+priv extern service FileCodec {
+    fn open_library(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
+    fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn release(handle: u64) -> i32 = "dlclose"
+    @indirect fn open(fp: u64, @ptr path: [u8], mode: i32, mut info: FileInfo) -> u64
+    @indirect fn read(fp: u64, file: u64, @ptr mut audio: [f32], count: i64) -> i64
+    @indirect fn write(fp: u64, file: u64, @ptr audio: [i16], count: i64) -> i64
+    @indirect fn close(fp: u64, file: u64) -> i32
+}
+
+@derive(Copy)
+priv struct Codec {
+    handle: u64
+    open: u64
+    read: u64
+    write: u64
+    close: u64
+}
+
+priv fn file_name(path: str) -> Vec<u8> fails { Failure } {
+    let v: Vec<u8> = []
+    v.push_str(path)
+    for c in v { if c == 0 { fail .Message("Invalid path.") } }
+    v.push_byte(0)
+    move v
+}
+
+priv fn load_codec() -> Codec needs { FileCodec, std.sys.Env } fails { Failure } {
+    let path = std.sys.Env.var("SNDFILE_DYLIB") ?? "/opt/homebrew/opt/libsndfile/lib/libsndfile.1.dylib"
+    require(path.starts_with("/"),"Specify an absolute SNDFILE_DYLIB path.")?
+    let handle = FileCodec.open_library(file_name(path)?,6)
+    require(handle != 0,"To regenerate samples install libsndfile or specify SNDFILE_DYLIB.")?
+    let lib = Codec {
+        handle
+        open: FileCodec.symbol(handle,c"sf_open")
+        read: FileCodec.symbol(handle,c"sf_readf_float")
+        write: FileCodec.symbol(handle,c"sf_writef_short")
+        close: FileCodec.symbol(handle,c"sf_close")
+    }
+    if lib.open == 0 || lib.read == 0 || lib.write == 0 || lib.close == 0 {
+        let _ = FileCodec.release(handle)
+        fail .Message("Incomplete libsndfile library.")
+    }
+    lib
+}
+
+priv fn decode(lib: Codec, path: str) -> pcm.Sound needs { FileCodec, std.sys.Fs } fails { Failure } {
+    if !path.ends_with(".ogg") {
+        let .Ok(source) = try pcm.decode(read_file(path)?) else { fail .Message("Cannot decode $path.") }
+        require(source.data.len() < 3000000*source.channels && (source.rate == 44100 || source.rate == 48000),
+                "Unexpected source format for $path.")?
+        return move source
+    }
+    let info = FileInfo {}
+    let file = FileCodec.open(lib.open,file_name(path)?,0x10,mut info)
+    require(file != 0,"Cannot decode $path.")?
+    defer { let _ = FileCodec.close(lib.close,file) }
+    require(info.frames > 0 && info.frames < 3000000 && (info.rate == 44100 || info.rate == 48000) &&
+            (info.channels == 1 || info.channels == 2),"Unexpected source format for $path.")?
+    let channels = info.channels.to_u64()
+    let data = Vec.filled(info.frames.to_u64()*channels,0.0f32)
+    let frames = FileCodec.read(lib.read,file,mut data,info.frames)
+    require(frames == info.frames,"Short read from $path.")?
+    pcm.Sound { rate: info.rate.to_u64(), channels, data: move data }
+}
+
+priv fn encode(lib: Codec, path: str, data: [i16], channels: u64) needs { FileCodec } fails { Failure } {
+    // SF_FORMAT_FLAC | SF_FORMAT_PCM_16
+    let info = FileInfo { rate: 44100, channels: channels.to_i32(), format: 0x170002 }
+    let file = FileCodec.open(lib.open,file_name(path)?,0x20,mut info)
+    require(file != 0,"Cannot create $path.")?
+    let frames = (data.len()/channels).to_i64()
+    let written = FileCodec.write(lib.write,file,data,frames)
+    let result = FileCodec.close(lib.close,file)
+    require(written == frames && result == 0,"Cannot finish $path.")?
+}

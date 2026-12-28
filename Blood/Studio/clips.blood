@@ -1,0 +1,59 @@
+namespace orbita
+
+// A clip only depends on the dry source, its alignment and the requested
+// processing. Mix levels, trim and ordinary note edits reuse the renderer.
+priv fn clip_key(take: Recording, song: Score, source: Obj) -> str {
+    let labels = if take.style == "choir" { std.json.encode(song.chords) } else { "" }
+    "${take.id}/${source.raw}/${take.bpm}/${take.start}/${song.bpm}/${frame_count(song)}/${bar_span(song.meter)}/${take.style}/$labels"
+}
+
+priv fn clip_map(song: Score, media: Obj) -> Map<str, str> needs { Mac } {
+    let signatures: Map<str, str> = Map.new()
+    for channel in song.tracks {
+        if channel.take is .Some(take) {
+            signatures.insert(channel.id.clone(), clip_key(take, song, media.item(take.id)))
+        }
+    }
+    signatures
+}
+
+priv fn cached_clips(signatures: Map<str, str>, previous: Map<str, str>, old: Obj) -> Obj needs { Mac } {
+    let cache = dict()
+    for (id, key) in previous.entries() { cache.set(key, old.item(id)) }
+    let out = dict()
+    for (id, key) in signatures.entries() { out.set(id, cache.item(key)) }
+    out
+}
+
+priv fn prepare_recording(take: Recording, song: Score, media: Obj, model: Tracker) -> Obj
+    needs { Mac, SoundFile, MacMath, std.Unsafe, vocal.World, audio.Heap, Ownership } fails { Problem } {
+    let pcm = samples_of(media.item(take.id))
+    let clip = prepare_take(pcm, model, take, song)?
+    let handle = audio.clip_create(clip.left, clip.right, clip.start.to_u32())
+    if handle.is_null() { fail .Notice("Cannot prepare audio clip.") }
+    audio_owner(c"clip", handle.raw())
+}
+
+priv fn empty_tracker() -> Tracker { Tracker { banks: [], frequencies: [], network: .None } }
+
+priv fn prepare_clips(song: Score, media: Obj, ready: Obj, root: Obj) -> Obj
+    needs { Mac, SoundFile, MacMath, std.Unsafe, vocal.World, audio.Heap, Ownership } fails { Problem } {
+    let model = empty_tracker()
+    let cache = dict()
+    let clips = dict()
+    for channel in song.tracks {
+        let .Some(take) = channel.take else { continue }
+        let key = clip_key(take, song, media.item(take.id))
+        let resource = ready.item(channel.id)
+        if resource.nil() { resource = cache.item(key) }
+        if resource.nil() {
+            if model.network.is_none() && take.style != "original" {
+                model = tracker_at(root)?
+            }
+            resource = prepare_recording(take, song, media, model)?
+        }
+        cache.set(key, resource)
+        clips.set(channel.id, resource)
+    }
+    clips
+}

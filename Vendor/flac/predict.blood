@@ -1,0 +1,14 @@
+namespace flac
+
+/// RFC 9639 section 9.2.5. Used by the decoder over wide i64 samples.
+@inline(always)
+priv fn fixed_prediction(samples: [i64], i: u64, order: u64) -> i64 {
+    if order == 0 { return 0 }
+    let a = samples[i - 1]
+    if order == 1 { return a }
+    let b = samples[i - 2]
+    if order == 2 { return 2 * a - b }
+    let c = samples[i - 3]
+    if order == 3 { return 3 * (a - b) + c }
+    4 * (a + c) - 6 * b - samples[i - 4]
+}

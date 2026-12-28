@@ -1,0 +1,194 @@
+namespace audio
+
+// Immutable timelines and audio buffers shared by the host and renderer.
+priv const SLOTS: u64 = 64
+priv const NO_SEEK: u32 = 0xffffffff
+
+@repr(C) @derive(Copy)
+pub struct Strip {
+    pub identity: u32 = 0, pub sound: u32 = 0, pub flags: u32 = 1
+    pub level: f32 = 0.72, pub pan: f32 = 0.5, pub tone: f32 = 0.5
+    pub reverb: f32 = 0.14, pub delay: f32 = 0.0, pub attack: f32 = 0.5
+    pub release: f32 = 0.5, pub touch: f32 = 0.5, pub motion: f32 = 0.5
+    pub rotary: f32 = 0.0, pub phaser: f32 = 0.0
+    pub low: f32 = 0.0, pub high: f32 = 0.0, pub width: f32 = 1.0, pub drive: f32 = 0.0
+}
+
+pub fn Strip.samples(s: Strip) -> bool { (s.flags & 1) != 0 }
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub frame: u32 = 0, pub length: u32, pub pitch: u32, pub seed: u32 = 1
+    pub velocity: f32 = 0.8, pub point_start: u32 = 0, pub point_count: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Pressure { pub cents: i16, pub pressure: i16 }
+
+@repr(C) @derive(Copy)
+pub struct Timeline {
+    pub length: u32 = 96000, pub numerator: u32 = 4, pub denominator: u32 = 4
+    pub bpm: f32 = 120.0, pub master: f32 = 0.75, pub duck: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Clip {
+    refs: Owners, start: u32, length: u32
+    left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>
+}
+
+@repr(C) @derive(Copy)
+pub struct Part {
+    strip: Strip, refs: Owners, count: u64
+    events: std.ffi.MutPtr<Event>, points: std.ffi.MutPtr<Pressure>
+    clip: std.ffi.MutPtr<Clip>
+}
+
+@repr(C) @derive(Copy)
+pub struct Song {
+    info: Timeline
+    tracks: std.ffi.MutPtr<Part>
+    count: u64 = 0
+}
+
+priv fn share_clip(clip: std.ffi.MutPtr<Clip>) needs { Words, std.Unsafe } {
+    if !clip.is_null() { clip.read().refs.retain() }
+}
+
+priv fn drop_clip(clip: std.ffi.MutPtr<Clip>) needs { Heap, Words, std.Unsafe } {
+    if clip.is_null() { return }
+    let data = clip.read()
+    if data.refs.last() {
+        dispose(data.left)
+        dispose(data.right)
+        dispose(clip)
+    }
+}
+
+priv fn copy_channel(samples: [f32]) -> std.ffi.MutPtr<f32> needs { Heap, std.Unsafe } {
+    if samples.is_empty() { return std.ffi.MutPtr.null<f32>() }
+    let buf = reserve<f32>(samples.len())
+    let _ = Heap.pcm(buf.raw(), samples, samples.len() * 4)
+    buf
+}
+
+pub fn clip_create(left: [f32], right: [f32], start: u32) -> std.ffi.MutPtr<Clip> needs { Heap, std.Unsafe } {
+    if left.is_empty() || left.len() > 115200000 || start > 0xffffffff - left.len().to_u32() ||
+        (!right.is_empty() && left.len() != right.len()) { return std.ffi.MutPtr.null<Clip>() }
+    owned(Clip { refs: Owners.new(), start, length: left.len().to_u32(), left: copy_channel(left), right: copy_channel(right) })
+}
+
+pub fn clip_free(clip: std.ffi.MutPtr<Clip>) needs { Heap, Words, std.Unsafe } { drop_clip(clip) }
+
+priv fn new_song(info: Timeline) -> std.ffi.MutPtr<Song> needs { Heap, std.Unsafe } {
+    owned(Song { info, tracks: reserve<Part>(SLOTS) })
+}
+
+priv fn drop_song(handle: std.ffi.MutPtr<Song>) needs { Heap, Words, std.Unsafe } {
+    if handle.is_null() { return }
+    let song = handle.read()
+    for i in 0..song.count {
+        let p = song.tracks.read_at(i)
+        drop_clip(p.clip)
+        if p.refs.last() {
+            dispose(p.events)
+            dispose(p.points)
+        }
+    }
+    dispose(song.tracks)
+    dispose(handle)
+}
+
+pub fn score_create(move info: Timeline) -> std.ffi.MutPtr<Song> needs { Heap, std.Unsafe } {
+    if info.length < 32 || !(info.bpm >= 30.0 && info.bpm <= 260.0) ||
+        info.numerator == 0 || info.denominator == 0 { return std.ffi.MutPtr.null<Song>() }
+    new_song(info)
+}
+
+pub fn score_free(handle: std.ffi.MutPtr<Song>) needs { Heap, Words, std.Unsafe } { drop_song(handle) }
+
+// Preserve onset order for chords and drum strokes. Already sorted tracks
+// need just one transfer from the host, in particular during live edits.
+priv fn copy_events(source: [Event], sorted: bool) -> std.ffi.MutPtr<Event> needs { Heap, std.Unsafe } {
+    let events = reserve<Event>(source.len())
+    if sorted {
+        for i in 0..source.len() { events.write_at(i, source[i]) }
+    } else {
+        let order = [(source[i].frame.to_u64() << 32) | i for i in 0..source.len()]
+        order.sort()
+        for i in 0..source.len() { events.write_at(i, source[order[i] & 0xffffffff]) }
+    }
+    events
+}
+
+priv fn append_part(handle: std.ffi.MutPtr<Song>, part: Part) needs { std.Unsafe } {
+    let song = handle.read()
+    song.tracks.write_at(song.count, part)
+    song.count += 1
+    handle.write(song)
+}
+
+pub fn score_append(handle: std.ffi.MutPtr<Song>, strip: Strip, source: [Event], points: [Pressure],
+                    recording: Option<std.ffi.MutPtr<Clip>>) -> bool needs { Heap, Words, std.Unsafe } {
+    let clip = recording ?? std.ffi.MutPtr.null<Clip>()
+    if handle.is_null() || strip.sound.to_u64() >= SOUNDS.len() || source.len() > 32768 ||
+        points.len() > source.len() * 64 { return false }
+    let point_count = points.len().to_u32()
+    let song = handle.read()
+    if song.count >= SLOTS { return false }
+    let sorted = true
+    let last = 0u32
+    for e in source {
+        if e.pitch > 127 || e.frame >= song.info.length || e.length == 0 || e.frame > 0xffffffff - e.length ||
+            !e.velocity.is_finite() || e.point_count > 64 || e.point_start > point_count ||
+            e.point_count > point_count - e.point_start { return false }
+        if e.frame < last { sorted = false }
+        last = e.frame
+    }
+    let events = copy_events(source, sorted)
+    let curve = reserve<Pressure>(points.len())
+    for i in 0..points.len() { curve.write_at(i, points[i]) }
+    share_clip(clip)
+    append_part(handle, Part { strip, refs: Owners.new(), count: source.len(), events, points: curve, clip })
+    true
+}
+
+// Immutable notes and curves remain shared while the host adjusts a fader,
+// switches the vocal take or changes the solo set.
+pub fn score_snapshot(handle: std.ffi.MutPtr<Song>) -> std.ffi.MutPtr<Song> needs { Heap, Words, std.Unsafe } {
+    snapshot(handle)
+}
+
+priv fn snapshot(handle: std.ffi.MutPtr<Song>) -> std.ffi.MutPtr<Song> needs { Heap, Words, std.Unsafe } {
+    if handle.is_null() { return std.ffi.MutPtr.null<Song>() }
+    let previous = handle.read()
+    let next = new_song(previous.info)
+    for i in 0..previous.count {
+        let part = previous.tracks.read_at(i)
+        part.refs.retain()
+        share_clip(part.clip)
+        append_part(next, part)
+    }
+    next
+}
+
+pub fn score_reuse(handle: std.ffi.MutPtr<Song>, move strip: Strip, previous: std.ffi.MutPtr<Song>,
+                   index: u32, recording: Option<std.ffi.MutPtr<Clip>>) -> bool needs { Words, std.Unsafe } {
+    reuse(handle, strip, previous, index, recording)
+}
+
+priv fn reuse(handle: std.ffi.MutPtr<Song>, strip: Strip, previous: std.ffi.MutPtr<Song>,
+                   index: u32, recording: Option<std.ffi.MutPtr<Clip>>) -> bool needs { Words, std.Unsafe } {
+    let clip = recording ?? std.ffi.MutPtr.null<Clip>()
+    if handle.is_null() || previous.is_null() || strip.sound.to_u64() >= SOUNDS.len() { return false }
+    let next = handle.read()
+    let old = previous.read()
+    if next.count >= SLOTS || index.to_u64() >= old.count || next.info.length != old.info.length ||
+        next.info.bpm != old.info.bpm { return false }
+    let part = old.tracks.read_at(index.to_u64())
+    if part.strip.identity != strip.identity { return false }
+    part.refs.retain()
+    share_clip(clip)
+    append_part(handle, Part { strip, clip, ..part })
+    true
+}

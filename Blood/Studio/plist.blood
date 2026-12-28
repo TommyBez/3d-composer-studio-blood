@@ -1,0 +1,149 @@
+namespace orbita
+
+// Orbita documents are binary property lists. Follow references only along
+// known fields, with a bound at every array and no recursive expansion.
+// Real values are read bit-for-bit, including the pressure/mix data.
+priv const PROJECT_FORMAT: str = "studio.orbita.project"
+priv const FILE_LIMIT: u64 = 750000000
+priv const BAD_FILE: str = "The selected file is not a valid Orbita project."
+priv const LARGE_FILE: str = "The project exceeds 750 MB. Export some recordings separately first."
+priv const BAD_CLIP: str = "The audio recording is damaged."
+
+priv struct Archive {
+    bytes: Vec<u8>
+    table: u64
+    objects: u64
+    root: u64
+    offset_size: u64
+    ref_size: u64
+}
+
+@derive(Copy)
+priv struct Payload { at: u64, count: u64 }
+
+priv fn plist_value(bytes: [u8], at: u64, width: u64) -> u64 fails { Problem } {
+    if at > bytes.len() || width > bytes.len() - at { fail .Notice(BAD_FILE) }
+    match width {
+        1 => bytes[at].to_u64()
+        2 => std.bytes.load_u16_be(bytes, at).to_u64()
+        3 => std.bytes.load_u24_be(bytes, at).to_u64()
+        4 => std.bytes.load_u32_be(bytes, at).to_u64()
+        8 => std.bytes.load_u64_be(bytes, at)
+        _ => fail .Notice(BAD_FILE)
+    }
+}
+
+priv fn binary_plist(move bytes: Vec<u8>) -> Archive fails { Problem } {
+    if bytes.len() > FILE_LIMIT || bytes.len() < 42 || std.bytes.load_u64_be(bytes, 0) != 0x62706c6973743030 { fail .Notice(BAD_FILE) }
+    let trailer = bytes.len() - 32
+    let offset_size = bytes[trailer + 6].to_u64()
+    let ref_size = bytes[trailer + 7].to_u64()
+    let objects = plist_value(bytes, trailer + 8, 8)?
+    let root = plist_value(bytes, trailer + 16, 8)?
+    let table = plist_value(bytes, trailer + 24, 8)?
+    if !(offset_size >= 1 && offset_size <= 8 && ref_size >= 1 && ref_size <= 8) ||
+        table < 9 || table >= trailer || objects > (trailer - table) / offset_size || root >= objects {
+        fail .Notice(BAD_FILE)
+    }
+    Archive { bytes: move bytes, table, objects, root, offset_size, ref_size }
+}
+
+priv fn object_index(p: Archive, index: u64) -> u64 fails { Problem } {
+    if index >= p.objects { fail .Notice(BAD_FILE) }
+    let at = plist_value(p.bytes, p.table + index * p.offset_size, p.offset_size)?
+    if at < 8 || at >= p.table { fail .Notice(BAD_FILE) }
+    at
+}
+
+priv fn object_ref(p: Archive, at: u64) -> u64 fails { Problem } {
+    object_index(p, plist_value(p.bytes, at, p.ref_size)?)?
+}
+
+priv fn body(p: Archive, at: u64, tag: u8, max: u64, stride: u64) -> Payload fails { Problem } {
+    let code = p.bytes[at]
+    if (code & 0xf0) != tag { fail .Notice(BAD_FILE) }
+    let start = at + 1
+    let count = (code & 15).to_u64()
+    if count == 15 {
+        let marker = p.bytes[start]
+        if marker < 0x10 || marker > 0x13 { fail .Notice(BAD_FILE) }
+        let length = 1u64 << (marker - 0x10).to_u64()
+        count = plist_value(p.bytes, start + 1, length)?
+        start += 1 + length
+    }
+    if count > max || start > p.table || count > (p.table - start) / stride { fail .Notice(BAD_FILE) }
+    Payload { at: start, count }
+}
+
+priv fn read_label(p: Archive, at: u64, max: u64) -> str fails { Problem } {
+    let tag = p.bytes[at] & 0xf0
+    if tag == 0x60 {
+        let d = body(p, at, tag, max, 2)?
+        let units = [std.bytes.load_u16_be(p.bytes, d.at + i * 2) for i in 0..d.count]
+        let .Ok(result) = try std.sys.utf16_slice_to_utf8(units) else { fail .Notice(BAD_FILE) }
+        return result
+    }
+    if tag != 0x50 && tag != 0x70 { fail .Notice(BAD_FILE) }
+    let d = body(p, at, tag, max, 1)?
+    let .Ok(value) = try std.text.from_utf8_slice(p.bytes[d.at..d.at + d.count]) else { fail .Notice(BAD_FILE) }
+    value
+}
+
+priv fn property_map(p: Archive, at: u64) -> Map<str, u64> fails { Problem } {
+    let d = body(p, at, 0xd0, 64, 2 * p.ref_size)?
+    let fields: Map<str, u64> = Map.new()
+    for i in 0..d.count {
+        let key = read_label(p, object_ref(p, d.at + i * p.ref_size)?, 128)?
+        let value = object_ref(p, d.at + (i + d.count) * p.ref_size)?
+        if fields.contains(key) { fail .Notice(BAD_FILE) }
+        fields.insert(move key, value)
+    }
+    fields
+}
+
+priv fn field_at(fields: Map<str, u64>, key: str) -> u64 fails { Problem } {
+    let .Some(at) = fields.get_cloned_str(key) else { fail .Notice(BAD_FILE) }
+    at
+}
+
+priv fn plist_list(p: Archive, at: u64, max: u64) -> Vec<u64> fails { Problem } {
+    let d = body(p, at, 0xa0, max, p.ref_size)?
+    let values: Vec<u64> = []
+    values.reserve(d.count)
+    for i in 0..d.count { values.push(object_ref(p, d.at + i * p.ref_size)?) }
+    values
+}
+
+priv fn plist_integer(p: Archive, at: u64) -> i64 fails { Problem } {
+    let code = p.bytes[at]
+    if code < 0x10 || code > 0x13 { fail .Notice(BAD_FILE) }
+    let width = 1u64 << (code - 0x10).to_u64()
+    plist_value(p.bytes, at + 1, width)?.to_i64()
+}
+
+priv fn plist_real(p: Archive, at: u64) -> f64 fails { Problem } {
+    let value = match p.bytes[at] {
+        0x22 => std.f32.from_bits(plist_value(p.bytes, at + 1, 4)?.to_u32()).to_f64()
+        0x23 => std.f64.from_bits(plist_value(p.bytes, at + 1, 8)?)
+        _ => plist_integer(p, at)?.to_f64()
+    }
+    if !value.is_finite() { fail .Notice(BAD_FILE) }
+    value
+}
+
+priv fn plist_bool(p: Archive, at: u64) -> bool fails { Problem } {
+    match p.bytes[at] { 8 => false, 9 => true, _ => fail .Notice(BAD_FILE) }
+}
+
+priv fn field_text(p: Archive, fields: Map<str, u64>, key: str) -> str fails { Problem } {
+    read_label(p, field_at(fields, key)?, 65536)?
+}
+priv fn field_num(p: Archive, fields: Map<str, u64>, key: str) -> f64 fails { Problem } {
+    plist_real(p, field_at(fields, key)?)?
+}
+priv fn field_int(p: Archive, fields: Map<str, u64>, key: str) -> i64 fails { Problem } {
+    plist_integer(p, field_at(fields, key)?)?
+}
+priv fn field_bool(p: Archive, fields: Map<str, u64>, key: str) -> bool fails { Problem } {
+    plist_bool(p, field_at(fields, key)?)?
+}

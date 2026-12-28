@@ -1,0 +1,119 @@
+namespace orbita
+
+priv const IDEAS: [str; 3] = [
+    "Add a warm, syncopated electric bass under the chords. Leave the other parts alone."
+    "Write a flute melody with a short answer in the last two bars."
+    "Change the piano to a rotating organ. Keep the notes and make it sit further back in the mix."
+]
+
+priv fn guide_text(c: Canvas, b: Box, y: f64, title: str, text: str) -> f64 needs { Paint } {
+    label(c,title,rect(b.x,y,b.w,18.0),14.0,SEMI,BRIGHT)
+    let h = paragraph(c,text,rect(b.x,y+22.0,b.w,380.0),13.0,18.0,QUIET)
+    y+36.0+h
+}
+
+priv fn guide_keys(c: Canvas, ui: Interface, b: Box, y: f64) -> f64 needs { Paint } {
+    let ids = [
+        "toggle stop","rewind","loop click","tracks editor inspector","arrangement piano mixer","expand immersive",
+        "mute solo","composer","voice handsFree record","projection","escape",
+        "add duplicateTrack","harmony","Double-click","⌥ drag","pen snap quantize","⌃ drag","↑ ↓ / ⇧ ↑ ↓","⌥ ← →",
+        "duplicateNotes","undo redo","save export"
+    ]
+    let titles = [
+        "Play or pause / Stop and rewind","Rewind","Loop / Metronome","Tracks / Editor / Inspector",
+        "Arrangement / Piano roll / Mixer","Expand editor / Immersive stage","Mute / Solo selected track","Focus composer",
+        "Command / Hands-free / Record","Projection window","Cancel, clear selection or close panels",
+        "Add / Duplicate track","Harmony and loop length","Add or remove a note","Duplicate while dragging",
+        "Draw / Snap / Quantize","Bypass grid","Move by semitone / octave","Resize selected notes",
+        "Duplicate selected notes","Undo / Redo","Save / Export"
+    ]
+    let cursor = y
+    for i in 0..ids.len() {
+        if i == 0 || i == 11 {
+            if i == 11 { thin_rule(c,b.x,cursor+7.0,b.w); cursor += 21.0 }
+            subhead(c,if i == 0 { "STAGE & SESSION" } else { "EDITING" },rect(b.x,cursor,b.w,15.0))
+            cursor += 24.0
+        }
+        let keys: Vec<str> = []
+        for id in ids[i].split(" ") {
+            for item in ui.commands { if item.id == id { keys.push(shortcut(item)); break } }
+        }
+        let key = if keys.is_empty() { ids[i].clone() } else { std.text.join(keys," / ") }
+        label(c,key,rect(b.x,cursor,134.0,17.0),12.0,MEDIUM,LIME)
+        label(c,titles[i],rect(b.x+142.0,cursor,b.w-142.0,17.0),13.0,REGULAR,BRIGHT)
+        cursor += 25.0
+    }
+    cursor
+}
+
+priv fn guide_panel(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    panel_title(c,mut hits,p,"Orbita guide")
+    let b = p.box.inset(23.0,23.0)
+    segmented(c,mut hits,rect(b.x,b.y+43.0,b.w,24.0),"section",["Create","Voice","Shortcuts","Credits"],p.index)
+    let page = rect(b.x,b.y+84.0,b.w-10.0,402.0)
+    let hit_start = hits.len()
+    let y = page.y-p.scroll
+    crop(c,page)
+    let initial = y
+    hits.push(Target { box: page, action: "guidePage" })
+    match p.index {
+        0 => {
+            y = guide_text(c,page,y,"Start a session","Play Night Drive with Space, pick a starting point with ⇧⌘O, or start a blank project with ⌘N. Every note is editable.")
+            y = guide_text(c,page,y,"Direct the music","Type or speak in English or Italian. Select a track or a group of notes to change just that part.")
+            subhead(c,"TRY A REQUEST",rect(page.x,y,page.w,14.0))
+            y += 28.0
+            for i in 0..3u64 {
+                let box = rect(page.x,y,page.w,56.0)
+                plate(c,box,8.0,if box.contains(ui.mouse) { 0x292b31 } else { RAISED },1.0,HAIR)
+                let _ = paragraph(c,IDEAS[i],rect(box.x+11.0,y+10.0,box.w-48.0,36.0),13.0,17.0,BRIGHT)
+                icon(c,"arrow.up.right",square(box.right()-19.0,box.cy(),15.0),12.0,LIME)
+                specify(mut hits,box,"tryRequest","",i,"Use this prompt")
+                y += 68.0
+            }
+            y = guide_text(c,page,y,"Explore the stage","Click a note to select a track. Double-click to edit. Drag to rotate, Option-drag to pan and scroll to zoom. Right-click to reset the camera.")
+            y = guide_text(c,page,y,"Shape a note","In the Piano Roll, select a pitched note. Click the waveform beside Velocity to draw its pitch and pressure or add a vibrato.")
+            y = guide_text(c,page,y,"Work offline","The instruments, recording, note editor, vocal processing and exports all run on this Mac. Text and voice commands need an internet connection.")
+        }
+        1 => {
+            y = guide_text(c,page,y,"Give a direction","Press V and say what should change. Use Shift-V for a sequence of instructions. Wait for a short pause between directions. Stop ends listening. Esc also cancels pending requests.")
+            y = guide_text(c,page,y,"Sing a part","Press R and choose melody, bass or rhythm. Use headphones and follow the one-bar count-in. Sing one pitch at a time, or repeat a syllable to play the current chords. Select an empty pitched track first to use that instrument. Record → Add last take as audio keeps a copy of the previous performance. Use it before another recording or a project change.")
+            y = guide_text(c,page,y,"Shape a vocal","Choose Record vocals to keep the audio. Press I to choose a voice, adjust clip gain or extract a new MIDI track. The original recording stays in the project.")
+            y = guide_text(c,page,y,"Bring in a file","Drag in a recording, or use File → Extract MIDI from Audio. For the clearest results use a single, isolated voice without backing music.")
+            y = guide_text(c,page,y,"Voice and privacy","Voice commands, including background audio, are transcribed online. Requests include the score and mix. Record (R) keeps your audio on this Mac.")
+        }
+        2 => y = guide_keys(c,ui,page,y)
+        _ => {
+            for line in p.source.split("\n") {
+                if line.is_empty() { y += 8.0; continue }
+                y += paragraph(c,line,rect(page.x,y,page.w,2000.0),12.0,18.0,QUIET)
+            }
+            modal_link(c,mut hits,rect(page.x,y+12.0,207.0,28.0),"licenses","Show license files in Finder","Show licenses")
+            y += 46.0
+        }
+    }
+    uncrop(c)
+    fit_hits(mut hits,hit_start,page)
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollGuide", label: "Guide page", area: rect(page.x,page.y,page.w+12.0,page.h)
+        extra: y-initial-page.h, step: 36.0
+    })
+}
+
+priv fn draw_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    panel_base(c,mut hits,ui)
+    match ui.panel.kind {
+        "guide" => guide_panel(c,mut hits,ui)
+        "library" | "instrument" => browser_panel(c,mut hits,st,ui)
+        "settings" => settings_panel(c,mut hits,st,ui)
+        "record" => record_panel(c,mut hits,st,ui)
+        "export" => export_panel(c,mut hits,st,ui)
+        "harmony" => harmony_panel(c,mut hits,st,ui)
+        "expression" => expression_panel(c,mut hits,st,ui)
+        "voiceOptions" => voice_options(c,mut hits,ui)
+        "stageOptions" => stage_options(c,mut hits,ui)
+        "tempo" => tempo_panel(c,mut hits,ui)
+        "rename" => name_panel(c,mut hits,ui)
+        _ => {}
+    }
+}

@@ -1,0 +1,8 @@
+namespace orbita
+
+// Only the coordinator has all of these capabilities. Its workers and the
+// audio callback have separate, narrower signatures.
+priv bundle Work = { Mac, Disk, SoundFile, Workers, objc.BlockSys, objc.DarwinBlockRuntime }
+priv bundle Engine = { Work, MacMath, Output, Ownership, audio.Heap, audio.Math, audio.Words, audio.Silence, vocal.World }
+priv bundle Delivery = { Engine, Video, Media, Input, Metal }
+priv bundle StudioServices = { Engine, Network, Vault, MidiIn, Input }

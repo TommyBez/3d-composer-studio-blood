@@ -1,0 +1,132 @@
+namespace orbita
+
+priv struct Mesh { grid: Vec<Vertex> = [], triangles: Vec<u16> = [] }
+
+// The sign at the two zeroes is significant. The vertex shader separates
+// the two halves of the bevel before stretching them along the note gate.
+priv fn rounded_mesh() -> Mesh {
+    let axis: [f32; 8] = [-1.0, -0.63, -0.3, f32.from_bits(0x80000000), 0.0, 0.3, 0.63, 1.0]
+    let mesh = Mesh {}
+    for face in 0..6u64 {
+        let normal = face / 2
+        let u = (normal + 1) % 3
+        let v = (normal + 2) % 3
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let p: [f32; 4] = [0.0; 4]
+                let sign: [f32; 4] = [0.0; 4]
+                p[normal] = if face % 2 == 0 { 1.0f32 } else { -1.0f32 }
+                p[u] = axis[x]
+                p[v] = axis[y]
+                for i in 0..3u64 { sign[i] = if (p[i].to_bits() >> 31) != 0 { -1.0f32 } else { 1.0f32 } }
+                let j = mesh.grid.len().to_u16()
+                mesh.grid.push(Vertex { dir: p, sign })
+                if x > 0 && y > 0 {
+                    let k = j - 8
+                    for t in [j, k, k - 1, j, k - 1, j - 1] { mesh.triangles.push(t) }
+                }
+            }
+        }
+    }
+    mesh
+}
+
+priv struct Targets {
+    width: u64 = 0, height: u64 = 0
+    owner: Obj = Obj {}
+    color: Obj = Obj {}, depth: Obj = Obj {}, multi: Obj = Obj {}
+    bloom: Obj = Obj {}, blur: Obj = Obj {}, filter: Obj = Obj {}
+}
+
+priv fn surfaces(device: Obj, w: u64, h: u64) -> Targets needs { Mac, Metal } fails { Problem } {
+    let color = gpu_texture(device, RGBA16, w, h, 5, false, false)?
+    let depth = gpu_texture(device, DEPTH32, w, h, 4, true, false)?
+    let multi = gpu_texture(device, RGBA16, w, h, 4, true, false)?
+    let bloom = gpu_texture(device, RGBA16, w/4, h/4, 5, false, false)?
+    let blur = gpu_texture(device, RGBA16, w/4, h/4, 3, false, false)?
+    let a = alloc(c"MPSImageGaussianBlur")
+    if a.nil() { fail .Notice("Metal Performance Shaders is unavailable.") }
+    let s = sel(c"initWithDevice:sigma:")
+    let filter = Metal.gaussian(imp(a, s), a, s, device, (h.to_f32() * 0.0045).max(1.7)).auto()
+    if filter.nil() { fail .Notice(NO_TEXTURE) }
+    filter.set_int(c"setEdgeMode:", 1)
+    let owner = objects([color, depth, multi, bloom, blur, filter]).keep()
+    Targets { width: w, height: h, owner, color, depth, multi, bloom, blur, filter }
+}
+
+priv struct Renderer {
+    // An optional observer attaches Metal completion handlers before commit.
+    observer: Obj = Obj {}
+    // Keep one of the layer's three surfaces available for the compositor.
+    pending: [Obj; 2] = [Obj {}; 2]
+    scene: Scene = Scene {}
+    frame: Targets = Targets {}
+    owner: Obj = Obj {}
+    device: Obj = Obj {}, queue: Obj = Obj {}, sky: Obj = Obj {}
+    space: Obj = Obj {}, solid: Obj = Obj {}, hit: Obj = Obj {}
+    highlight: Obj = Obj {}, composite: Obj = Obj {}, depth: Obj = Obj {}
+    vertices: Obj = Obj {}, indices: Obj = Obj {}
+    count: u64 = 0
+    stream: [Obj; 3] = [Obj {}; 3]
+    next: u64 = 0
+}
+
+priv fn paint_sky(device: Obj, queue: Obj, library: Obj) -> Obj needs { Mac, Metal } fails { Problem } {
+    let sky = gpu_texture(device, RGBA16, 2048, 1152, 3, false, false)?
+    let function = library.one(c"newFunctionWithName:", ns("paint_sky")).auto()
+    let job = queue.get(c"commandBuffer")
+    let compute = job.get(c"computeCommandEncoder")
+    if compute.nil() || function.nil() { fail .Notice("Cannot generate the sky texture.") }
+    compute.put(c"setComputePipelineState:", pipeline(device, function, true)?)
+    let t = sel(c"setTexture:atIndex:")
+    Metal.attach(imp(compute, t), compute, t, sky, 0)
+    let s = sel(c"dispatchThreads:threadsPerThreadgroup:")
+    Metal.dispatch(imp(compute, s), compute, s, Size3 { width: 2048, height: 1152 }, Size3 { width: 16, height: 16 })
+    compute.send(c"endEncoding")
+    job.send(c"commit")
+    sky
+}
+
+priv fn new_renderer(root: Obj) -> Renderer needs { Mac, Metal } fails { Problem } {
+    assert std.mem.size_of<Vertex>() == 32 && std.mem.size_of<Instance>() == 64 && std.mem.size_of<Uniforms>() == 64
+    let device = Metal.device().auto()
+    let queue = device.indexed(c"newCommandQueueWithMaxCommandBufferCount:", 3).auto()
+    if queue.nil() { fail .Notice(NO_GPU) }
+    let library = load_shaders(device, root)?
+    let space = render_pipeline(device, library, "screen_vertex", "backdrop", true, false, RGBA16)?
+    let solid = render_pipeline(device, library, "note_vertex", "shade_note", true, false, RGBA16)?
+    let hit = render_pipeline(device, library, "flash_vertex", "shade_flash", true, true, RGBA16)?
+    let highlight = render_pipeline(device, library, "screen_vertex", "bloom_pass", false, false, RGBA16)?
+    let composite = render_pipeline(device, library, "screen_vertex", "resolve", false, false, BGRA8)?
+    let desc = make(c"MTLDepthStencilDescriptor")
+    desc.set_int(c"setDepthCompareFunction:", 4)
+    desc.set_flag(c"setDepthWriteEnabled:", true)
+    let depth = device.one(c"newDepthStencilStateWithDescriptor:", desc).auto()
+    let mesh = rounded_mesh()
+    let count = mesh.triangles.len()
+    let init = sel(c"newBufferWithBytes:length:options:")
+    let fnptr = imp(device, init)
+    let vertices = Metal.vertex(fnptr, device, init, mesh.grid, mesh.grid.len() * 32, 0).auto()
+    let indices = Metal.index(fnptr, device, init, mesh.triangles, count * 2, 0).auto()
+    if vertices.nil() || indices.nil() || depth.nil() { fail .Notice("Cannot prepare note geometry.") }
+    let sky = paint_sky(device, queue, library)?
+    let pool = objects([device, queue, sky, space, solid, hit, highlight, composite, depth, vertices, indices])
+    let stream: [Obj; 3] = [Obj {}; 3]
+    let key = sel(c"newBufferWithLength:options:")
+    for i in 0..3u64 {
+        let value = Metal.buffer(imp(device, key), device, key, STAGE_LIMIT * 64, 0).auto()
+        if value.nil() { fail .Notice("Cannot prepare the GPU note stream.") }
+        stream[i] = value
+        pool.add(value)
+    }
+    Renderer { device, queue, sky, space, solid, hit, highlight, composite, depth, vertices, indices,
+        count, stream, owner: pool.keep() }
+}
+
+priv fn close_renderer(mut r: Renderer) needs { Mac } {
+    r.pending[0].clear()
+    r.pending[1].clear()
+    r.frame.owner.clear()
+    r.owner.clear()
+    r = Renderer {}
+}

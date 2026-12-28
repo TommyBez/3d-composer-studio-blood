@@ -1,0 +1,169 @@
+namespace audio
+
+// Residual of a cubic B-spline step, evaluated on both sides of the edge.
+priv fn residual(a: simd<f32, 4>) -> simd<f32, 4> {
+    let far = std.simd.f32x4.max(splat(2.0) - a, splat(0.0))
+    let near = std.simd.f32x4.max(splat(1.0) - a, splat(0.0))
+    let x = far * far
+    let y = near * near
+    (x * x - splat(4.0) * (y * y)) * splat(1.0 / 12.0)
+}
+
+priv fn positive(x: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.clamp(x * splat(1e9), 0.0, 1.0)
+}
+
+priv fn smooth_saws(p: simd<f32, 4>, dx: simd<f32, 4>) -> simd<f32, 4> {
+    let one = splat(1.0)
+    let slope = one / dx
+    p + p - one + residual(p * slope) - residual((one - p) * slope)
+}
+
+priv fn pulses(p: simd<f32, 4>, dx: simd<f32, 4>, width: simd<f32, 4>) -> simd<f32, 4> {
+    let q = p + splat(1.0) - width
+    smooth_saws(q - floor4(q), dx) - smooth_saws(p, dx)
+}
+
+priv fn chopped(p: simd<f32, 4>, dx: simd<f32, 4>, width: simd<f32, 4>) -> simd<f32, 4> {
+    let one = splat(1.0)
+    let half = splat(0.5)
+    let slope = one / dx
+    let open = positive(width - p)
+    let edge = residual(std.simd.f32x4.abs(p - width) * slope) * (open + open - one) * (half - width)
+    (p + p - one) * open + half * (residual(p * slope) - residual((one - p) * slope)) + edge
+}
+
+priv fn synced(p: simd<f32, 4>, dx: simd<f32, 4>, ratio: simd<f32, 4>) -> simd<f32, 4> {
+    let one = splat(1.0)
+    let slope = one / dx
+    let fast = one / (dx * ratio)
+    let turns = floor4(p * ratio)
+    let phase = p * ratio - turns
+    let whole = floor4(ratio)
+    let cut = ratio - whole
+    let restart = cut * (residual(p * slope) - residual((one - p) * slope))
+    let after = std.simd.f32x4.min(turns, one) * residual(phase * fast) + residual((p + cut * (one / ratio)) * slope)
+    let before = std.simd.f32x4.clamp(whole - turns, 0.0, 1.0) * residual((one - phase) * fast)
+    phase + phase - one + restart + after - before
+}
+
+// Up to twelve oscillators per patch. Always advance whole groups so the
+// random stream has identical state even when a group has silent members.
+@derive(Copy)
+pub struct Stack {
+    count: u64
+    phases: [simd<f32, 4>; 3]
+    ratios: [simd<f32, 4>; 3]
+    left: [simd<f32, 4>; 3]
+    right: [simd<f32, 4>; 3]
+}
+
+pub fn Stack.new(mut key: Circuit, scatter: f32, voices: [(f32, f32, f32)]) -> Stack {
+    let empty = [splat(0.0); 3]
+    let count = (voices.len() + 3) / 4
+    let stack = Stack { count, phases: empty, ratios: empty, left: empty, right: empty }
+    for k in 0..count {
+        let phase = [0.0f32; 4]
+        let ratios = phase
+        let l = phase
+        let r = phase
+        for j in 0..4u64 {
+            let i = k * 4 + j
+            let (pitch, level, pan): (f32, f32, f32) = if i < voices.len() { voices[i] } else { (1.0, 0.0, 0.0) }
+            let start = key.noise.next().abs() * scatter
+            phase[j] = (key.elapsed * key.hz * pitch + start).fract()
+            ratios[j] = pitch
+            l[j] = level * (1.0 - pan)
+            r[j] = level * (1.0 + pan)
+        }
+        stack.phases[k] = quad(phase)
+        stack.ratios[k] = quad(ratios)
+        stack.left[k] = quad(l)
+        stack.right[k] = quad(r)
+    }
+    stack
+}
+
+pub fn Stack.detune(mut stack: Stack, group: u64, ratios: simd<f32, 4>) { stack.ratios[group] = ratios }
+
+@inline
+pub fn Stack.render(mut stack: Stack, pitch: [f32; 32], mut left: [f32; 32], mut right: [f32; 32],
+                    wave: (u64, u64, simd<f32, 4>, simd<f32, 4>) -> simd<f32, 4> from { wave }) {
+    for i in 0..CHUNK {
+        let base = splat(pitch[i])
+        let l = splat(0.0)
+        let r = splat(0.0)
+        for k in 0..stack.count {
+            let dx = std.simd.f32x4.min(base * stack.ratios[k], splat(0.45))
+            let p = step4(mut stack.phases[k], dx)
+            let y = wave(i, k, p, dx)
+            l = l + y * stack.left[k]
+            r = r + y * stack.right[k]
+        }
+        let (a, b) = sums(l, r)
+        left[i] += a
+        right[i] += b
+    }
+}
+
+@derive(Copy)
+pub struct Steep { first: Lowpass, second: Lowpass }
+pub fn Steep.new() -> Steep needs { Math } {
+    let still = Filter.new(1000.0, 1.0, 44100.0)
+    Steep { first: Lowpass.new(still), second: Lowpass.new(still) }
+}
+pub fn Steep.render(mut f: Steep, cutoff: f32, resonance: f32, rate: f32,
+                    mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    f.first.tune(Filter.new(cutoff, 0.541, rate))
+    f.second.tune(Filter.new(cutoff, 1.307 * resonance, rate))
+    f.first.render(mut left, mut right)
+    f.second.render(mut left, mut right)
+}
+
+// The diode ladder. Solve the four coupled stages for a fixed cutoff before
+// entering the feedback loop. Only the feedback clips, keeping the low end.
+@derive(Copy)
+pub struct Diode { state: simd<f32, 4>, lows: f32 = 0.0 }
+pub fn Diode.new() -> Diode { Diode { state: splat(0.0) } }
+
+priv fn clip(x: f32) -> f32 {
+    let z = x.clamp(-1.5, 1.5)
+    z - z * z * z * (4.0 / 27.0)
+}
+pub fn Diode.render(mut filter: Diode, cutoff: f32, feedback: f32, rate: f32, mut samples: [f32; 32]) needs { Math } {
+    let g = Math.tan((TAU * 0.5) * (cutoff / rate).min(0.42)) / 1.4142135623730951
+    let spare = 1.0 - Math.exp(-TAU * 38.0 / rate)
+    let whole = 1.0 + 2.0 * g
+    let first = 2.0 * g / whole
+    let pivot = 1.0 / (whole - g * first)
+    let second = g * pivot
+    let third = g / (whole - g * second)
+    let fourth = 1.0 / (whole - g * third)
+    let columns = [splat(0.0); 4]
+    for i in 0..4u64 {
+        let v = [0.0f32; 4]
+        v[i] = 1.0
+        let one = v[0] / whole
+        let two = (v[1] + g * one) * pivot
+        let three = (v[2] + g * two) * third / g
+        let four = (v[3] + g * three) * fourth
+        three += third * four
+        two += second * three
+        columns[i] = quad([one + first * two, two, three, four])
+    }
+    let entry = columns[0] * splat(2.0 * g)
+    let direct = lane(entry, 3)
+    let solve = 1.0 / (1.0 + direct * feedback)
+    let s = filter.state
+    for x in mut samples {
+        let still = (columns[0] * splat(lane(s, 0)) + columns[1] * splat(lane(s, 1)))
+            + (columns[2] * splat(lane(s, 2)) + columns[3] * splat(lane(s, 3)))
+        let input = x + feedback * filter.lows
+        let back = clip((lane(still, 3) + direct * input) * solve)
+        filter.lows += spare * (back - filter.lows)
+        let y = still + entry * splat(input - feedback * back)
+        s = y + y - s
+        x = lane(y, 3)
+    }
+    filter.state = s
+}

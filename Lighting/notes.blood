@@ -1,0 +1,113 @@
+namespace lighting
+
+// Bend the instanced rounded mesh around the score's optical axis. Keep the
+// front of elongated notes aligned with the beat as the camera turns.
+pub fn note_vertex(u: Camera, v: Vertex, note: Particle) -> Solid {
+    let d = unit3(xyz(v.dir))
+    let p = xyz(v.side)*(xyz(note.radius)-note.radius.w)+note.radius.w*d
+    let z = note.position.z+b(p)
+    let angle = note.position.w*log(max(0.1,z))
+    let radial = unit2(xy(note.position))
+    let l = rotate2(v2(g(p),r(p)),note.detail.z)
+    let n = rotate2(v2(g(d),r(d)),note.detail.z)
+    let pos = x(l)*radial+y(l)*v2(-y(radial),x(radial))
+    let face = x(n)*radial+y(n)*v2(-y(radial),x(radial))
+    let lens = v2(u.canvas.z*u.canvas.x/(u.canvas.w*u.canvas.y),1.0)
+    let shape = rotate2(pos,angle)
+    let axis = rotate2(radial,angle)
+    if (note.detail.x == 1.0) {
+        let delta = axis*lens*b(p)*(0.44/note.position.z)
+        shape += delta
+    }
+    pos = rotate2(xy(note.position),angle)*lens+shape
+    face = rotate2(face,angle)
+    let slope = note.position.w*dot2(v2(-y(pos),x(pos)),face)/z
+    let normal = unit3(v3(x(face),y(face),b(d)-slope))
+    let clip = clip_at(pos*zw(u.canvas)/lens+xy(u.center)*z,0.10,z)
+    let local = p/max3(xyz(note.radius),0.001)
+    let eye = v3(0.59*x(pos),0.59*y(pos),z)
+    let pigment = rgba(xyz(note.color),note.color.w)
+    let material = note.detail
+    return Solid { clip, local, normal, eye, pigment, material }
+}
+
+pub fn shade_note(point: Solid) -> Pixel {
+    let n = unit3(point.normal)
+    let v = unit3(-point.eye)
+    let reflected = reflect(-v,n)
+    let facing = saturate(dot3(n,v))
+    let fresnel = pow(1.0-facing,3.0)
+    let z = b(point.eye)
+    let base = pow3(rgb(point.pigment),2.75)
+    let deep = pow3(base,1.57)*0.038
+    let soft = mix3(base,sqrt3(base),0.34)
+    let key = unit3(v3(-0.35,0.81,-0.23))
+    let bounce = unit3(v3(0.74,-0.39,0.5))
+    let center_light = unit3(v3(-r(point.eye),-g(point.eye),0.4))
+    let variation = 0.96+0.09*point.material.w
+    let light_a = saturate(dot3(n,key))
+    let light_b = saturate(dot3(n,bounce))
+    let sub = saturate(dot3(n,center_light))
+    let wide = pow(saturate(dot3(reflected,key)),18.0)
+    let glint = pow(saturate(dot3(reflected,key)),95.0)
+    let strip = exp(-44.0*abs(g(reflected)-0.42-0.29*r(reflected)))*smoothstep(-0.87,0.31,r(reflected))
+    let line = exp(-33.0*abs(r(reflected)+0.41+0.29*g(reflected)))
+    let rim = exp(-17.0*abs(g(reflected)+0.65))
+    let front = 1.0-smoothstep(-0.97,-0.66,b(point.local))
+    let light = 0.022+0.91*light_a+0.018*light_b+0.11*sub
+    let color = deep+base*light*v3(0.97,0.94,1.0)
+    let glass = step(1.5,point.material.x)
+    let edge = max(abs(r(point.local)),abs(g(point.local)))
+    color += (0.037+0.12*glass)*soft*smoothstep(0.81,1.0,edge)
+    color += soft*front*(0.25+0.075*sub)
+    color += (0.076+glass*0.068)*base*(1.0-b(point.local))
+    let band = dot3(reflected,unit3(v3(0.21,0.82,-0.7)))
+    let panel = pow(saturate(1.0-abs(band-0.53)*4.0),2.0)
+    let fill = smoothstep(-0.78,-0.60,band)*(1.0-smoothstep(-0.48,-0.41,band))
+    color += mix3(soft,v3(1.0,0.98,0.96),0.78)*(panel*0.95+fill*0.45)
+    color = color*variation
+    color = color*(0.73+0.27*abs(sin(g(n)*3.0+b(n)+0.1*point.material.w)))
+    let highlights = fresnel*1.1+strip*1.85+line*0.51+rim*0.49+wide*0.73+glint*2.2
+    color += (0.2*soft+0.43*v3(0.94,0.91,1.0))*highlights
+    color += (0.196*soft+0.008)*(0.31+1.48*front)*point.material.y
+    color += soft*fresnel*0.48
+    color = color*opacity(point.pigment)
+    let depth = exp(-0.085*(z-1.0))
+    color = color*depth+v3(0.082,0.039,0.127)*(1.0-depth)
+    return rgba(color,1.0)
+}
+
+// Sub-threshold strikes collapse to a point before rasterisation.
+pub fn flash_vertex(index: u32, u: Camera, note: Particle) -> Hit {
+    let weight = note.detail.y*u.center.z
+    if (weight < 0.025) {
+        let clip = v4(0.0,0.0,0.0,1.0)
+        let uv = v2(0.0,0.0)
+        let pigment = rgba(v3(0.0,0.0,0.0),0.0)
+        let age = 0.0f32
+        return Hit { clip, uv, pigment, age }
+    }
+    let uv = v2(real(index & 1),real((index >> 1) & 1))*2.0-1.0
+    let z = note.position.z-note.radius.z
+    let angle = note.position.w*log(max(0.1,z))
+    let center = rotate2(xy(note.position),angle)*zw(u.canvas)/z+xy(u.center)
+    let age = saturate((1.24-z)*4.3)
+    let radius = (0.135+note.radius.x*0.54)*(1.0+age*0.44)*u.canvas.w
+    let size = radius*v2(u.canvas.y/u.canvas.x,1.0)
+    let hue = pow3(xyz(note.color),2.2)
+    let clip = clip_at(center+size*uv,0.0,1.0)
+    let pigment = rgba(hue,weight*note.color.w)
+    return Hit { clip, uv, pigment, age }
+}
+
+pub fn shade_flash(point: Hit, u: Camera) -> Pixel {
+    let f = point.uv
+    let d = length(f)
+    let beam = exp(-6.0*abs(x(f))-74.0*abs(y(f)))
+    let spark = exp(-13.0*abs(x(f))-34.0*abs(y(f)))+0.23*exp(-53.0*abs(x(f))-9.0*abs(y(f)))
+    let ring = exp(-82.0*abs(d-0.31-0.46*point.age))*(1.0-point.age)
+    let hue = mix3(rgb(point.pigment),v3(0.027,0.565,1.5),choose(u.center.w>2.5,0.80,0.0))
+    let color = hue*(0.46*exp(-5.0*d)+0.33*exp(-34.0*d*d)+0.18*ring)
+    color += mix3(hue,v3(1.0,1.0,1.0),0.61)*(0.93*beam+1.6*spark)
+    return pixel(h3(color)*alpha(point.pigment),h(0.0))
+}

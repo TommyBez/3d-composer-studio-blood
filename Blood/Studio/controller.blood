@@ -1,0 +1,144 @@
+namespace orbita
+
+priv fn boot(mut st: Studio) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !st.testing { st.equipment.midi = open_midi(st.inbox) }
+    restore_session(mut st)?
+    load_instruments(mut st)
+}
+
+priv fn pause_transport(mut st: Studio) needs { StudioServices, std.Unsafe } {
+    if st.book.recording { end_recording(mut st,false) }
+    halt(mut st)
+}
+
+priv fn locate(mut st: Studio, beat: f64) needs { StudioServices, std.Unsafe } {
+    if st.book.recording { end_recording(mut st,false) }
+    release_keys(mut st)
+    move_cursor(mut st, beat)
+}
+
+priv fn player_action(mut st: Studio, action: str) needs { StudioServices, std.Unsafe } fails { Problem } {
+    match action {
+        "play" => start_transport(mut st, true)?
+        "toggle" => if active(st) { pause_transport(mut st) } else { start_transport(mut st, true)? }
+        "pause" => pause_transport(mut st)
+        "stop" => { pause_transport(mut st); move_cursor(mut st, 0.0) }
+        "rewind" => locate(mut st, 0.0)
+        "loop" => {
+            st.equipment.repeat = !st.equipment.repeat
+            if (!st.book.recording || !st.mic.received) && available(st.equipment) { audio.looping(st.equipment.player.device, st.equipment.repeat) }
+        }
+        "click" => {
+            st.equipment.click = !st.equipment.click
+            if remaining_beats(st.mic) == 0 && available(st.equipment) {
+                audio.metronome(st.equipment.player.device, st.equipment.click)
+            }
+        }
+        "arm" => {
+            if st.book.record_midi { release_keys(mut st) }
+            st.book.record_midi = !st.book.record_midi
+            if st.book.record_midi { start_transport(mut st, true)? }
+        }
+        "tap" => tap(mut st)?
+        "undo" | "redo" => {
+            let text = history_step(mut st.book, action == "redo")?
+            show(mut st, text, false)
+        }
+        _ => {}
+    }
+    st.refresh += 1
+}
+
+priv fn execute_plan(mut st: Studio, result: Change) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !result.applied { return }
+    if result.message != "No changes" || !st.ai.hands_free { show(mut st, result.message, false) }
+    for action in result.actions {
+        match action.kind {
+            "stoplistening" => stop_listening(mut st)
+            "record" | "hum" => {
+                if action.kind == "hum" && !result.utterance.is_empty() {
+                    let pcm = sound_data(result.utterance)
+                    let options = TakeRequest {
+                        mode: action.mode.clone(), selected: st.book.selected.clone(),
+                        quantize: note_grid(st.book), follow: st.book.workspace.follow
+                    }
+                    begin_analysis(mut st, options, pcm, Obj {}, "hum")
+                } else { request_input(mut st, action.mode, false)? }
+            }
+            _ => player_action(mut st, action.kind)?
+        }
+    }
+}
+
+priv fn send_prompt(mut st: Studio, text: str) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if text.trim().is_empty() || composing(st.ai) || !st.jobs.pending_file.nil() { return }
+    let key = if st.testing { "offline" } else { resolve_key()? }
+    compose(mut st.ai, st.book, st.library.rules, text, key, [])?
+    st.refresh += 1
+}
+
+priv fn speech_tick(mut st: Studio, now: f64) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if st.mic.deadline > 0.0 && now > st.mic.deadline && !st.mic.received {
+        clear_input(mut st)
+        fail .Notice("No audio arrived from the microphone. Check the input in Settings.")
+    }
+    check_speech(st.ai, now)?
+    if st.book.recording || !st.jobs.analysis.nil() || composing(st.ai) { return }
+    if voice_ready(st.ai) {
+        let key = if st.testing { "offline" } else { resolve_key()? }
+        let status = dispatch_voice(mut st.ai, st.book, st.library.rules, key)?
+        show(mut st, status, false)
+        st.refresh += 1
+    } else if st.ai.hands_free && !listening(st) && st.ai.voices.is_empty() {
+        request_input(mut st, "command", true)?
+    }
+}
+
+priv fn session_event(mut st: Studio, event: Obj) needs { StudioServices, std.Unsafe } fails { Problem } {
+    st.refresh += 1
+    match event.kind() {
+        "instruments" => attach_player(mut st, event)?
+        "clips" => complete_clips(mut st, event)?
+        "analysis" => finish_analysis(mut st, event)?
+        "recovery" => did_recover(mut st, event)?
+        "export" => complete_export(mut st, event)?
+        "midiSetup" => if refresh_sources(mut st.equipment.midi) { release_keys(mut st) }
+        "midi" => receive_midi(mut st.equipment.keys, mut st.book, st.equipment.player, event.token(), st.library.catalog.items)?
+        "permission" => grant_input(mut st, event)?
+        "microphone" => microphone_packet(mut st, event)?
+        "speech" | "voiceSent" => speech_event(mut st.ai, event)?
+        "reply" => {
+            let result = accept_reply(mut st.ai, mut st.book, event, st.library.catalog.items)?
+            execute_plan(mut st, result)?
+        }
+        _ => {}
+    }
+}
+
+priv fn handle_session_event(mut st: Studio, event: Obj) needs { StudioServices, std.Unsafe } {
+    if (try session_event(mut st, event)) is .Err(e) {
+        match event.kind() {
+            "permission" | "microphone" => {
+                clear_input(mut st)
+                if st.ai.voices.len() < 5 { stop_dialogue(mut st.ai) }
+            }
+            "speech" | "voiceSent" | "reply" | "analysis" => stop_listening(mut st)
+            _ => {}
+        }
+        show(mut st, explanation(e), true)
+    }
+}
+
+priv fn studio_tick(mut st: Studio, now: f64) needs { StudioServices, std.Unsafe } {
+    if !st.banner.text.is_empty() && now >= st.banner.expires {
+        st.banner = Banner {}
+        st.refresh += 1
+    }
+    check_recovery(mut st, now)
+    if (try schedule_score(mut st)) is .Err(e) { show(mut st, explanation(e), true) }
+    if (try monitor(mut st, now)) is .Err(e) { show(mut st, explanation(e), true) }
+    if (try speech_tick(mut st, now)) is .Err(e) {
+        stop_listening(mut st)
+        show(mut st, explanation(e), true)
+    }
+}

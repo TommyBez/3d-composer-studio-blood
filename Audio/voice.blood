@@ -1,0 +1,174 @@
+namespace audio
+
+// One fixed-size slot per active key. A note owns all its generators and
+// carries any unconsumed samples across the host's block boundaries.
+@derive(Copy)
+priv enum Driver {
+    Strings(Mallet)
+    Wind(Flute)
+    Digital(Electronic)
+    Ensemble(Sustained)
+    Picked(Plucked)
+    Percussion(Kit)
+    Stroke(Strike)
+    Oscillators(Synth)
+}
+
+priv fn instrument(n: Note) -> (Driver, f32, f32, f32) needs { Math } {
+    match n.sound {
+        .Flute => {
+            let (model, rise, decay, gain) = Flute.play(n)
+            (Driver.Wind(model), rise, decay, gain)
+        }
+        .Organ | .Poly | .Pad | .Strings | .Lead | .Pulse | .Analog | .Sub => {
+            let (model, rise, decay, gain) = Synth.play(n)
+            (Driver.Oscillators(model), rise, decay, gain)
+        }
+        s if s.within(.Congas, .Taiko) => {
+            let (model, rise, decay, gain) = hand_stroke(n)
+            (Driver.Stroke(model), rise, decay, gain)
+        }
+        s if s.within(.Tr808, .Industrial) || (s.is_kit() && n.midi is 39 | 51 | 53 | 56) => {
+            let (model, rise, decay, gain) = kit_stroke(n)
+            (Driver.Stroke(model), rise, decay, gain)
+        }
+        .Acoustic | .Machine | .Tambourine | .Shaker => {
+            let (model, rise, decay, gain) = Kit.play(n)
+            (Driver.Percussion(model), rise, decay, gain)
+        }
+        s if s.within(.Nylon, .Timpani) => {
+            let (model, rise, decay, gain) = Plucked.play(n)
+            (Driver.Picked(model), rise, decay, gain)
+        }
+        s if s.within(.Violin, .Diva) => {
+            let (model, rise, decay, gain) = Sustained.play(n)
+            (Driver.Ensemble(model), rise, decay, gain)
+        }
+        s if s.within(.Church, .Wobble) => {
+            let (model, rise, decay, gain) = Electronic.play(n)
+            (Driver.Digital(model), rise, decay, gain)
+        }
+        _ => {
+            let (model, rise, decay, gain) = Mallet.play(n)
+            (Driver.Strings(model), rise, decay, gain)
+        }
+    }
+}
+
+priv fn generate(mut driver: Driver, mut l: [f32; 32], mut r: [f32; 32]) needs { Math } {
+    match driver {
+        .Strings(model) => { let m = model
+            m.render(mut l, mut r)
+            driver = .Strings(m)
+        }
+        .Oscillators(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Oscillators(m)
+        }
+        .Stroke(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Stroke(m)
+        }
+        .Percussion(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Percussion(m)
+        }
+        .Picked(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Picked(m)
+        }
+        .Ensemble(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Ensemble(m)
+        }
+        .Digital(model) => {
+            let m = model
+            m.render(mut l, mut r)
+            driver = .Digital(m)
+        }
+        .Wind(model) => { let m = model
+            m.render(mut l, mut r)
+            driver = .Wind(m)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Voice {
+    driver: Driver
+    midi: u32
+    remaining: u32
+    duration: u32
+    left: [f32; 32] = [0.0; 32]
+    right: [f32; 32] = [0.0; 32]
+    envelope: [f32; 33] = [0.0; 33]
+    cursor: u64 = 32
+    attack_pole: f32
+    release: [f32; 32]
+    gain: f32
+}
+
+pub fn Voice.new(n: Note, attack: f32) -> Voice needs { Math } {
+    let (driver, rise, decay, gain) = instrument(n)
+    let duration = (n.gate * n.rate).round().to_u32()
+    let onset = if n.elapsed > 0.0 { 0.003 } else {
+        rise * Math.pow(2.0, 3.0 * (attack - 0.5)) + cube((attack - 0.5).max(0.0) * 2.0) * 0.46
+    }
+    let tail = decay * n.length
+    Voice {
+        driver, midi: n.midi, duration
+        remaining: duration + (tail * n.rate).ceil().to_u32()
+        attack_pole: pole(onset.max(0.00005), n.rate)
+        release: powers(pole(tail * 0.154, n.rate))
+        gain: gain * n.sound.trim()
+    }
+}
+
+priv fn Voice.shape(mut v: Voice) {
+    let attack = 1.0 - v.attack_pole
+    let env = v.envelope[v.cursor]
+    let held = std.num.min(v.duration.to_u64(), CHUNK - v.cursor)
+    for i in 0..held {
+        env += attack * (1.0 - env)
+        v.envelope[v.cursor + 1 + i] = env
+    }
+    v.duration -= held.to_u32()
+    for i in 0..(CHUNK - v.cursor - held) {
+        v.envelope[v.cursor + 1 + held + i] = env * v.release[i]
+    }
+}
+
+pub fn Voice.choke(mut v: Voice, rate: f32) needs { Math } {
+    v.duration = 0
+    v.release = powers(pole(0.004, rate))
+    v.remaining = std.num.min(v.remaining, (0.031 * rate).to_u32())
+    v.shape()
+}
+
+pub fn Voice.process(mut v: Voice, mut left: [f32], mut right: [f32]) needs { Math } {
+    let count = std.num.min(v.remaining.to_u64(), left.len())
+    let done = 0u64
+    while done < count {
+        if v.cursor == CHUNK {
+            generate(mut v.driver, mut v.left, mut v.right)
+            v.envelope[0] = v.envelope[CHUNK]
+            v.cursor = 0
+            v.shape()
+        }
+        let size = std.num.min(CHUNK - v.cursor, count - done)
+        for i in 0..size {
+            let at = v.cursor + i
+            let gain = v.envelope[at + 1] * v.gain
+            left[done + i] += v.left[at] * gain
+            right[done + i] += v.right[at] * gain
+        }
+        v.cursor += size
+        done += size
+    }
+    v.remaining -= count.to_u32()
+}

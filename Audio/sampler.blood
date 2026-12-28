@@ -1,0 +1,187 @@
+namespace audio
+
+// e.g. a mono guitar uses the position of the string in the stereo field.
+// No interpolation ever crosses a zone boundary.
+@derive(Copy)
+priv struct Playing {
+    zone: Zone, gesture: Gesture
+    pcm: std.ffi.MutPtr<i16>, channels: u64
+    key: u32, position: f64, step: f64, gain: [f32; 2]
+    duration: u32, envelope: f32 = 0.0, attack: f32, release: f32
+    filter: f32, z: [f32; 2] = [0.0; 2]
+    vibrato: f32, drift: f32 = 1.0, age: u32 = 0
+}
+
+@inline
+priv fn hermite(data: std.ffi.MutPtr<i16>, i: u64, stride: u64, t: f32) -> f32 needs { std.Unsafe } {
+    let scale = 1.0f32 / 32768.0
+    let a = data.read_at(i-stride).to_f32() * scale
+    let b = data.read_at(i).to_f32() * scale
+    let c = data.read_at(i+stride).to_f32() * scale
+    let d = data.read_at(i+2*stride).to_f32() * scale
+    b + 0.5 * t * ((c - a) + t * ((2.0*a - 5.0*b + 4.0*c - d) + t * (3.0 * (b - c) + d - a)))
+}
+
+priv fn Playing.process(mut voice: Playing, mut left: [f32], mut right: [f32]) -> bool needs { Math, std.Unsafe } {
+    let stereo = voice.channels == 2
+    let limit = (voice.zone.length - 2).to_f64()
+    let repeat_at = voice.zone.loop_at.to_f64()
+    for i in 0..left.len() {
+        if voice.position >= limit {
+            if repeat_at == 0.0 { return false }
+            voice.position = repeat_at + Math.rem64(voice.position - limit, limit - repeat_at)
+        }
+        if voice.duration == 0 {
+            voice.envelope *= voice.release
+            if voice.envelope < 0.00006 { return false }
+        } else {
+            voice.duration -= 1
+            voice.envelope += voice.attack * (1.0 - voice.envelope)
+        }
+        if voice.vibrato > 0.0 && (voice.age & 63) == 0 {
+            voice.drift = 1.0 + voice.vibrato * sine(voice.age.to_f32() * (5.17 / RATE))
+        }
+        let ix = voice.position.to_u64()
+        let f = (voice.position - ix.to_f64()).to_f32()
+        let base = (voice.zone.offset.to_u64()+ix)*voice.channels
+        let x = hermite(voice.pcm,base,voice.channels,f)
+        let y = if stereo { hermite(voice.pcm,base+1,2,f) } else { x }
+        voice.z[0] += voice.filter * (x - voice.z[0])
+        voice.z[1] += voice.filter * (y - voice.z[1])
+        let (bend, pressure) = voice.gesture.tick()
+        let level = voice.envelope * pressure
+        left[i] += voice.z[0] * level * voice.gain[0]
+        right[i] += voice.z[1] * level * voice.gain[1]
+        voice.position += voice.step * (voice.drift * bend).to_f64()
+        voice.age = voice.age.wrapping_add(1)
+    }
+    true
+}
+
+@derive(Copy)
+pub struct Sampler {
+    voices: std.ffi.MutPtr<Playing>
+    count: u64 = 0, take: u32 = 0
+}
+
+pub fn Sampler.new() -> Sampler needs { Heap, std.Unsafe } { Sampler { voices: reserve<Playing>(POLYPHONY) } }
+pub fn Sampler.close(s: Sampler) needs { Heap } { dispose(s.voices) }
+pub fn Sampler.reset(mut s: Sampler) { s.count = 0
+    s.take = 0 }
+pub fn Sampler.stop(s: Sampler, key: Option<u32>, hard: bool) needs { std.Unsafe } {
+    for i in 0..s.count {
+        let v = s.voices.read_at(i)
+        if key is .None || key == .Some(v.key) {
+            v.duration = 0
+            if hard { v.release = 0.994 }
+            s.voices.write_at(i, v)
+        }
+    }
+}
+
+priv fn sample_placement(sound: Sound, key: u32) -> [f32; 2] {
+    let p: f32 = match sound {
+        .Grand | .House => ((key.to_f32() - 61.0) * 0.014).clamp(-0.49, 0.49)
+        .Steel | .Nylon => ((key.to_f32() - 59.0) * 0.009).clamp(-0.17, 0.17)
+        .Pizzicato => ((59.0 - key.to_f32()) * 0.012).clamp(-0.27, 0.27)
+        .Acoustic => match key {
+            42 | 44 | 46 => -0.32
+            49 => -0.39
+            51 | 53 => 0.39
+            41 => 0.42
+            45 => 0.14
+            48 => -0.18
+            37 => -0.08
+            38 => -0.04
+            _ => 0.0
+        }
+        _ => 0.0
+    }
+    [(1.0 - p).sqrt(), (1.0 + p).sqrt()]
+}
+
+priv fn sample_envelope(sound: Sound, pitch: u32) -> (f32, f32) {
+    match sound {
+        .Acoustic => match pitch {
+            36 => (1.14, 0.12)
+            38 => (1.025, 0.15)
+            42 | 44 => (0.36, 0.14)
+            46 => (0.27, 0.14)
+            49 | 51 | 53 => (0.36, 0.2)
+            37 => (0.59, 0.2)
+            _ => (0.72, 0.15)
+        }
+        .Tambourine => (0.43, 0.1)
+        .Shaker => (0.64, 0.13)
+        .Grand => (0.68, 0.53)
+        .House => (0.64, 0.20)
+        .Electric | .Pick => (0.71, 0.14)
+        .Upright => (0.88, 0.17)
+        .Nylon | .Steel => (0.55, 0.28)
+        .Pizzicato => (0.74, 0.22)
+        .Harp | .Vibraphone => (0.50, 0.65)
+        .Strings => (0.68, 0.5)
+        .Viola | .Cello => (0.54, 0.5)
+        _ => (0.52, 0.34)
+    }
+}
+
+pub fn Sampler.start(mut player: Sampler, bank: Library, s: Strip, e: Event, skip: u32, gesture: Gesture) -> bool needs { Math, std.Unsafe } {
+    if !s.samples() { return false }
+    let sound = SOUNDS[s.sound.to_u64()]
+    let entry = bank.slots.read_at(s.sound.to_u64()).samples
+    if entry.is_null() { return false }
+    let samples = entry.read()
+    let fixed = sound.is_kit() || sound is .Tambourine | .Shaker
+    let vel = (e.velocity * 127.0 + 44.0 * (s.touch - 0.5)).clamp(1.0, 127.0).to_u32()
+    let zone = match samples.choose(e.pitch, vel, e.seed.wrapping_add(player.take), fixed) {
+        .Some(z) => z
+        .None => return false
+    }
+    player.take = player.take.wrapping_add(1)
+    if fixed && e.pitch is 42 | 44 | 46 { player.stop(.Some(46), true) }
+    let ratio = (e.pitch.to_f64() - zone.key.to_f64() - zone.cents.to_f64() * 0.01) / 12.0
+    let speed = (44100.0f64 / 48000.0) * Math.pow64(2.0, ratio)
+    let length = if fixed { (zone.length.to_f32() * RATE / 44100.0).to_u32() } else { e.length }
+    let (amount, decay) = sample_envelope(sound, e.pitch)
+    let sec = decay * Math.pow(2.0, (s.release - 0.5) * 3.9)
+    let rise: f32 = if skip > 0 { 0.003 } else {
+        0.00008 + 0.003 * cube(s.attack) + 0.4 * cube((2.0 * s.attack - 1.0).max(0.0))
+    }
+    let cutoff = (0.55 + e.velocity * 0.33 + (s.touch - 0.5) * 0.63).clamp(0.06, 0.995)
+    let gain = amount * Math.pow(e.velocity, 1.23) * (0.76 + 0.48 * s.touch)
+    let pan = sample_placement(sound, e.pitch)
+    let voice = Playing {
+        zone, gesture, pcm: samples.pcm, channels: samples.channels, key: e.pitch
+        position: 1.0 + skip.to_f64() * speed, step: speed, gain: [pan[0] * gain, pan[1] * gain]
+        duration: std.num.max(length.saturating_sub(skip), 1), attack: 1.0 - pole(rise, RATE)
+        release: Math.exp(-7.0 / (RATE * sec)), filter: cutoff
+        vibrato: if fixed || gesture.present() { 0.0 } else { (s.motion - 0.5).max(0.0) * 0.026 }
+    }
+    let next = player.count
+    if next == POLYPHONY {
+        next = 0
+        let shortest = 0xffffffffu32
+        for i in 0..player.count {
+            let duration = player.voices.read_at(i).duration
+            if duration < shortest { shortest = duration
+                next = i }
+        }
+    } else {
+        player.count += 1
+    }
+    player.voices.write_at(next, voice)
+    true
+}
+
+pub fn Sampler.render(mut s: Sampler, mut l: [f32], mut r: [f32]) needs { Math, std.Unsafe } {
+    let kept = 0u64
+    for i in 0..s.count {
+        let voice = s.voices.read_at(i)
+        if voice.process(mut l, mut r) {
+            s.voices.write_at(kept, voice)
+            kept += 1
+        }
+    }
+    s.count = kept
+}

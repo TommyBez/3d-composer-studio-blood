@@ -1,0 +1,73 @@
+namespace orbita
+
+priv const SAME_PART: str = "You changed the same part. Send again to use the latest score."
+
+priv fn edit_request(song: Score, selected: str, selection: [str], lines: [str]) -> Request {
+    let voices: Map<str, str> = Map.new()
+    for channel in song.tracks {
+        if channel.take is .Some(clip) { voices.insert(channel.id.clone(), clip.style.clone()) }
+    }
+    Request {
+        session: song.clone(), voices: move voices, selected: selected.clone(),
+        selection: [id.clone() for id in selection], changes: [line.clone() for line in lines]
+    }
+}
+
+priv fn propose(song: Score, catalog: [Instrument], selected: str, selection: [str], lines: [str]) -> Draft fails { Problem } {
+    match try transact(edit_request(song, selected, selection, lines), catalog) {
+        .Ok(plan) => plan.clone()
+        .Err(error) => fail .Notice(reason(error))
+    }
+}
+
+priv fn compatible<T: std.Eq>(base: T, live: T, next: T, replay: bool) -> bool {
+    base == live || (!replay && base == next) || live == next
+}
+
+priv fn compatible_mix(base: Score, live: Score, plan: Score, replay: bool) -> bool {
+    compatible(base.bpm, live.bpm, plan.bpm, replay) &&
+    compatible(base.swing, live.swing, plan.swing, replay) &&
+    compatible(base.swing_grid, live.swing_grid, plan.swing_grid, replay) &&
+    compatible(base.humanize, live.humanize, plan.humanize, replay) &&
+    compatible(base.duck, live.duck, plan.duck, replay) &&
+    compatible(base.master, live.master, plan.master, replay) &&
+    compatible(base.title, live.title, plan.title, replay)
+}
+
+priv fn includes_track(s: Score, t: Track) -> bool {
+    if track_index(s, t.id) is .Some(i) { return s.tracks[i] == t }
+    false
+}
+
+// Interpret the plan against the exact context sent to the model. If the
+// musician kept working, replay on the new score and check the result too.
+// An operation like "unsolo all" can affect an additional part on replay.
+priv fn merge_changes(base: Score, live: Score, catalog: [Instrument], selected: str,
+                      selection: [str], lines: [str]) -> Draft fails { Problem } {
+    let plan = propose(base, catalog, selected, selection, lines)?
+    if live == base { return plan }
+    if live.chords != base.chords || live.meter != base.meter || live.tracks.len() != base.tracks.len() ||
+        !compatible_mix(base, live, plan.session, false) { fail .Notice(SAME_PART) }
+    for i in 0..base.tracks.len() {
+        let before = base.tracks[i]
+        let current = live.tracks[i]
+        if before.id != current.id || (before != current && !includes_track(plan.session, before)) {
+            fail .Notice(SAME_PART)
+        }
+    }
+    let result = propose(live, catalog, selected, selection, lines)?
+    if !compatible_mix(base, live, result.session, true) { fail .Notice(SAME_PART) }
+    for i in 0..base.tracks.len() {
+        if base.tracks[i] != live.tracks[i] && !includes_track(result.session, live.tracks[i]) {
+            fail .Notice(SAME_PART)
+        }
+    }
+    result
+}
+
+priv fn completion(data: [u8], code: i64, base: Score, live: Score, catalog: [Instrument],
+                   focus: str, selection: [str]) -> Draft fails { Problem } {
+    check_gateway(code, data.len())?
+    let changes = answer_lines(response_text(data)?)?
+    merge_changes(base, live, catalog, focus, selection, changes)?
+}

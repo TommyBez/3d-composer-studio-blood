@@ -1,0 +1,49 @@
+namespace orbita
+
+priv fn noise_for_levels(n: u64, seed: u32) -> Vec<f32> {
+    let samples = Vec.filled(n, 0.0f32)
+    let state = seed
+    for value in mut samples {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        value = state.to_f32() / 2147483648.0 - 1.0
+    }
+    move samples
+}
+
+// The two reference digests were recorded from the desktop's vDSP routines
+// on Apple Silicon. Vary both length and alignment to cover the scalar tails.
+test "Vocal levels and periodicity preserve the desktop sample reductions" {
+    let empty: [f32;0] = []
+    assert root_mean_square(empty) == 0.0 && max_magnitude(empty) == 0.0
+    assert inner_product(empty, empty) == 0.0 && sum_squares(empty) == 0.0
+    let x = noise_for_levels(377721, 541)
+    let y = noise_for_levels(377721, 913)
+    let report: Vec<u8> = []
+    let lengths = [768u64, 1536, 2400, 4096, 16000, 22050, 44100, 48000, 49152, 65537, 192000, 377705]
+    for k in 1..269u64 {
+        let n = if k < 257 { k } else { lengths[k-257] }
+        let off = n % 16
+        let a = x[off..n+off]
+        let b = y[15-off..n+15-off]
+        for item in [sum_squares(a), root_mean_square(a), max_magnitude(a), inner_product(a, b)] {
+            report.push_u32_le(item.to_bits())
+        }
+    }
+    assert std.enc.hex_32(std.crypto.sha256(report)) == "6b64937a21e3657c8b89567bfe5f5474d4e7ad9f416e2038ca8b3fbdcb1feee0"
+}
+
+test "Speech decimation and true peak interpolation preserve the desktop FIR outputs" {
+    let x = noise_for_levels(410, 541)
+    let taps = noise_for_levels(193, 148)
+    let report: Vec<u8> = []
+    for n in 1..65u64 {
+        let input = x[n % 16..]
+        let filtered = Vec.filled(n, 0.0f32)
+        downsample_3(input, taps, mut filtered)
+        for value in filtered { report.push_u32_le(value.to_bits()) }
+        interpolate_peaks(input, taps[..48], mut filtered)
+        for value in filtered { report.push_u32_le(value.to_bits()) }
+    }
+    assert std.enc.hex_32(std.crypto.sha256(report)) == "349058cc793619a37ae106f921c4f4ebe6e75c7103da55bae301cd09c320c937"
+}
+

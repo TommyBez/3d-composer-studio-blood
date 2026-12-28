@@ -1,0 +1,58 @@
+namespace audio
+
+priv fn new_device(bank: std.ffi.MutPtr<Library>) -> std.ffi.MutPtr<Device> needs { Math, Heap, Words, std.Unsafe } {
+    if bank.is_null() { return std.ffi.MutPtr.null<Device>() }
+    let control = reserve<u64>(WORD_COUNT)
+    control.write_at(LOOPING, 1)
+    control.write_at(SEEK, NO_SEEK.to_u64())
+    let mixer = owned(Mixer.new(bank))
+    owned(Device { words: control.raw(), mixer: mixer.raw() })
+}
+
+priv fn close_device(handle: std.ffi.MutPtr<Device>) needs { Heap, Words, std.Unsafe } {
+    if handle.is_null() { return }
+    let d = handle.read()
+    collect(d)
+    release_song(d.swap(INBOX, 0))
+    let state = std.ffi.MutPtr.from_raw<Mixer>(d.mixer)
+    state.read().close()
+    dispose(state)
+    Heap.release(d.words)
+    dispose(handle)
+}
+
+// Heap is intentionally absent from the callback's capabilities. Only the
+// host can allocate storage, retain buffers, or free a superseded score.
+priv fn render_device(d: Device, left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>,
+                      frames: u64, host: u64, tap: Stems) -> bool needs { Math, Words, Silence, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<Mixer>(d.mixer)
+    let mixer = state.read()
+    let ok = mixer.process(d, left, right, frames, host, tap)
+    state.write(mixer)
+    ok
+}
+
+pub fn device_create(bank: std.ffi.MutPtr<Library>) -> std.ffi.MutPtr<Device> needs { Math, Heap, Words, std.Unsafe } {
+    new_device(bank)
+}
+
+pub fn device_free(handle: std.ffi.MutPtr<Device>) needs { Heap, Words, std.Unsafe } { close_device(handle) }
+
+pub fn render(handle: std.ffi.MutPtr<Device>, left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>, frames: u32) needs { Math, Words, Silence, std.Unsafe } {
+    if frames == 0 || left.is_null() || right.is_null() { return }
+    let _ = render_device(handle.read(), left, right, frames.to_u64(), 0, Stems {})
+}
+
+pub fn render_at(handle: std.ffi.MutPtr<Device>, left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>,
+                 frames: u32, host: u64) needs { Math, Words, Silence, std.Unsafe } {
+    if frames == 0 || left.is_null() || right.is_null() { return }
+    let _ = render_device(handle.read(), left, right, frames.to_u64(), host, Stems {})
+}
+
+pub fn stems_render(handle: std.ffi.MutPtr<Device>, stem: std.ffi.MutPtr<Stems>, frames: u32) -> bool needs { Math, Words, Silence, std.Unsafe } {
+    if stem.is_null() || frames == 0 || frames.to_u64() > CAPACITY { return false }
+    let tap = stem.read()
+    tap.clear(frames.to_u64())
+    let empty = std.ffi.MutPtr.null<f32>()
+    render_device(handle.read(), empty, empty, frames.to_u64(), 0, tap)
+}

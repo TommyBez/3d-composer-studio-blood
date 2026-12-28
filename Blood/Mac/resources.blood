@@ -1,0 +1,47 @@
+namespace orbita
+
+// A clip or sample library can be in flight between a worker and the
+// transport. Its owner follows the queue entry even if the operation is
+// cancelled before the main thread has a chance to process the result.
+priv extern service Ownership {
+    @c_symbol("orb_release_audio")
+    fn finish() -> std.ffi.CFn<fn(Obj, u64) -> ()>
+}
+
+@c_fn("orb_release_audio")
+priv fn release_audio(owner: Obj, selector: u64) {
+    provide { std.Unsafe } {
+        provide { Mac, audio.Heap, audio.Words } {
+            let clip = owner.attached(c"clip").as_int()
+            let bank = owner.attached(c"bank").as_int()
+            if clip != 0 { audio.clip_free(std.ffi.MutPtr.from_raw<audio.Clip>(clip)) }
+            if bank != 0 { audio.bank_free(std.ffi.MutPtr.from_raw<audio.Library>(bank)) }
+            Mac.send(Mac.lookup(cls(c"NSObject"), selector), owner, selector)
+        }
+    }
+}
+
+priv fn audio_owner(key: std.ffi.CStr, address: u64) -> Obj needs { Mac, Ownership } {
+    let base = cls(c"NSObject")
+    let _ = Mac.enter(base)
+    defer { let _ = Mac.leave(base) }
+    if cls(c"OrbitaAudioResource").nil() {
+        let type = Mac.alloc_class(base, c"OrbitaAudioResource", 0)
+        install(type, c"dealloc", Ownership.finish().raw(), c"v@:")
+        Mac.register(type)
+    }
+    let owner = make(c"OrbitaAudioResource")
+    owner.attach(key, number(address))
+    owner
+}
+
+priv fn raw_bank(owner: Obj) -> std.ffi.MutPtr<audio.Library> needs { Mac, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<audio.Library>(owner.attached(c"bank").as_int())
+}
+
+priv fn raw_clip(owner: Obj) -> Option<std.ffi.MutPtr<audio.Clip>> needs { Mac, std.Unsafe } {
+    if owner.nil() { return .None }
+    let addr = owner.attached(c"clip").as_int()
+    if addr == 0 { return .None }
+    .Some(std.ffi.MutPtr.from_raw<audio.Clip>(addr))
+}

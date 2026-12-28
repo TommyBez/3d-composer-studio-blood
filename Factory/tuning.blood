@@ -1,0 +1,76 @@
+namespace factory
+
+priv const PI: f64 = 3.14159265358979323846
+
+priv fn percussion(sound: str) -> bool { sound == "live" || sound == "tamb" || sound == "shaker" }
+
+priv fn sustains(sound: str) -> bool {
+    match sound {
+        "strings" | "violin" | "viola" | "cello" | "flute" | "oboe" |
+        "clarinet" | "tenor" | "horn" | "trumpet" => true
+        _ => false
+    }
+}
+
+priv fn root_note(item: Sample) -> u64 {
+    // Solo violin and harp annotate middle C one octave higher.
+    if item.sound == "violin" || item.sound == "harp" { return item.key-12 }
+    if item.sound == "clarinet" && item.key == 90 { return 89 }
+    item.key
+}
+
+priv fn window(raw: pcm.Sound) -> Vec<f64> {
+    let start = (raw.rate.to_f64()*0.14).to_u64()
+    let frames = raw.data.len()/raw.channels
+    if frames <= start+1 { return [] }
+    let count = std.num.min(frames-start,(raw.rate.to_f64()*0.7).to_u64())
+    let b = Vec.filled(count,0.0f64)
+    for i in 0..count {
+        let j = (i+start)*raw.channels
+        let v = raw.data[j].to_f64()
+        if raw.channels == 2 { v = (v+raw.data[j+1].to_f64())*0.5 }
+        b[i] = v*(0.5-0.5*std.f64.cos(2.0*PI*i.to_f64()/(count-1).to_f64()))
+    }
+    move b
+}
+
+priv fn bin_value(fft: [f64], x: f64) -> f64 {
+    let i = x.to_u64()
+    if i+1 >= fft.len() { return 0.0 }
+    fft[i]+(fft[i+1]-fft[i])*(x-i.to_f64())
+}
+
+// Search five octaves to avoid tuning an instrument to a prominent overtone.
+// Keep the natural drift on attacks and ignore ambiguous estimates.
+priv fn tuning(raw: pcm.Sound, item: Sample) -> f64 needs { vocal.World } {
+    if percussion(item.sound) { return 0.0 }
+    let b = window(raw)
+    if b.is_empty() { return 0.0 }
+    let n = 64u64
+    while n <= 5*b.len() { n *= 2 }
+    let fft = vocal.magnitude(b,n)
+    let peak = 0.0f64
+    for v in fft { peak = peak.max(v) }
+    let weights = [1.0/std.f64.pow(k.to_f64(),0.85) for k in 1..11u64]
+    let best = 0.0f64
+    let tuned = 0.0f64
+    for octave in -2..3i64 {
+        let note = item.key.to_f64()+12.0*octave.to_f64()
+        let hz = 440.0*std.f64.exp2((note-69.0)/12.0)
+        let base = hz*n.to_f64()/raw.rate.to_f64()
+        for i in 0..156u64 {
+            let ratio = 0.947+(1.055-0.947)*i.to_f64()/155.0
+            let energy = 0.0f64
+            for k in 0..weights.len() {
+                energy += weights[k]*bin_value(fft,base*ratio*(k+1).to_f64())
+            }
+            if energy > best {
+                best = energy
+                tuned = note+12.0*std.f64.log2(ratio)
+            }
+        }
+    }
+    let drift = std.f64.rem_euclid(tuned-root_note(item).to_f64()+6.0,12.0)-6.0
+    if drift.abs() > 0.28 || best/(peak+1.0e-10) < 0.32 { return 0.0 }
+    std.f64.round_ties_even(drift*7800.0)/100.0
+}

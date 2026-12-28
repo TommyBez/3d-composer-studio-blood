@@ -1,0 +1,227 @@
+namespace orbita
+
+priv struct Snapshot {
+    song: Score
+    controls: bool = false
+    focus: str
+    label: str
+    group: str = ""
+    time: f64 = 0.0
+}
+
+priv struct Workspace {
+    tab: str = "arrangement"
+    inspector: bool = false
+    master: bool = false
+    immersive: bool = false
+    hide_stage: bool = false
+    tracks: bool = false
+    editor: bool = false
+    height: f64 = 254.0
+    zoom: f64 = 1.0
+    pen: bool = false
+    snap: bool = true
+    quantize: f64 = 0.25
+    length: f64 = 0.5
+    follow: bool = false
+    expression: bool = false
+    pressure: bool = false
+    notes_mode: str = "velocity"
+}
+
+priv struct Book {
+    song: Score
+    media: Obj
+    document: Obj = Obj {}
+    pristine: Option<Score> = .None
+    dirty: bool = false
+    revision: u64 = 1
+    parts_revision: u64 = 1
+    selected: str = ""
+    selection: Set<str> = Set.new()
+    subject: str = ""
+    before: Vec<Snapshot> = []
+    after: Vec<Snapshot> = []
+    clipboard: Vec<Note> = []
+    workspace: Workspace = Workspace {}
+    position: f64 = 0.0
+    recording: bool = false
+    record_midi: bool = false
+}
+
+priv fn first_id(s: Score) -> str { if s.tracks.is_empty() { "" } else { s.tracks[0].id.clone() } }
+
+priv fn new_book(song: Score, media: Obj, url: Obj, modified: bool) -> Book needs { Mac } {
+    let source = if media.nil() { dict() } else { media }
+    let b = Book { song: song.clone(), media: source.keep(), document: url.keep(), selected: first_id(song), dirty: modified }
+    if !modified { b.pristine = .Some(song.clone()) }
+    b
+}
+
+priv fn close_book(mut b: Book) needs { Mac } {
+    b.document.clear()
+    b.media.clear()
+}
+
+priv fn select_track(mut b: Book, id: str) {
+    if b.selected != id { b.selection.clear() }
+    b.selected = id.clone()
+    b.workspace.master = false
+}
+
+priv fn selected_index(b: Book) -> Option<u64> { track_index(b.song, b.selected) }
+priv fn active_bar(b: Book) -> u64 { std.num.min(b.song.chords.len() - 1, (b.position / bar_span(b.song.meter)).to_u64()) }
+priv fn note_grid(b: Book) -> f64 { if b.workspace.snap { b.workspace.quantize } else { 0.0 } }
+
+priv fn reveal(mut w: Workspace, mode: str) {
+    w.tab = mode.clone()
+    w.editor = true
+    w.immersive = false
+    if mode == "piano" { w.height = w.height.max(334.0) }
+}
+
+priv fn collapse(mut w: Workspace) {
+    w.tracks = false
+    w.editor = false
+    w.inspector = false
+    w.hide_stage = false
+    w.master = false
+}
+
+priv fn open_editor(mut b: Book, id: str) {
+    let .Some(i) = track_index(b.song, id) else { return }
+    select_track(mut b, id)
+    if b.song.tracks[i].take.is_some() {
+        b.workspace.inspector = true
+        b.workspace.immersive = false
+        return
+    }
+    reveal(mut b.workspace, "piano")
+}
+
+priv fn can_change(b: Book, song: Score) -> bool {
+    !(b.recording || b.record_midi) || (b.song.bpm == song.bpm && b.song.meter == song.meter &&
+        b.song.chords.len() == song.chords.len())
+}
+
+priv fn restore_focus(mut b: Book) {
+    if selected_index(b).is_none() {
+        let id = first_id(b.song)
+        select_track(mut b, id)
+    }
+    let selected: Set<str> = Set.new()
+    if selected_index(b) is .Some(i) {
+        let t = b.song.tracks[i]
+        if b.workspace.tab == "piano" && t.take.is_some() { b.workspace.tab = "arrangement" }
+        if !b.selection.is_empty() {
+            for n in t.notes {
+                if b.selection.contains(n.id) { let _ = selected.insert(n.id.clone()) }
+            }
+        }
+    } else if b.workspace.tab == "piano" { b.workspace.tab = "arrangement" }
+    b.selection = move selected
+    b.position = b.position.clamp(0.0, (beats(b.song) - 0.0001).max(0.0))
+    b.revision += 1
+    b.dirty = if b.pristine is .Some(saved) { saved != b.song } else { true }
+}
+
+priv fn note_sources(s: Score, mut ids: Set<str>) {
+    for t in s.tracks { if t.take is .Some(take) { let _ = ids.insert(take.id.clone()) } }
+}
+
+// Keep the dry take alive for undo. Once it is no longer reachable through
+// either history stack the owner may release its possibly large PCM buffer.
+priv fn collect_media(b: Book) needs { Mac } {
+    if b.media.count() == 0 { return }
+    let used: Set<str> = Set.new()
+    note_sources(b.song, mut used)
+    for snap in b.before { note_sources(snap.song, mut used) }
+    for snap in b.after { note_sources(snap.song, mut used) }
+    let keys = b.media.get(c"allKeys")
+    for i in 0..keys.count() {
+        let key = keys.at(i)
+        if !used.contains(key.text()) { b.media.put(c"removeObjectForKey:", key) }
+    }
+}
+
+// A fader gesture cannot change a note. Snapshot only the controls, keeping
+// ownership of the potentially large event lists in the live song. There is
+// no allocation or failure between extracting a list and restoring it below
+// other than the snapshot copy. The UI thread owns both scores.
+priv fn controls_only(mut s: Score) -> Score {
+    let parts = Vec.with_capacity<Vec<Note>>(s.tracks.len())
+    for t in mut s.tracks { parts.push(std.mem.replace(mut t.notes, [])) }
+    let copy = s.clone()
+    for i in 0..s.tracks.len() { s.tracks[i].notes = std.mem.replace(mut parts[i], []) }
+    copy
+}
+
+priv fn replace_state(mut b: Book, move next: Score, controls: bool) -> Score {
+    let old = std.mem.replace(mut b.song, move next)
+    if controls {
+        for i in 0..old.tracks.len() {
+            b.song.tracks[i].notes = std.mem.replace(mut old.tracks[i].notes, [])
+        }
+    }
+    if !controls || !same_timing(old, b.song) { b.parts_revision = b.revision + 1 }
+    old
+}
+
+// Only the mixer constructs sparse snapshots. Verify the invariant before
+// transferring any note lists. Undo and redo retain the same representation.
+priv fn commit_controls(mut b: Book, move next: Score, label: str, group: str, catalog: [Instrument])
+    needs { Mac } fails { Problem } {
+    if next.tracks.len() != b.song.tracks.len() || next.meter != b.song.meter || next.chords != b.song.chords {
+        fail .Notice("The arrangement changed during a mix edit.")
+    }
+    for i in 0..next.tracks.len() {
+        let t = next.tracks[i]
+        let old = b.song.tracks[i]
+        if t.id != old.id || t.sound != old.sound || t.color != old.color || t.take != old.take || !t.notes.is_empty() {
+            fail .Notice("The track changed during a mix edit.")
+        }
+    }
+    if next == controls_only(mut b.song) { return }
+    record_change(mut b, move next, label, group, catalog, true)?
+}
+
+priv fn commit_change(mut b: Book, move next: Score, label: str, group: str, catalog: [Instrument])
+    needs { Mac } fails { Problem } {
+    if next == b.song { return }
+    identify(mut next)
+    record_change(mut b, move next, label, group, catalog, false)?
+}
+
+priv fn record_change(mut b: Book, move next: Score, label: str, group: str, catalog: [Instrument], controls: bool)
+    needs { Mac } fails { Problem } {
+    if !can_change(b, next) { fail .Notice("Finish recording before changing tempo, meter or loop length.") }
+    validate(next, catalog)?
+    let now = Mac.now()
+    let n = b.before.len()
+    let grouped = !group.is_empty() && n > 0 && b.before[n - 1].group == group &&
+        b.before[n - 1].controls == controls && now - b.before[n - 1].time <= 3.5
+    let previous = replace_state(mut b, move next, controls)
+    if !grouped {
+        b.before.push(Snapshot { song: move previous, controls, focus: b.selected.clone(), label: label.clone(), group: group.clone(), time: now })
+    }
+    let prune = !b.after.is_empty() || b.before.len() > 160
+    if b.before.len() > 160 { b.before.drop_front(1) }
+    b.after.clear()
+    restore_focus(mut b)
+    if prune { collect_media(b) }
+}
+
+priv fn history_step(mut b: Book, forward: bool) -> str fails { Problem } {
+    let count = if forward { b.after.len() } else { b.before.len() }
+    if count == 0 { return "" }
+    let allowed = if forward { can_change(b, b.after[count - 1].song) } else { can_change(b, b.before[count - 1].song) }
+    if !allowed { fail .Notice("Finish recording before undoing a timing change.") }
+    let state = if forward { try b.after.pop() } else { try b.before.pop() }
+    let .Ok(snap) = state else { return "" }
+    let previous = replace_state(mut b, snap.song, snap.controls)
+    let old = Snapshot { song: move previous, controls: snap.controls, focus: b.selected.clone(), label: snap.label.clone() }
+    if forward { b.before.push(move old) } else { b.after.push(move old) }
+    select_track(mut b, snap.focus)
+    restore_focus(mut b)
+    if forward { "Redid ${snap.label}" } else { "Undid ${snap.label}" }
+}

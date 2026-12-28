@@ -1,0 +1,105 @@
+namespace orbita
+
+test "microphone delegate accepts native 48 kHz mono timestamps and rejects stereo without hardware" {
+    provide { std.Unsafe } { provide { Mac, Input, Media, SoundFile } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let inbox = array()
+        let receiver = input_receiver(inbox, 234)
+        let s = sel(c"captureOutput:didOutputSampleBuffer:fromConnection:")
+        let pcm = [-0.5f32, 0.125, -0.75, 1.0, 0.0, -0.875]
+        let settings = input_settings()
+        assert settings.one(c"objectForKey:", Input.rate().read()).as_int() == 48000
+        assert settings.one(c"objectForKey:", Input.channels().read()).as_int() == 1
+        let format = pcm_description(1)?
+        defer Media.free(format)
+        let sample = media_block(format, pcm, 1, 12000)?
+        defer Media.free(sample)
+        let host = Input.host_clock()
+        let stamp = Input.convert(Input.time(sample), host, host)
+        assert Input.seconds(stamp) == 0.25
+        Mac.put3(imp(receiver, s), receiver, s, Obj {}, sample, Obj {})
+        let first = dequeue(inbox)
+        assert first.kind() == "microphone" && first.token() == 234 && first.item("error").nil()
+        assert samples_of(first.item("pcm")) == pcm
+        let stereo = pcm_description(2)?
+        defer Media.free(stereo)
+        let other = media_block(stereo, pcm, 2, 0)?
+        defer Media.free(other)
+        Mac.put3(imp(receiver, s), receiver, s, Obj {}, other, Obj {})
+        let second = dequeue(inbox)
+        assert second.item("pcm").nil() && second.item("error").text().contains("48 kHz")
+    } }
+}
+
+// The same synthetic source is played twice into the native capture delegate.
+// Transcripts are scripted independently. Hold the text completion until both
+// recordings have finished, then inspect the context sent after each edit.
+test "hands-free microphone packets queue two commands while an edit is still in flight" {
+    provide { std.Unsafe } { provide { StudioServices, Media, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let local = offline_session()
+        let st = new_studio(test_resources(),local,true)?
+        defer release_studio(mut st)
+        let original = st.book.song.clone()
+        simulated_edits(local,["bpm 122"])
+        send_prompt(mut st,"Set the tempo to 122 BPM.")?
+        let pending = dequeue(st.inbox)
+        assert pending.kind() == "reply" && composing(st.ai)
+        let requests = local.attached(c"requests")
+        let format = pcm_description(1)?
+        defer Media.free(format)
+        let capture = array()
+        let receiver = input_receiver(capture,42)
+        let call = sel(c"captureOutput:didOutputSampleBuffer:fromConnection:")
+        let pcm = Vec.filled(12000,0.0f32)
+        pcm.append_move(mono_input(file_url(".build/ai-command.aiff"))?)
+        pcm.append_move(Vec.filled(48000,0.0f32))
+        st.ai.hands_free = true
+        st.mic = RecordingState {
+            token: 42, mode: "command", credential: "offline",
+            detector: new_detector(test_resources().child("Models"))?
+        }
+        let stamp = 0i64
+        for line in ["Change the electric piano into an organ.","Set the tempo to 132 BPM."] {
+            simulated_speech(local,line)
+            let i = 0u64
+            while i < pcm.len() {
+                let frame = Mac.pool()
+                defer Mac.pop(frame)
+                let end = std.num.min(pcm.len(),i+960)
+                let block = media_block(format,pcm[i..end],1,stamp)?
+                defer Media.free(block)
+                Mac.put3(imp(receiver,call),receiver,call,Obj {},block,Obj {})
+                let received = dequeue(capture)
+                assert received.kind() == "microphone"
+                session_event(mut st,received)?
+                stamp += (end-i).to_i64()
+                i = end
+            }
+            deliver_voice(mut st.ai)?
+            speech_tick(mut st,Mac.now())?
+            assert st.book.song == original && requests.count() == 1
+        }
+        assert st.ai.voices.len() == 2 && st.ai.voices[1].ready && st.mic.received
+        session_event(mut st,pending)?
+        assert st.book.song.bpm == 122.0
+        simulated_edits(local,["track keys organ"])
+        speech_tick(mut st,Mac.now())?
+        assert composing(st.ai) && requests.count() == 2
+        let first = posted_context(std.text.from_utf8_slice(requests.at(1).get(c"HTTPBody").bytes()) ?? "")?
+        assert first.starts_with("bpm 122 ") && first.contains("Change the electric piano")
+        session_event(mut st,dequeue(st.inbox))?
+        simulated_edits(local,["bpm 132"])
+        speech_tick(mut st,Mac.now())?
+        assert composing(st.ai) && requests.count() == 3
+        let second = posted_context(std.text.from_utf8_slice(requests.at(2).get(c"HTTPBody").bytes()) ?? "")?
+        assert second.contains("track keys organ ") && second.contains("Set the tempo to 132 BPM.")
+        session_event(mut st,dequeue(st.inbox))?
+        assert st.book.song.bpm == 132.0 && st.book.song.tracks[0].notes == original.tracks[0].notes
+        assert st.ai.voices.is_empty() && st.ai.hands_free && listening(st)
+        cancel_requests(mut st)
+        assert !st.ai.hands_free && !listening(st) && !composing(st.ai)
+    } }
+}

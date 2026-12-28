@@ -1,0 +1,82 @@
+namespace orbita
+
+// The stage, the offline bounce and MIDI all consume this performance. Nothing
+// here runs on Core Audio's realtime callback, which reads an immutable plan.
+@repr(C) @derive(Copy)
+pub struct Timing {
+    pub span: f64
+    pub swing: f64
+    pub humanize: f64
+    pub grid: f64
+    pub frames: u32
+    pub identity: u32
+    pub kit: bool
+}
+
+@repr(C) @derive(Copy)
+pub struct Key {
+    pub at: f64
+    pub length: f64
+    pub pitch: i32
+    pub velocity: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub frame: u32
+    pub length: u32
+    pub seed: u32
+    pub velocity: f32
+    pub index: u32
+}
+
+@overflow(wrap)
+priv fn strip_identity(id: [u8]) -> u32 {
+    let n = 2166136261u32
+    for byte in id { n = (n ^ byte.to_u32()) * 16777619 }
+    n
+}
+
+@overflow(wrap)
+priv fn variation(strip: u32, index: u32) -> u32 {
+    let seed = strip + index * 0x9E3779B9
+    seed ^= seed >> 16
+    seed *= 0x7feb352d
+    seed ^ (seed >> 15)
+}
+
+priv fn perform(clock: Timing, note: Key, index: u32) -> Event {
+    let seed = variation(clock.identity, index)
+    let noise = (seed & 65535).to_f64() / 32767.5 - 1.0
+    let division = note.at / clock.grid
+    let tick = division.round()
+    let late = (division - tick).abs() < 0.0001 && tick.to_i64() % 2 == 1
+    let offset = if late { clock.grid * clock.swing / 3.0 } else { 0.0 }
+    let loose = if clock.kit && note.pitch == 36 { 0.0016 } else { 0.014 }
+    let behind = if clock.kit && note.pitch == 38 { 0.009 } else { 0.0 }
+    let shift = clock.humanize * (loose * noise + behind)
+    let at = ((note.at + offset) * clock.span + shift * RATE).round()
+    let velocity = (note.velocity.to_f64() / 127.0 * (1.0 + clock.humanize * 0.085 * noise)).clamp(0.005, 1.0)
+    Event {
+        frame: at.clamp(0.0, (clock.frames - 1).to_f64()).to_u32()
+        length: (clock.span * note.length).round().max(1.0).to_u32()
+        seed, velocity: velocity.to_f32(), index
+    }
+}
+
+priv fn order_performance(clock: Timing, notes: [Key], mut events: [Event]) -> bool {
+    if events.len() != notes.len() || clock.frames == 0 || clock.grid <= 0.0 { return false }
+    for i in 0..notes.len() {
+        events[i] = perform(clock, notes[i], i.to_u32())
+    }
+    // Preserve original order for unison notes, including their gesture IDs.
+    std.slice.sort_by(mut events) { a, b =>
+        if a.frame != b.frame { a.frame.cmp(b.frame) }
+        else {
+            let lhs = notes[a.index.to_u64()].pitch
+            let rhs = notes[b.index.to_u64()].pitch
+            if lhs != rhs { lhs.cmp(rhs) } else { a.index.cmp(b.index) }
+        }
+    }
+    true
+}

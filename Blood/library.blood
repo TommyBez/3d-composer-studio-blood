@@ -1,0 +1,62 @@
+namespace orbita
+
+// The bundled starting points use a compact, flat note representation.
+// Expand them once, with the same channel defaults as a new composition.
+@derive(std.Json)
+priv struct Layer {
+    id: str
+    instrument: str
+    level: f64
+    pan: f64
+    reverb: f64
+    delay: f64
+    tone: f64
+    rotary: Option<f64> = .None
+    phaser: Option<f64> = .None
+    notes: Vec<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct Arrangement {
+    name: str
+    group: str
+    bpm: f64
+    chords: Vec<str>
+    swing: f64
+    grid: i64
+    tracks: Vec<Layer>
+}
+
+@derive(std.Json)
+priv struct Starter { group: str, song: Score }
+
+priv fn expand_song(raw: Arrangement, catalog: [Instrument]) -> Starter fails { ScoreError } {
+    if raw.tracks.is_empty() || raw.tracks.len() > TRACK_LIMIT || raw.chords.is_empty() ||
+        raw.chords.len() > BAR_LIMIT { fail .Invalid }
+    let song = Score {
+        title: raw.name.clone(), bpm: raw.bpm, chords: raw.chords.clone()
+        swing: raw.swing, swing_grid: raw.grid
+    }
+    let span = beats(song)
+    for layer in raw.tracks {
+        let patch = instrument(catalog, layer.instrument)?
+        let t = channel(layer.id, patch, song.tracks.len().to_i64())
+        t.level = layer.level
+        t.pan = 0.5 + layer.pan * 0.5
+        t.reverb = layer.reverb
+        t.delay = layer.delay
+        t.tone = layer.tone
+        t.rotary = layer.rotary ?? t.rotary
+        t.phaser = layer.phaser ?? t.phaser
+        if layer.notes.len() > PART_LIMIT { fail .TooLong }
+        for row in layer.notes {
+            if row.len() != 4 || !(row[1] >= 0.0 && row[1] <= 127.0) { fail .Invalid }
+            let pitch = row[1].to_i64()
+            let velocity = row[3].clamp(1.0, 127.0).to_i64()
+            if !valid_note(row[0], row[2], pitch, velocity, span) { fail .Invalid }
+            t.notes.push(placed(row[0], pitch, row[2], velocity))
+        }
+        song.tracks.push(move t)
+    }
+    Starter { group: raw.group.clone(), song: move song }
+}

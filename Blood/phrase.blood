@@ -1,0 +1,202 @@
+namespace orbita
+
+// SwiftF0 supplies one observation every 16 ms. Blood measures its RMS level
+// in the same window. Note boundaries, pitch and dynamics are inferred here.
+@repr(C) @derive(Copy)
+pub struct Evidence {
+    pub pitch: f64, pub confidence: f64, pub energy: f64, pub db: f64
+}
+
+@derive(std.Json)
+priv struct Tone {
+    start: f64, end: f64, midi: f64, level: f64
+    expression: Option<Vec<Point>> = .None
+}
+
+priv const MIN_VOICED: u64 = 4
+
+priv fn inflection(samples: [Evidence], i: u64, center: f64) -> f64 {
+    let amount = samples[i].pitch - center
+    if amount.abs() > 2.0 { 0.0 } else { amount }
+}
+
+priv fn syllable(samples: [Evidence], offset: u64, peak: f64) -> Tone {
+    let pitches = [s.pitch for s in samples]
+    std.slice.sort_f64(mut pitches)
+    let n = pitches.len()
+    let center = (pitches[(n - 1) / 2] + pitches[n / 2]) * 0.5
+    let level = 0.000001f64
+    for s in samples { level = level.max(s.energy) }
+    let count = std.num.min(n, 64u64)
+    let curve: Vec<Point> = []
+    for k in 0..count {
+        let i = (n - 1) * k / (count - 1)
+        let a = if i == 0 { 0u64 } else { i - 1 }
+        let b = std.num.min(n - 1, i + 1)
+        let bend = 0.2 * inflection(samples, a, center) + 0.6 * inflection(samples, i, center)
+            + 0.2 * inflection(samples, b, center)
+        let pressure = 50.0 + 63.0 * (samples[i].energy / level).sqrt()
+        curve.push(Point { cents: (100.0 * bend).round().clamp(-180.0, 180.0).to_i16(), pressure: pressure.round().to_i16() })
+    }
+    Tone { start: offset.to_f64() * 0.016, end: (offset + n).to_f64() * 0.016 - 0.006,
+        midi: center, level: (level / peak).min(1.0), expression: .Some(move curve) }
+}
+
+// Compare extending the current note with rearticulating it. A brief slide
+// belongs to a bend. A new attack or a sustained change of pitch makes a cut.
+// The discrete lattice is used for segmentation only, never for tuning.
+priv fn split_phrase(frames: [Evidence], offset: u64, n: u64, peak: f64) -> Vec<Tone> {
+    if n < MIN_VOICED { return [] }
+    let low = 127.0f64
+    let high = 0.0f64
+    for i in offset..offset + n {
+        low = low.min(frames[i].pitch)
+        high = high.max(frames[i].pitch)
+    }
+    let first = (low * 3.0).floor().to_u64()
+    let states = (high * 3.0).ceil().to_u64() - first + 1
+    let candidates = [(first + j).to_f64() / 3.0 for j in 0..states]
+    let cost = Vec.filled(states, 0.0f64)
+    let recent = Vec.filled(states, 0.0f64)
+    let rows = Vec.filled(states * MIN_VOICED, 0.0f64)
+    let position = Vec.filled(states, 0u64)
+    let best = Vec.filled(n + 1, 0.0f64)
+    let cuts = Vec.filled(n + 1, 0u64)
+    for t in 0..n {
+        let row = t % MIN_VOICED * states
+        let begin = std.num.max(t + 1, MIN_VOICED) - MIN_VOICED
+        let restart = std.f64.INFINITY
+        if begin >= MIN_VOICED {
+            let b = offset + begin
+            let dip = frames[b - 4].db.min(frames[b - 3].db).min(frames[b - 2].db)
+            let after = (frames[b].db + frames[b + 1].db + frames[b + 2].db) / 3.0
+            let rise = (after - dip - 3.0).clamp(0.0, 12.0) / 12.0
+            let fee = 4.8 - 3.0 * rise
+            if b >= 6 && after.min(frames[b - 6].db.max(frames[b - 5].db)) - dip > 22.0 { fee = -0.02 }
+            restart = best[begin] + fee
+        }
+        let value = std.f64.INFINITY
+        for j in 0..states {
+            let d = frames[offset + t].pitch - candidates[j]
+            let loss = (d * d).min(1.5)
+            recent[j] += loss - rows[row + j]
+            rows[row + j] = loss
+            cost[j] += loss
+            if restart + recent[j] < cost[j] {
+                cost[j] = restart + recent[j]
+                position[j] = begin
+            }
+            if cost[j] < value {
+                value = cost[j]
+                cuts[t + 1] = position[j]
+            }
+        }
+        best[t + 1] = value
+    }
+    let segments: Vec<Tone> = []
+    let end = n
+    while end > 0 {
+        let start = cuts[end]
+        segments.push(syllable(frames[offset + start..offset + end], offset + start, peak))
+        end = start
+    }
+    segments.reverse()
+    segments
+}
+
+priv fn phrasing(frames: [Evidence], peak: f64) -> Vec<Tone> {
+    let result: Vec<Tone> = []
+    let cursor = 0u64
+    while cursor < frames.len() {
+        let first = cursor
+        while cursor < frames.len() && frames[cursor].confidence >= 0.7 { cursor += 1 }
+        if cursor - first >= MIN_VOICED {
+            result.append_move(split_phrase(frames, first, cursor - first, peak))
+        }
+        cursor += 1
+    }
+    result
+}
+
+// Isolated attacks, including unpitched consonants, drive the rhythm mode.
+@repr(C) @derive(Copy)
+pub struct Accent { pub start: f64, pub end: f64, pub level: f64 }
+
+@repr(C) @derive(Copy)
+pub struct Envelope { pub peak: f64, pub count: u64 }
+
+priv fn mean(values: [f64]) -> f64 {
+    let sum = 0.0f64
+    for v in values { sum += v }
+    sum / values.len().to_f64()
+}
+
+priv fn attacks(energy: [f64], highs: [f64], peak: f64) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    let next = 0u64
+    if energy.len() > 8 {
+        for i in 1u64..energy.len() - 6 {
+            if i < next { continue }
+            let previous = std.num.max(i, 8u64) - 8
+            let before = mean(energy[previous..i])
+            let band = mean(highs[previous..i])
+            let after = mean(energy[i..i + 7])
+            let h = mean(highs[i..i + 7])
+            if after > peak * 0.095 && (after > 2.4 * before + peak * 0.035 || h > 5.5 * band + peak * 0.032) {
+                let pos = i
+                for j in i..i + 7 {
+                    if energy[j] >= (peak * 0.036).max(after * 0.31) {
+                        pos = j
+                        break
+                    }
+                }
+                positions.push(pos)
+                next = pos + 18
+            }
+        }
+    }
+    if positions.is_empty() {
+        for i in 0..energy.len() {
+            if energy[i] > peak * 0.1 {
+                positions.push(i)
+                break
+            }
+        }
+    }
+    positions
+}
+
+priv fn vocal_envelope(pcm: [f32], mut accents: [Accent]) -> Envelope {
+    let n = pcm.len() / 240 + 1
+    let peak = 0.0f64
+    let prev = 0.0f32
+    let energy = Vec.filled(n, 0.0f64)
+    let highs = Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        let power = 0.0f64
+        let flux = 0.0f64
+        for j in i * 240..std.num.min((i + 1) * 240, pcm.len()) {
+            let v = pcm[j]
+            power += (v * v).to_f64()
+            let diff = v - prev
+            flux += (diff * diff).to_f64()
+            prev = v
+        }
+        energy[i] = (power / 240.0).sqrt()
+        highs[i] = (flux / 240.0).sqrt()
+        peak = peak.max(energy[i])
+    }
+    if peak <= 0.001 || accents.is_empty() { return Envelope { peak, count: 0 } }
+    let positions = attacks(energy, highs, peak)
+    let count = std.num.min(positions.len(), accents.len())
+    for i in 0..count {
+        let pos = positions[i]
+        let last = if i + 1 < positions.len() { positions[i + 1] } else { n }
+        let end = std.num.min(last, pos + 10)
+        while end < last && energy[end] > 0.07 * peak { end += 1 }
+        let power = 0.0f64
+        for j in pos..end { power = power.max(energy[j]) }
+        accents[i] = Accent { start: pos.to_f64() * 0.005, end: end.to_f64() * 0.005, level: power / peak }
+    }
+    Envelope { peak, count }
+}

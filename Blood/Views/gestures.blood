@@ -1,0 +1,180 @@
+namespace orbita
+
+@derive(Copy)
+priv struct Click {
+    point: XY
+    option: bool = false
+    shift: bool = false
+    ctrl: bool = false
+    right: bool = false
+    twice: bool = false
+}
+
+priv fn start_drag(move target: Target, click: Click) -> Drag {
+    Drag { target: move target, start: click.point, point: click.point, shift: click.shift, alt: click.option }
+}
+
+priv fn preview_note(mut st: Studio, pitch: i64, v: i64, length: f64) needs { Mac, audio.Words, std.Unsafe } {
+    let .Some(idx) = selected_index(st.book) else { return }
+    let track = st.book.song.tracks[idx]
+    let patch = st.library.catalog.items[patch_number(st.library.catalog.items,track.sound)]
+    audition(mut st.equipment.keys,st.equipment.player,patch,pitch,v,length,track.samples)
+}
+
+priv fn arrow_key(mut st: Studio, code: u64, shift: bool, option: bool) needs { StudioServices, std.Unsafe } fails { Problem } {
+    let x = if code == 123 { -1i32 } else if code == 124 { 1i32 } else { 0i32 }
+    let y = if code == 125 { -1i32 } else if code == 126 { 1i32 } else { 0i32 }
+    if st.book.workspace.editor && st.book.workspace.tab == "piano" && !st.book.selection.is_empty() {
+        let group = "nudge ${st.book.selected}"
+        transform_notes(mut st.book,"move notes",x,if shift { y*12 } else { y },option,group,st.library.catalog.items)?
+        if y != 0 {
+            let keys = chosen_notes(st.book)
+            if !keys.is_empty() { preview_note(mut st,keys[0].pitch,keys[0].velocity,0.19) }
+        }
+        return
+    }
+    if x != 0 {
+        let pos = st.book.position+x.to_f64()*bar_span(st.book.song.meter)
+        locate(mut st,pos)
+    } else if selected_index(st.book) is .Some(i) {
+        let j = std.num.clamp(i.to_i64()-y.to_i64(),0,st.book.song.tracks.len().to_i64()-1)
+        let id = st.book.song.tracks[j.to_u64()].id.clone()
+        select_track(mut st.book,id)
+    }
+}
+
+priv fn begin_grid(mut st: Studio, g: PianoGrid, click: Click) -> Drag
+    needs { StudioServices, std.Unsafe } fails { Problem } {
+    let p = click.point
+    let time = grid_position(g,p)
+    if g.ruler.contains(p) {
+        if click.twice || click.option || click.right {
+            let bar = std.num.min(st.book.song.chords.len()-1,(time/bar_span(st.book.song.meter)).to_u64())
+            return start_drag(Target { action: "harmony", index: bar, id: "bar" },click)
+        }
+        locate(mut st,time)
+        return start_drag(Target { action: "seek" },click)
+    }
+    let row = ((p.y-g.top)/g.height).floor().to_i64()
+    if row < 0 { return Drag {} }
+    let i = row.to_u64()
+    if !g.piano {
+        if i >= st.book.song.tracks.len() { return Drag {} }
+        let id = st.book.song.tracks[i].id.clone()
+        select_track(mut st.book,id)
+        if click.right { st.book.workspace.inspector = true }
+        else if click.twice { open_editor(mut st.book,id) }
+        else if p.x >= g.music.x {
+            locate(mut st,time)
+            return start_drag(Target { action: "seek" },click)
+        }
+        return Drag {}
+    }
+    let .Some(idx) = selected_index(st.book) else { return Drag {} }
+    if i >= g.rows.len() { return Drag {} }
+    let pitch = g.rows[i].to_i64()
+    if p.x < g.music.x {
+        if !click.right { preview_note(mut st,pitch,88,0.3) }
+        return Drag {}
+    }
+    let track = st.book.song.tracks[idx]
+    let id = track.id.clone()
+    let pen = st.book.workspace.pen
+    let selected = if click.shift { st.book.selection.clone() } else { Set.new<str>() }
+    if note_at(g,track,p) is .Some(j) {
+        let n = track.notes[j].clone()
+        let box = note_box(g,n)
+        let edge = box.right()-p.x
+        if click.right || click.twice || (pen && !click.option && !click.shift && edge > 5.0) {
+            if click.right { st.book.selection.clear() }
+            delete_notes(mut st.book,n.id,st.library.catalog.items)?
+            return Drag {}
+        }
+        if click.shift && st.book.selection.contains(n.id) {
+            let _ = st.book.selection.remove(n.id)
+            return Drag {}
+        }
+        if !st.book.selection.contains(n.id) {
+            let _ = selected.insert(n.id.clone())
+            st.book.selection = move selected
+        }
+        let d = start_drag(Target { action: "notes", id: id.clone() },click)
+        d.original = chosen_notes(st.book)
+        for k in 0..d.original.len() {
+            if d.original[k].id == n.id { d.target.index = k }
+            if click.option { d.original[k].id = uuid() }
+        }
+        d.pitch = n.pitch.to_i32()
+        d.pitches = g.rows.clone()
+        d.resize = edge < (box.w*0.33).min(7.0) && !click.option
+        d.stamp = uuid()
+        preview_note(mut st,n.pitch,n.velocity,0.2)
+        return d
+    }
+    if click.right { return Drag {} }
+    if click.twice || pen {
+        let grid = note_grid(st.book)
+        let at = if grid > 0.0 { (time/grid).floor()*grid } else { time }
+        let length = st.book.workspace.length.min(beats(st.book.song)-at)
+        if length > 0.0 {
+            let note = placed(at,pitch,length,90)
+            place_notes(mut st.book,id,[move note],"insert note","",st.library.catalog.items)?
+            preview_note(mut st,pitch,90,0.24)
+        }
+        return Drag {}
+    }
+    st.book.selection = selected.clone()
+    let d = start_drag(Target { action: "marquee", id: id.clone() },click)
+    d.initial = move selected
+    d
+}
+
+priv fn scroll_grid(mut ui: Interface, x: f64, y: f64) {
+    show_indicators(mut ui,TILE_LOWER)
+    ui.scroll.horizontal = (ui.scroll.horizontal+x).clamp(0.0,ui.grid.dx)
+    if ui.grid.piano { ui.scroll.piano = (ui.scroll.piano+y).clamp(0.0,ui.grid.dy) }
+    else { ui.scroll.arrangement = (ui.scroll.arrangement+y).clamp(0.0,ui.grid.dy) }
+}
+
+priv fn move_grid(mut ui: Interface, mut st: Studio, click: Click) needs { StudioServices, std.Unsafe } fails { Problem } {
+    let p = click.point
+    let action = ui.drag.target.action.clone()
+    if action == "seek" { locate(mut st,grid_position(ui.grid,p)); return }
+    if ui.drag.target.id != st.book.selected { ui.drag = Drag {}; return }
+    let .Some(index) = selected_index(st.book) else { return }
+    ui.drag.point = p
+    if action == "marquee" {
+        let selected = ui.drag.initial.clone()
+        let band = selection_box(ui.drag)
+        for n in st.book.song.tracks[index].notes {
+            if note_box(ui.grid,n).overlap(band).valid() { let _ = selected.insert(n.id.clone()) }
+        }
+        st.book.selection = move selected
+    } else if action == "notes" && !ui.drag.original.is_empty() {
+        let delta = (p.x-ui.drag.start.x)/ui.grid.unit
+        let rows = ((ui.drag.start.y-p.y)/ui.grid.height).round().to_i32()
+        let snap = if click.ctrl { 0.0 } else { note_grid(st.book) }
+        drag_notes(mut st.book,ui.drag.original,ui.drag.pitches,delta,rows,ui.drag.resize,snap,ui.drag.stamp,st.library.catalog.items)?
+        if !ui.drag.resize {
+            let id = ui.drag.original[ui.drag.target.index].id
+            let pitch = ui.drag.pitch
+            for n in st.book.song.tracks[index].notes { if n.id == id { pitch = n.pitch.to_i32(); break } }
+            if pitch != ui.drag.pitch {
+                ui.drag.pitch = pitch
+                preview_note(mut st,pitch.to_i64(),88,0.15)
+            }
+        }
+    }
+    let v = ui.grid.music
+    let dx = p.x-p.x.clamp(v.x,v.right())
+    let dy = p.y-p.y.clamp(v.y,v.bottom())
+    if dx != 0.0 || dy != 0.0 {
+        let before = xy(ui.scroll.horizontal,ui.scroll.piano)
+        scroll_grid(mut ui,dx.clamp(-28.0,28.0),dy.clamp(-28.0,28.0))
+        // At either limit the viewport may only move part of a step.
+        // Keep the grab point fixed in the score, even outside the grid.
+        ui.drag.start.x -= ui.scroll.horizontal-before.x
+        ui.drag.start.y -= ui.scroll.piano-before.y
+    }
+    invalidate(mut ui,TILE_LOWER)
+}

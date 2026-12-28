@@ -1,0 +1,102 @@
+namespace audio
+
+// Sympathetic vibration of 60 strings and 24 stretched upper modes.
+// Four complex poles per vector share the force transmitted by the bridge.
+@derive(Copy)
+priv struct StringPoles {
+    x: simd<f32, 4>, y: simd<f32, 4>
+    c: simd<f32, 4>, s: simd<f32, 4>
+    excitation: simd<f32, 4>, pan: simd<f32, 4>
+}
+
+@overflow(wrap)
+priv fn string_seed(index: u64) -> u32 { (index.to_u32() + 21) * 3767529413 | 1 }
+
+priv fn StringPoles.new(first: u64, rate: f32) -> StringPoles needs { Math } {
+    let c = [0.0f32; 4]
+    let s = c
+    let pan = c
+    let excitation = c
+    for i in 0..4u64 {
+        let index = first + i
+        let key = Noise { state: string_seed(index) }
+        let (mode, midi, stretch, level): (f32, u64, f32, f32) = if index < 60 {
+            (1.0, index + 36, 1.0, 1.0)
+        } else {
+            (3.0, index - 60 + 32, 1.0012, 0.39)
+        }
+        let f0 = 440.0 * Math.exp2((midi.to_f32() - 69.0) / 12.0)
+        let hz = mode * f0 * stretch * cents(2.1 * key.next())
+        let decay = (0.344 + 0.086 * key.next()) / (1.0 + hz / 1560.0)
+        let r = pole(decay, rate)
+        let phi = TAU * hz / rate
+        let (sin, cos) = sin_cos(phi)
+        c[i] = cos * r
+        s[i] = sin * r
+        excitation[i] = 2.0 * (1.0 - r) * level
+        pan[i] = 0.39 * key.next() + ((midi.to_f32() - 65.0) * 0.012).clamp(-0.33, 0.33)
+    }
+    StringPoles { x: splat(0.0), y: splat(0.0), c: quad(c), s: quad(s), pan: quad(pan), excitation: quad(excitation) }
+}
+
+@derive(Copy)
+pub struct Sympathetic {
+    modes: [StringPoles; 21]
+    amount: f32 = 0.0, target: f32 = 0.0, change: f32
+}
+
+pub fn Sympathetic.new(rate: f32) -> Sympathetic needs { Math } {
+    let modes = [StringPoles.new(0, rate); 21]
+    for i in 1u64..21u64 { modes[i] = StringPoles.new(4 * i, rate) }
+    Sympathetic { modes, change: 1.0 - pole(0.022, rate) }
+}
+pub fn Sympathetic.reset(mut strings: Sympathetic) {
+    for mode in mut strings.modes {
+        mode.x = splat(0.0)
+        mode.y = splat(0.0)
+    }
+    strings.amount = 0.0
+    strings.target = 0.0
+}
+
+@inline
+priv fn StringPoles.tick(mut m: StringPoles, force: simd<f32, 4>, mut mono: simd<f32, 4>, mut width: simd<f32, 4>) {
+    let x = m.c * m.x - m.s * m.y + m.excitation * force
+    m.y = m.s * m.x + m.c * m.y
+    m.x = x
+    mono = mono + x
+    width = width + m.pan * x
+}
+
+pub fn Sympathetic.render(mut strings: Sympathetic, mut left: [f32], mut right: [f32]) {
+    let start = 0u64
+    while start < left.len() {
+        let count = std.num.min(64u64, left.len() - start)
+        let force = [splat(0.0); 64]
+        let mono = force
+        let width = force
+        for i in 0..count { force[i] = splat((left[start+i] + right[start+i]) * 0.5) }
+        // Three independent modes at a time to cover the multiply latency.
+        for group in 0..7u64 {
+            let at = 3 * group
+            let a = strings.modes[at]
+            let b = strings.modes[at+1]
+            let c = strings.modes[at+2]
+            for i in 0..count {
+                a.tick(force[i], mut mono[i], mut width[i])
+                b.tick(force[i], mut mono[i], mut width[i])
+                c.tick(force[i], mut mono[i], mut width[i])
+            }
+            strings.modes[at] = a
+            strings.modes[at+1] = b
+            strings.modes[at+2] = c
+        }
+        for i in 0..count {
+            strings.amount += strings.change * (strings.target - strings.amount)
+            let (mid, side) = sums(mono[i], width[i])
+            left[start+i] += strings.amount * (mid - side)
+            right[start+i] += strings.amount * (mid + side)
+        }
+        start += count
+    }
+}

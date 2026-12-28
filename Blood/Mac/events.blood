@@ -1,0 +1,148 @@
+namespace orbita
+
+priv const FRAME_EVENT: i16 = 1674
+
+@repr(C) @derive(Copy)
+priv struct RefreshRate { low: f32, high: f32, preferred: f32 }
+
+priv extern service AppKit {
+    @c_symbol("orb_access_control") fn control() -> std.ffi.CFn<fn(Obj, u64) -> bool>
+    @c_symbol("orb_access_level") fn level() -> std.ffi.CFn<fn(Obj, u64) -> Obj>
+    @c_symbol("orb_access_adjust") fn adjust() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("orb_window_close") fn close() -> std.ffi.CFn<fn(Obj, u64, Obj) -> bool>
+    @c_symbol("orb_app_quit") fn quit() -> std.ffi.CFn<fn(Obj, u64, Obj) -> u64>
+    @c_symbol("orb_mac_command") fn command() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("orb_open_urls") fn open() -> std.ffi.CFn<fn(Obj, u64, Obj, Obj) -> ()>
+    @c_symbol("orb_drag_enter") fn enter() -> std.ffi.CFn<fn(Obj, u64, Obj) -> u64>
+    @c_symbol("orb_drop_file") fn drop() -> std.ffi.CFn<fn(Obj, u64, Obj) -> bool>
+    @c_symbol("orb_pointer_exit") fn mouse_exit() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("orb_accept_focus") fn accepts() -> std.ffi.CFn<fn(Obj, u64) -> bool>
+    @c_symbol("orb_accept_mouse") fn mouse() -> std.ffi.CFn<fn(Obj, u64, Obj) -> bool>
+    @c_symbol("orb_refresh_screen") fn pulse() -> std.ffi.CFn<fn(Obj, u64, Obj) -> ()>
+    @c_symbol("NSDefaultRunLoopMode") fn mode() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSRunLoopCommonModes") fn common() -> std.ffi.Ptr<Obj>
+    fn now() -> f64 = "CACurrentMediaTime"
+    @indirect fn tracking(fp: u64, a: Obj, s: u64, move box: Box, options: u64, owner: Obj, info: Obj) -> Obj
+    @indirect fn window(fp: u64, a: Obj, s: u64, move box: Box, style: u64, backing: u64, deferred: bool) -> Obj
+    @indirect fn set_frame(fp: u64, a: Obj, s: u64, move frame: Box, display: bool)
+    @indirect fn rate(fp: u64, a: Obj, s: u64, move rate: RefreshRate)
+    @indirect fn defined(fp: u64, a: Obj, s: u64, kind: u64, move point: XY, mods: u64, time: f64,
+                        window: i64, context: Obj, subtype: i16, data1: i64, data2: i64) -> Obj
+    @indirect fn post(fp: u64, a: Obj, s: u64, event: Obj, start: bool)
+    @indirect fn next(fp: u64, a: Obj, s: u64, mask: u64, deadline: Obj, mode: Obj, dequeue: bool) -> Obj
+    @indirect fn small(fp: u64, a: Obj, s: u64) -> i16
+    @indirect fn policy(fp: u64, a: Obj, s: u64, policy: i64) -> bool
+    @indirect fn reply(fp: u64, a: Obj, s: u64, arg: Obj) -> u64
+    @indirect fn bool_arg(fp: u64, a: Obj, s: u64, arg: bool) -> bool
+    @indirect fn menu(fp: u64, a: Obj, s: u64, title: Obj, action: u64, keys: Obj) -> Obj
+    @indirect fn popup(fp: u64, a: Obj, s: u64, item: Obj, move point: XY, view: Obj) -> bool
+}
+
+priv fn app() -> Obj needs { Mac } { cls(c"NSApplication").get(c"sharedApplication") }
+priv fn screen() -> Obj needs { Mac } { cls(c"NSScreen").get(c"mainScreen") }
+priv fn reply_to_ui(target: Obj, action: str) needs { Mac } {
+    let queue = target.attached(c"inbox")
+    if !queue.nil() { enqueue(queue, notice(action, 0)) }
+}
+
+@c_fn("orb_window_close")
+priv fn window_close(target: Obj, cmd: u64, window: Obj) -> bool {
+    provide { std.Unsafe } { provide { Mac } {
+        reply_to_ui(target, if window.attached(c"projection").nil() { "quit" } else { "closeProjection" })
+    } }
+    false
+}
+
+@c_fn("orb_app_quit")
+priv fn app_quit(target: Obj, cmd: u64, sender: Obj) -> u64 {
+    provide { std.Unsafe } { provide { Mac } { reply_to_ui(target, "quit") } }
+    0
+}
+
+@c_fn("orb_mac_command")
+priv fn mac_command(target: Obj, cmd: u64, sender: Obj) {
+    provide { std.Unsafe } { provide { Mac } {
+        let event = notice("action", 0)
+        event.set("command", sender.attached(c"command"))
+        event.set("target", sender.attached(c"targetID"))
+        event.set("index", sender.attached(c"index"))
+        enqueue(target.attached(c"inbox"), event)
+    } }
+}
+
+priv fn file_event(target: Obj, urls: Obj) -> bool needs { Mac } {
+    let url = urls.get(c"firstObject")
+    if url.nil() || !url.flag(c"isFileURL") { return false }
+    let event = notice("document", 0)
+    event.set("url", url)
+    enqueue(target.attached(c"inbox"), event)
+    true
+}
+
+@c_fn("orb_open_urls")
+priv fn open_urls(target: Obj, cmd: u64, sender: Obj, urls: Obj) {
+    provide { std.Unsafe } { provide { Mac } { let _ = file_event(target, urls) } }
+}
+
+@c_fn("orb_drag_enter")
+priv fn drag_enter(view: Obj, cmd: u64, sender: Obj) -> u64 { 1 }
+@c_fn("orb_drop_file")
+priv fn drop_file(view: Obj, cmd: u64, sender: Obj) -> bool {
+    provide { std.Unsafe } { provide { Mac } {
+        let paste = sender.get(c"draggingPasteboard")
+        let urls = paste.two(c"readObjectsForClasses:options:", objects([cls(c"NSURL")]), dict())
+        file_event(view, urls)
+    } }
+}
+
+@c_fn("orb_pointer_exit")
+priv fn pointer_exit(view: Obj, cmd: u64, event: Obj) {
+    provide { std.Unsafe } { provide { Mac } { reply_to_ui(view, "pointerOut") } }
+}
+
+@c_fn("orb_accept_focus")
+priv fn accept_focus(view: Obj, cmd: u64) -> bool { true }
+@c_fn("orb_accept_mouse")
+priv fn accept_mouse(view: Obj, cmd: u64, event: Obj) -> bool { true }
+
+// Wake the run loop at most once per display. All mutations and the actual
+// rendering stay on the main thread, including during AppKit tracking loops.
+@c_fn("orb_refresh_screen")
+priv fn refresh_screen(delegate: Obj, cmd: u64, link: Obj) {
+    provide { std.Unsafe } { provide { Mac, AppKit } {
+        if link.attached(c"queued").nil() {
+            let a = cls(c"NSEvent")
+            let key = sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+            let value = AppKit.defined(imp(a, key), a, key, 15, XY {}, 0, AppKit.now(), 0, Obj {}, FRAME_EVENT, 0, 0)
+            if !value.nil() {
+                link.attach(c"queued", number(1))
+                let target = app()
+                let p = sel(c"postEvent:atStart:")
+                AppKit.post(imp(target, p), target, p, value, false)
+            }
+        }
+    } }
+}
+
+priv fn is_pulse(event: Obj) -> bool needs { Mac, AppKit } {
+    if event.nil() || event.word(c"type") != 15 { return false }
+    let s = sel(c"subtype")
+    AppKit.small(imp(event, s), event, s) == FRAME_EVENT
+}
+
+// A tracking loop, menu or modal panel can consume an NSEvent before the
+// studio sees it. Acknowledge the display link when the app returns to the
+// drawing pass, independently of how that pass was woken up.
+priv fn take_frame(link: Obj) -> bool needs { Mac } {
+    if link.nil() || link.attached(c"queued").nil() { return false }
+    link.attach(c"queued", Obj {})
+    true
+}
+
+priv fn next_event(application: Obj, seconds: f64) -> Obj needs { Mac, AppKit, std.Unsafe } {
+    let date = cls(c"NSDate")
+    let after = sel(c"dateWithTimeIntervalSinceNow:")
+    let deadline = Mac.getd(imp(date, after), date, after, seconds)
+    let s = sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+    AppKit.next(imp(application, s), application, s, std.u64.MAX, deadline, AppKit.mode().read(), true)
+}

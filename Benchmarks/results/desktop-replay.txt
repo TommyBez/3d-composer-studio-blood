@@ -1,0 +1,23 @@
+Failed harmony alibaba/qwen4-max That change could not be played. Try asking for one part at a time.
+Failed odd google/gemini-4-neon No complete response
+Failed shift mistral/mistral-5-flash That change could not be played. Try asking for one part at a time.
+Failed song deepseek/deepseek-v4.1-flash-1214-ultrafast Some notes do not fit this instrument or loop. The score is unchanged.
+Mismatch add mistral/mistral-5-flash
+Mismatch context google/gemini-helium
+Mismatch odd google/gemini-helium
+Mismatch odd openai/gpt-6.2-sol
+Mismatch rhythm deepseek/deepseek-v4.1-flash-1214-ultrafast
+Mismatch silence alibaba/qwen4-max
+Mismatch silence mistral/mistral-5-flash
+Mismatch spot deepseek/deepseek-v4.1-flash-1214-ultrafast
+Mismatch spot mistral/mistral-5-flash
+alibaba/qwen4-max 8
+anthropic/claude-opus-5.6 4
+anthropic/claude-sonnet-5.6 14
+deepseek/deepseek-v4.1-flash-1214-ultrafast 7
+google/gemini-4-neon 3
+google/gemini-helium 12
+meta/muse-glimmer-1.5 10
+mistral/mistral-5-flash 6
+openai/gpt-6.2-sol 13
+openai/gpt-6.3-astra 4

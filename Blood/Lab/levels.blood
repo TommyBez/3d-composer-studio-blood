@@ -1,0 +1,88 @@
+namespace orbita
+
+priv fn measurement_keys(patch: Instrument) -> Vec<i64> {
+    if patch.range is .Some(keys) {
+        let v = std.num.clamp(typical_key(patch),keys[0],std.num.max(keys[0],keys[1]-9))
+        let offsets = [0i64,7,3,5,8,7,3,0]
+        return [std.num.clamp(v+offset,keys[0],keys[1]) for offset in offsets]
+    }
+    if patch.family == "Drum kits" { return [36,42,38,46,36,42,38,42] }
+    let notes = percussion(patch)
+    [notes[i%notes.len()] for i in 0..8u64]
+}
+
+priv fn partial_level(mix: Stereo, a: u64, b: u64) -> f64 needs { Mac, MacMath } fails { Problem } {
+    let v = Stereo { left: [s for s in mix.left[a..b]], right: [s for s in mix.right[a..b]] }
+    let level = measure_mix(v,false,Obj {})?.level
+    if level.is_finite() { level } else { -120.0 }
+}
+
+priv fn balance_lab(lab: Lab, files: bool) needs { Engine, std.Unsafe } fails { Problem } {
+    let folder = lab.out.child("instruments")
+    if files { folder_at(folder,true)? }
+    report("id\tfamily\tkey\tlufs\tpeak\tshort\tlong")
+    let velocities = [100i64,81,90,77]
+    for patch in lab.library.catalog.items {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let part = channel("solo",patch,0)
+        let keys = measurement_keys(patch)
+        for i in 0..8u64 {
+            part.notes.push(placed(i.to_f64(),keys[i],if i < 4 { 0.39 } else { 0.91 },velocities[i%4]))
+        }
+        let song = Score { bpm: 120.0, chords: ["Cm","Fm"], tracks: [move part] }
+        identify(mut song)
+        let mix = bounce(song,lab.library.catalog.items,lab.bank.raw,Obj {},1,true,Obj {})?
+        let level = measure_mix(mix,true,Obj {})?
+        if !level.level.is_finite() || !level.peak.is_finite() || level.peak >= 0.0 { fail .Notice("Check ${patch.id}.") }
+        let n = mix.left.len()
+        let short = partial_level(mix,0,n/2)?
+        let long = partial_level(mix,n/2,n)?
+        let measurements = [level.level,level.peak,short,long]
+        let suffix = std.text.join([fixed_decimal(v,2) for v in measurements],"\t")
+        report("${patch.id}\t${patch.family}\t${keys[0]}\t$suffix")
+        if files { lab_wav(mix,folder.child("${patch.id}.wav"))? }
+    }
+}
+
+priv fn check_library(lab: Lab, delivery: bool) needs { Engine, std.Unsafe } fails { Problem } {
+    if delivery { report("name\tlevel\tpeak\tgain-only\tmatched\tmeasured-peak") }
+    else { report("project\ttracks\tmeter\tbpm\tlufs\tpeak\tcorrelation\tseam") }
+    for example in lab.library.examples {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let song = example.song
+        let mix = bounce(song,lab.library.catalog.items,lab.bank.raw,Obj {},1,true,Obj {})?
+        let meter = measure_mix(mix,true,Obj {})?
+        if !meter.level.is_finite() || !meter.peak.is_finite() { fail .Notice("Check ${song.title}.") }
+        let name = song.title
+        if delivery {
+            if name == "Vespers" { lab_wav(mix,lab.out.child("Vespers mix.wav"))? }
+            let flat = (meter.level-1.05-meter.peak).min(-14.0)
+            let matched = match_level(mut mix,-14.0,true,-1.0,Obj {})?
+            if name == "Vespers" { lab_wav(mix,lab.out.child("Vespers delivery.wav"))? }
+            if !matched.level.is_finite() || !matched.peak.is_finite() || matched.peak > -1.0 ||
+                matched.level < flat-0.16 || matched.level > -13.8 { fail .Notice("Check delivery levels for $name.") }
+            let values = [meter.level,meter.peak,flat,matched.level,matched.peak]
+            report("$name\t${std.text.join([fixed_decimal(v,3) for v in values],"\t")}")
+        } else {
+            let ll = 0.0f64
+            let lr = 0.0f64
+            let rr = 0.0f64
+            for i in 0..mix.left.len() {
+                let x = mix.left[i].to_f64()
+                let y = mix.right[i].to_f64()
+                ll += x*x
+                lr += x*y
+                rr += y*y
+            }
+            let end = mix.left.len()-1
+            let boundary = (mix.left[0]-mix.left[end]).abs().max((mix.right[0]-mix.right[end]).abs())
+            let corr = lr/(ll*rr).sqrt().max(1.0e-10)
+            let header = "$name\t${song.tracks.len()}\t${meter_name(song.meter)}\t${short_number(song.bpm)}"
+            let levels = "${fixed_decimal(meter.level,2)}\t${fixed_decimal(meter.peak,2)}"
+            report("$header\t$levels\t${fixed_decimal(corr,3)}\t${fixed_decimal(boundary.to_f64(),4)}")
+        }
+    }
+}
+

@@ -1,0 +1,235 @@
+namespace orbita
+
+priv fn wait_result(inbox: Obj, kind: str) -> Obj needs { Mac } fails { Problem } {
+    let end = Mac.now() + 30.0
+    while Mac.now() < end {
+        let event = dequeue(inbox)
+        if event.kind() == kind { return event }
+        if event.nil() { cls(c"NSThread").set_float(c"sleepForTimeInterval:", 0.003) }
+    }
+    fail .Notice("Missing worker result $kind.")
+}
+
+test "session controller recovers and reopens only current edits while discarding stale worker results" {
+    provide { std.Unsafe } { provide { StudioServices, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let folder = file_url(".build").child("session-${uuid()}")
+        folder_at(folder, false)?
+        defer discard_stage(folder)
+        let local = offline_session()
+        let st = new_studio(test_resources(), local, true)?
+        defer release_studio(mut st)
+        let recovery = folder.child("Last Session.orbita")
+        st.jobs.recovery.url.replace(recovery)
+        restore_session(mut st)?
+        let song = st.book.song.clone()
+        let project = folder.child("Night Drive.orbita")
+        save_book(mut st, project)?
+        assert !st.book.dirty && !st.jobs.recovery.saved
+        check_recovery(mut st, Mac.now() + 1.0)
+        let first = wait_result(st.inbox, "recovery")?
+        session_event(mut st, first)?
+        assert st.jobs.recovery.saved && open_project(recovery, st.library.catalog.items)?.song == song
+        read_book(mut st, project)
+        simulated_edits(local, ["bpm 138"])
+        compose(mut st.ai, st.book, st.library.rules, "Faster", "offline", [])?
+        let read = wait_result(st.inbox, "open")?
+        load_book(mut st, Score { title: "Next" }, Obj {}, Obj {}, false, false)?
+        complete_read(mut st, read, true)?
+        assert st.book.song.title == "Next" && !composing(st.ai)
+        choose_sound(mut st.book, "piano", "", st.library.catalog.items)?
+        let latest = st.book.song.clone()
+        check_recovery(mut st, Mac.now())
+        check_recovery(mut st, Mac.now() + 1.0)
+        let saved = wait_result(st.inbox, "recovery")?
+        session_event(mut st, saved)?
+        assert st.jobs.recovery.saved
+        restore_session(mut st)?
+        assert st.book.dirty && st.book.song == latest
+        read_book(mut st, project)
+        let pending = wait_result(st.inbox, "open")?
+        choose_sound(mut st.book, "organ", "", st.library.catalog.items)?
+        complete_read(mut st, pending, false)?
+        assert st.book.song.tracks.len() == 2 && st.book.dirty
+        read_book(mut st, project)
+        let accepted = wait_result(st.inbox, "open")?
+        complete_read(mut st, accepted, false)?
+        assert !st.book.dirty && st.book.song == song && st.book.document.path() == project.path()
+        flush_recovery(mut st)?
+        assert open_project(recovery, st.library.catalog.items)?.song == song
+        write_file(recovery, [1u8, 2, 3], false)?
+        restore_session(mut st)?
+        assert st.banner.error && !st.jobs.recovery.blocked
+        assert contents(recovery).bytes() == [1u8, 2, 3]
+        let files = file_manager().two(c"contentsOfDirectoryAtPath:error:", folder.get(c"path"), Obj {})
+        assert files.count() == 3
+    } }
+}
+
+test "session controller plays an offline composer edit, pauses, counts in and commits a dry recording" {
+    provide { std.Unsafe } { provide { StudioServices, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let local = offline_session()
+        let st = new_studio(test_resources(), local, true)?
+        defer release_studio(mut st)
+        boot(mut st)?
+        start_transport(mut st, true)?
+        assert st.equipment.transport.pending
+        pause_transport(mut st)
+        let ready = wait_result(st.inbox, "instruments")?
+        session_event(mut st, ready)?
+        assert available(st.equipment) && !active(st)
+        load_book(mut st, Score {}, Obj {}, Obj {}, false, false)?
+        simulated_edits(local, ["bpm 122", "chords Dm7 G7", "track keys piano", "part keys 0:*:1@92 2:*:1@84"])
+        compose(mut st.ai, st.book, st.library.rules, "Piano", "offline", [])?
+        let reply = dequeue(st.inbox)
+        session_event(mut st, reply)?
+        schedule_score(mut st)?
+        assert st.equipment.transport.playing && st.book.song.tracks[0].notes.len() == 16
+        cls(c"NSThread").set_float(c"sleepForTimeInterval:", 0.15)
+        monitor(mut st, Mac.now())?
+        assert st.book.position > 0.0 && audio.playing(st.equipment.player.device)
+        player_action(mut st, "stop")?
+        assert st.book.position == 0.0 && !active(st)
+        st.book.recording = true
+        st.mic = RecordingState { mode: "vocal", token: 17 }
+        receive_input(mut st, [0.0f32], std.f64.NAN)?
+        let .Some(count) = st.mic.count else { assert false; return }
+        assert remaining_beats(st.mic) == 4 && count.remaining > 90000
+        receive_input(mut st, Vec.filled(count.remaining.to_u64(), 0.0f32), std.f64.NAN)?
+        assert remaining_beats(st.mic) == 0 && st.mic.take.is_empty()
+        let input = solo_note()
+        receive_input(mut st, input, std.f64.NAN)?
+        end_recording(mut st,false)
+        assert !st.book.recording && !st.jobs.analysis.nil()
+        let completed = wait_result(st.inbox, "analysis")?
+        session_event(mut st, completed)?
+        assert st.book.song.tracks.len() == 2 && st.book.selected == "vox1"
+        assert st.jobs.last_take.nil() && st.book.media.count() == 1
+        schedule_score(mut st)?
+        pause_transport(mut st)
+        st.book.recording = true
+        st.mic = RecordingState { mode: "vocal", token: 18 }
+        assert (try receive_input(mut st, [0.0f32], std.f64.NAN)).is_err()
+        clear_input(mut st)
+        assert !active(st)
+        let clips = wait_result(st.inbox, "clips")?
+        session_event(mut st, clips)?
+        assert st.equipment.clips.count() == 1 && !processing(st) && !active(st)
+        player_action(mut st, "undo")?
+        schedule_score(mut st)?
+        assert st.book.song.tracks.len() == 1 && st.book.media.count() == 1
+        player_action(mut st, "redo")?
+        let .Some(clip) = st.book.song.tracks[1].take else { assert false; return }
+        assert samples_of(st.book.media.item(clip.id)) == input
+        extract_notes(mut st, st.book.selected.clone(), "melody")
+        let converted = wait_result(st.inbox, "analysis")?
+        session_event(mut st, converted)?
+        assert st.book.workspace.tab == "piano" && st.book.song.tracks.len() == 3
+        assert !st.book.song.tracks[2].notes.is_empty()
+    } }
+}
+
+test "session controller stages snapshots, exports clean MIDI and stems and preserves a cancelled destination" {
+    provide { std.Unsafe } { provide { StudioServices, Media, Video, Metal, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let folder = file_url(".build").child("output-${uuid()}")
+        folder_at(folder, false)?
+        defer discard_stage(folder)
+        let st = new_studio(test_resources(), offline_session(), true)?
+        defer release_studio(mut st)
+        let song = Score { chords: ["G7"] }
+        let keys = channel("p", st.library.catalog.items[0], 0)
+        keys.notes.push(placed(1.0, 64, 0.8, 92))
+        song.tracks.push(move keys)
+        identify(mut song)
+        load_book(mut st, song, dict(), Obj {}, false, false)?
+        let raw = audio.bank_create()
+        st.equipment.bank.replace(audio_owner(c"bank", raw.raw()))
+        let path = folder.child("Sheet.mid")
+        begin_export(mut st, path, DeliveryOptions { kind: "midi" })
+        let id = st.book.selected.clone()
+        remove_track(mut st.book, id, st.library.catalog.items)?
+        let first = wait_result(st.inbox, "export")?
+        session_event(mut st, first)?
+        let saved = open_project(path, st.library.catalog.items)?
+        assert saved.imported && saved.song.tracks[0].notes.len() == 1 && st.book.song.tracks.is_empty()
+        player_action(mut st, "undo")?
+        let stems = stem_folder(folder, song.title)
+        begin_export(mut st, stems, DeliveryOptions { kind: "stems" })
+        let second = wait_result(st.inbox, "export")?
+        session_event(mut st, second)?
+        assert has_file(stems.child("02 Shared FX.wav")) && stem_folder(folder, song.title).path() != stems.path()
+        let wave = folder.child("Master.wav")
+        write_file(wave, [10u8, 20, 30], true)?
+        begin_export(mut st, wave, DeliveryOptions { loops: 8 })
+        cancel_job(st.jobs.export_task)
+        let third = wait_result(st.inbox, "export")?
+        session_event(mut st, third)?
+        assert st.banner.text == "Export cancelled" && contents(wave).bytes() == [10u8, 20, 30]
+        begin_export(mut st, wave, DeliveryOptions { target: .Some(-16.0) })
+        let fourth = wait_result(st.inbox, "export")?
+        session_event(mut st, fourth)?
+        assert st.banner.text.contains("LUFS") && contents(wave).word(c"length") > 4096
+    } }
+}
+
+test "the packaged composer check also runs offline through the microphone detector and the controller" {
+    provide { std.Unsafe } { provide { StudioServices, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let local = offline_session()
+        let st = new_studio(test_resources(),local,true)?
+        defer release_studio(mut st)
+        simulated_edits(local,["bpm 122","chords Dm7 G7","track keys piano","part keys 0:*:1@92 2:*:1@84"])
+        simulated_edits(local,["track keys organ","rotary keys 65","phaser keys 22"])
+        simulated_speech(local,"Set the tempo to one hundred and thirty two beats per minute.")
+        simulated_edits(local,["bpm 132"])
+        composer_check(mut st,"offline",mono_input(file_url(".build/ai-command.aiff"))?)?
+        assert local.attached(c"requests").count() == 3 && st.book.song.bpm == 132.0
+        assert st.book.song.tracks[0].notes.len() == 16 && !listening(st)
+        assert st.jobs.recovery.url.nil() && st.book.document.nil()
+    } }
+}
+
+test "only R and automatic take completion may resume hands-free listening after a recording" {
+    provide { std.Unsafe } { provide { Desktop, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let bank = audio.bank_create()
+        defer audio.bank_free(bank)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        st.equipment.player = open_player(bank)?
+        let ui = Interface { delegate: Obj {}, main: Display {}, cache: dict() }
+        for action in ["finishRecording","pause","stop","seek","voice","record","automatic"] {
+            st.ai.hands_free = true
+            st.mic = RecordingState { mode: "vocal", token: 1 }
+            st.book.recording = true
+            match action {
+                "pause" | "stop" => player_action(mut st,action)?
+                "seek" => locate(mut st,1.0)
+                "automatic" => {
+                    let clock = count_in(10.0,1,0.0,0)
+                    clock.ready = true
+                    st.mic.received = true
+                    st.mic.limit = 1
+                    st.mic.count = .Some(clock)
+                    receive_input(mut st,[0.25f32],std.f64.NAN)?
+                }
+                _ => run_command(mut ui,mut st,action)
+            }
+            assert !listening(st) && !st.book.recording
+            let resume = action == "record" || action == "automatic"
+            if st.ai.hands_free != resume { report("Unexpected microphone resume state after $action") }
+            assert st.ai.hands_free == resume
+        }
+        st.ai.hands_free = true
+        st.mic = RecordingState { mode: "command", token: 2 }
+        run_command(mut ui,mut st,"record")
+        assert !listening(st) && !st.ai.hands_free
+    } }
+}

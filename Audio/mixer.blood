@@ -1,0 +1,291 @@
+namespace audio
+
+// One mixer per output device. All positions, loops, click pulses, previews
+// and stem taps use the same 48 kHz sample clock.
+@derive(Copy)
+pub struct Mixer {
+    song: std.ffi.MutPtr<Song>
+    bank: std.ffi.MutPtr<Library>
+    channels: std.ffi.MutPtr<Channel>
+    slots: [u64; 64], last_count: u64 = 0
+    last_output: [f32; 2] = [0.0; 2], edge: [f32; 2] = [0.0; 2], remaining: u32 = 0
+    audition: Channel, returns: Returns, master: Master
+    position: u32 = 0, running: bool = false, kick: f32 = 0.0
+    pulse_age: u32 = NO_SEEK, pulse_freq: f32 = 0.0
+    pressed: [bool; 128] = [false; 128]
+    preview: u32 = 0, tail: u32 = 0, fade: f32 = 0.0, after_seek: bool = false
+}
+
+pub fn Mixer.new(bank: std.ffi.MutPtr<Library>) -> Mixer needs { Math, Heap, Words, std.Unsafe } {
+    let channels = reserve<Channel>(SLOTS)
+    let slots = [0u64; 64]
+    for i in 0..SLOTS {
+        channels.write_at(i, Channel.new())
+        slots[i] = i
+    }
+    bank.read().refs.retain()
+    Mixer {
+        song: new_song(Timeline {}), bank, channels, slots
+        audition: Channel.new(), returns: Returns.new(), master: Master.new()
+    }
+}
+
+pub fn Mixer.close(m: Mixer) needs { Heap, Words, std.Unsafe } {
+    for i in 0..SLOTS { m.channels.read_at(i).close() }
+    dispose(m.channels)
+    m.audition.close()
+    m.returns.close()
+    drop_library(m.bank)
+    drop_song(m.song)
+}
+
+pub fn Mixer.exchange(mut m: Mixer, handle: std.ffi.MutPtr<Song>) -> u64 needs { std.Unsafe } {
+    let old = m.song
+    let prev = old.read().info
+    let next = handle.read()
+    if prev.bpm != next.info.bpm {
+        let scale = (prev.bpm / next.info.bpm).to_f64()
+        m.position = (m.position.to_f64() * scale).round().min(4294967295.0).to_u32()
+    }
+    m.position %= next.info.length
+    // Resolve every surviving channel before assigning a new part a slot.
+    // Reordering a track preserves its envelope, tails and rotating speaker.
+    if m.last_count > 0 {
+        let selected = [SLOTS; 64]
+        let used = [false; 64]
+        let identities = [0u32; 64]
+        let active = [false; 64]
+        for j in 0..SLOTS {
+            let channel = m.channels.read_at(j)
+            active[j] = channel.initialized
+            identities[j] = channel.identity
+        }
+        for i in 0..next.count {
+            let p = next.tracks.read_at(i)
+            let current = m.slots[i]
+            if !used[current] && active[current] && identities[current] == p.strip.identity {
+                selected[i] = current
+                used[current] = true
+            } else {
+                for j in 0..m.last_count {
+                    let k = m.slots[j]
+                    if !used[k] && active[k] && identities[k] == p.strip.identity {
+                        selected[i] = k
+                        used[k] = true
+                        break
+                    }
+                }
+            }
+        }
+        let cursor = 0u64
+        for index in mut selected {
+            if index == SLOTS {
+                while used[m.slots[cursor]] { cursor += 1 }
+                index = m.slots[cursor]
+                cursor += 1
+            }
+        }
+        m.slots = selected
+    }
+    m.song = handle
+    old.raw()
+}
+
+priv fn Mixer.keys(mut m: Mixer, device: Device, bank: Library) needs { Math, Words, std.Unsafe } {
+    let held = false
+    for i in 0..128u64 {
+        let event = Words.swap(device.words + (KEYS+i)*8, 0, RELAXED).to_u32()
+        if event != 0 {
+            if m.pressed[i] || event == 1 {
+                m.audition.release(.Some(i.to_u32()))
+                m.pressed[i] = false
+            }
+            if event > 1 {
+                let s = Strip { sound: (event >> 8) & 255, flags: (event >> 16) & 1 }
+                let e = Event {
+                    pitch: i.to_u32(), seed: 17081 + i.to_u32(), length: 720000
+                    velocity: (event & 255).to_f32() / 127.0
+                }
+                m.audition.trigger(bank, s, e, 0, std.ffi.MutPtr.null<Pressure>())
+                m.pressed[i] = true
+                m.preview = 864000
+            }
+        }
+        if m.pressed[i] { held = true }
+    }
+    if m.preview > 0 && !held { m.preview = std.num.min(m.preview, 144000) }
+}
+
+priv fn Mixer.pump(mut m: Mixer, song: Song, mut bus: Bus, n: u64) needs { std.Unsafe } {
+    if song.info.duck == 0.0 { return }
+    for j in 0..song.count {
+        let p = song.tracks.read_at(j)
+        if (p.strip.flags & 2) == 0 || p.strip.level == 0.0 { continue }
+        for k in p.first(m.position)..p.count {
+            let e = p.events.read_at(k)
+            let at = (e.frame - m.position).to_u64()
+            if at >= n { break }
+            if e.pitch == 36 { bus.reduction[at] = 1.0 - e.velocity * 0.74 }
+        }
+    }
+    for i in 0..n {
+        m.kick = m.kick.max(1.0 - bus.reduction[i])
+        bus.reduction[i] = 1.0 - m.kick
+        m.kick *= 0.99976
+    }
+}
+
+priv fn Mixer.click(mut m: Mixer, s: Timeline, mut bus: Bus, n: u64) needs { Math } {
+    let beat = 60.0 * RATE.to_f64() * 4.0 / (s.bpm.to_f64() * s.denominator.to_f64())
+    let first = ((m.position.to_f64() - 0.499999) / beat).ceil().max(0.0).to_u64()
+    let next = (first.to_f64() * beat).round().to_u64()
+    for i in 0..n {
+        if m.position.to_u64() + i == next {
+            m.pulse_age = 0
+            m.pulse_freq = if first % s.numerator.to_u64() == 0 { 1610.0 } else { 1060.0 }
+        }
+        if m.pulse_age < 1800 {
+            let t = m.pulse_age.to_f32() / RATE
+            let x = sine(t * m.pulse_freq) * Math.exp(-116.0 * t) * 0.22
+            bus.dry[i][0] += x
+            bus.dry[i][1] += x
+            m.pulse_age += 1
+        }
+    }
+}
+
+priv fn Mixer.reset_channel(m: Mixer, j: u64) needs { Math, std.Unsafe } {
+    let slot = m.slots[j]
+    let channel = m.channels.read_at(slot)
+    channel.clear()
+    m.channels.write_at(slot, channel)
+}
+
+priv fn Mixer.transport(mut m: Mixer, d: Device, host: u64, length: u32) needs { Math, Words, Silence, std.Unsafe } {
+    let frame = d.swap(SEEK, NO_SEEK.to_u64()).to_u32()
+    let start = d.load(PLAYING) != 0
+    if frame != NO_SEEK { m.position = frame % length }
+    if frame == NO_SEEK && start == m.running { return }
+    d.store(HOST, if start { host } else { 0 })
+    for j in 0..m.last_count { m.reset_channel(j) }
+    m.edge = m.last_output
+    m.remaining = 144
+    m.running = start
+    m.after_seek = true
+    m.fade = 0.0
+    m.kick = 0.0
+    m.pulse_age = NO_SEEK
+    if frame != NO_SEEK || !start {
+        m.returns.clear()
+        m.master.clear()
+    }
+    if !start { m.tail = 0 }
+}
+
+// A segment never straddles the loop boundary. The rest of the callback
+// continues with a fresh segment at frame zero.
+priv fn Mixer.segment(mut m: Mixer, d: Device, song: Song, bank: Library,
+                      offset: u64, n: u64, tap: Stems, mut peaks: [f32; 66]) needs { Math, Words, std.Unsafe } {
+    let bus = Bus {}
+    if m.running {
+        m.pump(song, mut bus, n)
+        if d.load(CLICK) != 0 { m.click(song.info, mut bus, n) }
+        for j in 0..song.count {
+            let slot = m.slots[j]
+            let channel = m.channels.read_at(slot)
+            let p = song.tracks.read_at(j)
+            let v = channel.play(bank, p, m.position, n, m.after_seek, song.info.duck, mut bus)
+            m.channels.write_at(slot, channel)
+            peaks[j] = peaks[j].max(v)
+            tap.record(j, bus.dry, n)
+        }
+        if song.count < m.last_count {
+            for j in song.count..m.last_count { m.reset_channel(j) }
+        }
+        m.last_count = song.count
+        m.after_seek = false
+        m.position += n.to_u32()
+        if m.position >= song.info.length {
+            m.position = 0
+            if d.load(LOOPING) == 0 {
+                d.store(PLAYING, 0)
+                m.running = false
+                m.tail = 144000
+            }
+        }
+    } else if m.tail > 0 {
+        for j in 0..song.count {
+            let slot = m.slots[j]
+            let channel = m.channels.read_at(slot)
+            channel.tail(song.tracks.read_at(j).strip, n, mut bus)
+            m.channels.write_at(slot, channel)
+            tap.record(j, bus.dry, n)
+        }
+        m.tail = m.tail.saturating_sub(n.to_u32())
+    }
+    if m.preview > 0 {
+        m.audition.tail(Strip {}, n, mut bus)
+        m.preview = m.preview.saturating_sub(n.to_u32())
+    }
+    let curve = [1.0f32; 512]
+    let protection = curve
+    m.returns.mix(bus, n, song.info, mut m.master.buffer, mut curve)
+    m.master.render(n, mut protection)
+    for i in 0..n {
+        m.fade = (m.fade + 0.002).min(1.0)
+        protection[i] *= m.fade
+        m.master.buffer[i] *= m.fade
+        m.master.buffer[n+i] *= m.fade
+        peaks[SLOTS] = peaks[SLOTS].max(m.master.buffer[i].abs())
+        peaks[SLOTS+1] = peaks[SLOTS+1].max(m.master.buffer[n+i].abs())
+    }
+    tap.finish(offset, n, m.master.buffer, curve, protection)
+}
+
+// Keep the last discontinuous edge for up to 3 ms, including when a stop
+// falls between two callbacks shorter than the fade.
+priv fn Mixer.write(mut m: Mixer, left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>,
+                   offset: u64, n: u64, silent: bool) needs { std.Unsafe } {
+    for i in 0..n {
+        let l: f32 = if silent { 0.0 } else { m.master.buffer[i] }
+        let r: f32 = if silent { 0.0 } else { m.master.buffer[n+i] }
+        if m.remaining > 0 {
+            let x = (m.remaining - 1).to_f32() / 143.0
+            let weight = x * x * (3.0 - 2.0 * x)
+            l += m.edge[0] * weight
+            r += m.edge[1] * weight
+            m.remaining -= 1
+        }
+        if !left.is_null() {
+            left.write_at(offset+i, l)
+            right.write_at(offset+i, r)
+        }
+        if i+1 == n { m.last_output = [l,r] }
+    }
+}
+
+pub fn Mixer.process(mut m: Mixer, d: Device, left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32>,
+                     frames: u64, host: u64, tap: Stems) -> bool needs { Math, Words, Silence, std.Unsafe } {
+    if d.load(RETIRED) == 0 {
+        let addr = d.swap(INBOX, 0)
+        if addr != 0 { d.store(RETIRED, m.exchange(std.ffi.MutPtr.from_raw<Song>(addr))) }
+    }
+    let song = m.song.read()
+    if tap.count != 0 && tap.count != song.count { return false }
+    let bank = m.bank.read()
+    m.transport(d, host, song.info.length)
+    m.keys(d, bank)
+    let done = 0u64
+    let peaks = [0.0f32; 66]
+    while done < frames {
+        let n = std.num.min(BLOCK, frames - done)
+        if m.running { n = std.num.min(n, (song.info.length - m.position).to_u64()) }
+        let silent = !m.running && m.preview == 0 && m.tail == 0
+        if !silent { m.segment(d, song, bank, done, n, tap, mut peaks) }
+        m.write(left, right, done, n, silent)
+        done += n
+    }
+    d.store(POSITION, m.position.to_u64())
+    d.meters(peaks)
+    true
+}

@@ -1,0 +1,96 @@
+namespace orbita
+
+test "window draws through a real CAMetalLayer and handles display, file and close events in Blood" {
+    provide { std.Unsafe } {
+        provide { StudioServices, AppKit, Graphics, Metal, Loopback } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            let root = test_resources()
+            let st = new_studio(root, offline_session(), true)?
+            defer release_studio(mut st)
+            let a = app()
+            let delegate = app_delegate(st.inbox, true)
+            defer a.put(c"setDelegate:", Obj {})
+            a.send(c"finishLaunching")
+            let d = open_display(delegate, root, false, true)?
+            defer close_display(mut d)
+            present_window(d, true)
+            assert measure_display(mut d)
+            assert d.width == 1440.0 && d.height == 900.0 && !d.clock.nil()
+            begin_layers()
+            sync_display(mut d, rect(0.0,66.0,d.width,d.height-66.0), false)
+            commit_layers()
+            draw_live(mut d, st, AppKit.now(), Lens {}, "")?
+            assert d.frame == 1 && d.renderer.scene.hits > 0
+            let end = AppKit.now() + 0.5
+            let pulses = 0u64
+            while AppKit.now() < end {
+                let frame = Mac.pool()
+                defer Mac.pop(frame)
+                let e = next_event(a, 0.016)
+                if is_pulse(e) && take_frame(d.clock) { pulses += 1 }
+                else if !e.nil() { a.put(c"sendEvent:", e) }
+                a.send(c"updateWindows")
+            }
+            assert pulses > 1
+            assert file_event(delegate, objects([file_url("Example.mid")]))
+            assert dequeue(st.inbox).item("url").path().ends_with("/Example.mid")
+            assert !delegate.query(c"windowShouldClose:", d.window)
+            assert dequeue(st.inbox).kind() == "quit"
+        }
+    }
+}
+
+test "the display link recovers when a nested AppKit loop consumes the wakeup event" {
+    provide { std.Unsafe } { provide { Desktop, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        display_frame(mut ui,st,AppKit.now())?
+        let first = ui.main.frame
+        ui.delegate.put(c"refreshScreen:",ui.main.clock)
+        // Model a menu or modal panel that dequeues application events
+        // without sending them through the studio event router.
+        let until = AppKit.now()+0.12
+        while AppKit.now() < until {
+            let item = next_event(a,0.008)
+            if !item.nil() && item.word(c"type") != 15 { a.put(c"sendEvent:",item) }
+        }
+        assert !ui.main.clock.attached(c"queued").nil()
+        let deadline = AppKit.now()+0.75
+        while ui.main.frame < first+2 && AppKit.now() < deadline {
+            run_iteration(mut ui,mut st,0.008)?
+        }
+        assert ui.main.frame >= first+2
+    } }
+}
+
+test "the live renderer yields to input until an in-flight surface is released" {
+    provide { std.Unsafe } { provide { Mac, Metal } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let device = Metal.device().auto()
+        let queue = device.indexed(c"newCommandQueueWithMaxCommandBufferCount:",3).auto()
+        assert !queue.nil()
+        let r = Renderer {}
+        defer close_renderer(mut r)
+        assert can_present(mut r)?
+        let first = queue.get(c"commandBuffer")
+        let second = queue.get(c"commandBuffer")
+        r.pending[0].replace(first)
+        assert can_present(mut r)?
+        r.pending[1].replace(second)
+        assert !can_present(mut r)?
+        first.send(c"commit")
+        first.send(c"waitUntilCompleted")
+        assert can_present(mut r)? && r.pending[0].nil() && r.pending[1] == second
+        second.send(c"commit")
+        second.send(c"waitUntilCompleted")
+        assert can_present(mut r)? && r.pending[1].nil()
+    } }
+}

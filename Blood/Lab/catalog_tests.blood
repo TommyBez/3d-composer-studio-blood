@@ -1,0 +1,79 @@
+namespace orbita
+
+// Studio desktop 8b425db, in library order. The performance includes feel,
+// articulation and time offsets. The score export must also re-import.
+test "the 86 MIDI performances and all 24838 notes match the desktop library" {
+    provide { std.Unsafe } { provide { Mac } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let library = open_library(test_resources())?
+        let catalog = library.catalog.items
+        let performances = std.crypto.Sha256.new()
+        let count = 0u64
+        for item in library.examples {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let song = item.song
+            performances.update(export_sequence(song,library,true)?)
+            let written = export_sequence(song,library,false)?
+            let other = midi_score(written,song.title,catalog)?
+            assert other.meter == song.meter && other.chords == song.chords
+            assert other.tracks.len() == song.tracks.len()
+            for i in 0..song.tracks.len() {
+                assert other.tracks[i].sound == song.tracks[i].sound
+                assert other.tracks[i].notes.len() == song.tracks[i].notes.len()
+                count += song.tracks[i].notes.len()
+            }
+            let next = propose(song,catalog,"",[],["bpm 117.5"])?.session
+            let expected = song.clone()
+            expected.bpm = 117.5
+            assert next == expected
+        }
+        assert count == 24838
+        assert std.enc.hex_32(performances.finish()) == "29d1de4c07f24c39ca838d5cc04614b9d1b09505241d3edc8e0ca1188e393eb2"
+    } }
+}
+
+test "all MIDI keys retain the desktop mapping across 1406 switches to percussion" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = instrument_list(test_resources())?
+        let keys: Vec<u8> = []
+        for source in catalog.items {
+            if source.range.is_some() && source.id != "piano" { continue }
+            let part = channel("test",source,0)
+            for key in 0i64..128i64 { part.notes.push(placed(0.0,key,1.0,88)) }
+            for target in catalog.items {
+                if target.range.is_some() { continue }
+                let next = part.clone()
+                change_sound(mut next,source,target)
+                assert next.name == target.name && next.sound == target.id && next.notes.len() == 128
+                for n in next.notes { keys.push(n.pitch.to_u8()) }
+            }
+        }
+        assert keys.len() == 1406*128
+        assert std.enc.hex_32(std.crypto.sha256(keys)) == "81721574a37e3b84040e38bb93f1fca78306493cc748a5df4d6143c6ae399cb8"
+    } }
+}
+
+test "at the full score limit a tempo command preserves all note IDs, note bodies and mix values" {
+    provide { std.Unsafe } { provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = instrument_list(test_resources())?
+        let song = heavy_session(catalog.items)
+        validate(song,catalog.items)?
+        let count = 0u64
+        for channel in song.tracks { count += channel.notes.len() }
+        assert count == NOTE_LIMIT && song.tracks.len() == TRACK_LIMIT && song.chords.len() == BAR_LIMIT
+        let request = edit_request(song,"channel63",[],["bpm 117.5"])
+        let context = context_for(request,"channel62")
+        assert context.parts.len() == TRACK_LIMIT && context.remaining == 0
+        assert context.parts.get("channel63")?.starts_with("part channel63 1| ")
+        let edited = transact(move request,catalog.items)?.session
+        let expected = song.clone()
+        expected.bpm = 117.5
+        assert edited == expected
+    } }
+}

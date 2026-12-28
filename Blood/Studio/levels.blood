@@ -1,0 +1,154 @@
+namespace orbita
+
+@derive(Copy)
+priv struct Loudness {
+    level: f64 = std.f64.NAN
+    peak: f64 = std.f64.NAN
+}
+
+priv fn interpolation_taps() -> Vec<Vec<f32>> needs { MacMath } {
+    let kernels: Vec<Vec<f32>> = []
+    for phase in 1..4u64 {
+        let taps: Vec<f64> = []
+        let sum = 0.0f64
+        for index in 0..48u64 {
+            let x = (index.to_f64() - 23.0 - phase.to_f64() / 4.0) * 3.141592653589793
+            let window = 0.42 + 0.5 * MacMath.cos(x / 24.0) + 0.08 * MacMath.cos(2.0 * x / 24.0)
+            let tap = MacMath.sin(x) / x * window
+            taps.push(tap)
+            sum += tap
+        }
+        kernels.push([(tap / sum).to_f32() for tap in taps])
+    }
+    kernels
+}
+
+// A four-times, windowed sinc estimate. Keep the highest peak of either
+// channel per millisecond only when a delivery target has been selected.
+priv fn true_peak(samples: [f32], wrap: bool, taps: [Vec<f32>], mut peaks: [f32], job: Obj)
+    -> f64 needs { Mac } fails { Problem } {
+    let peak = max_magnitude(samples)
+    let block = MILLISECOND * 1024
+    let count = samples.len()
+    let source = Vec.filled(block + 47, 0.0f32)
+    let result = Vec.filled(block, 0.0f32)
+    let highest = Vec.filled(block, 0.0f32)
+    let start = 0u64
+    while start < count {
+        check_job(job)?
+        let n = std.num.min(block, count - start)
+        for i in 0..n + 47 {
+            let j = (start + i).to_i64() - 23
+            if j >= 0 && j < count.to_i64() { source[i] = samples[j.to_u64()] }
+            else if wrap {
+                let k = count.to_i64()
+                source[i] = samples[((j % k + k) % k).to_u64()]
+            } else { source[i] = 0.0 }
+        }
+        if !peaks.is_empty() { for i in 0..n { highest[i] = samples[start + i].abs() } }
+        for kernel in taps {
+            interpolate_peaks(source,kernel,mut result[..n])
+            peak = peak.max(max_magnitude(result[..n]))
+            if !peaks.is_empty() { for i in 0..n { highest[i] = highest[i].max(result[i].abs()) } }
+        }
+        if !peaks.is_empty() {
+            let index = 0u64
+            while index < n {
+                let i = (start + index) / MILLISECOND
+                let top = max_magnitude(highest[index..std.num.min(n, index + MILLISECOND)])
+                peaks[i] = peaks[i].max(top)
+                index += MILLISECOND
+            }
+        }
+        start += n
+    }
+    peak.to_f64()
+}
+
+priv fn measure_levels(mix: Stereo, seamless: bool, mut peaks: [f32], job: Obj)
+    -> Loudness needs { Mac, MacMath } fails { Problem } {
+    let frames = mix.left.len()
+    if frames == 0 || frames != mix.right.len() { fail .Notice("Choose a non-empty stereo mix.") }
+    let count = std.num.max(4u64, frames / HOP)
+    let state = Weighting {}
+    let hops = Vec.filled(count, 0.0f64)
+    let j = 0u64
+    while j < count {
+        check_job(job)?
+        let end = std.num.min(j + 64, count)
+        let a = j * HOP
+        let b = std.num.min(frames, end * HOP)
+        if !energy(mut state, mix.left[a..b], mix.right[a..b], mut hops[j..end]) {
+            fail .Notice("The mix contains invalid samples.")
+        }
+        j = end
+    }
+    let taps = interpolation_taps()
+    let left = true_peak(mix.left, seamless, taps, mut peaks, job)?
+    let right = true_peak(mix.right, seamless, taps, mut peaks, job)?
+    let maximum = left.max(right)
+    Loudness { level: integrated(hops), peak: if maximum > 0.0 { 20.0 * MacMath.log10(maximum) } else { std.f64.NAN } }
+}
+
+priv fn measure_mix(mix: Stereo, seamless: bool, job: Obj) -> Loudness needs { Mac, MacMath } fails { Problem } {
+    let skip: Vec<f32> = []
+    measure_levels(mix, seamless, mut skip, job)?
+}
+
+priv fn scale_mix(mut mix: Stereo, db: f64) needs { MacMath } {
+    let gain = MacMath.pow(10.0, db / 20.0).to_f32()
+    for x in mut mix.left { x *= gain }
+    for x in mut mix.right { x *= gain }
+}
+
+priv fn apply_curve(mut mix: Stereo, next: [f32], previous: [f32], job: Obj) needs { Mac } fails { Problem } {
+    let i = 0u64
+    while i + 1 < next.len() {
+        check_job(job)?
+        let start = i * MILLISECOND
+        let end = std.num.min(start + 1024 * MILLISECOND, mix.left.len())
+        let last = std.num.min(next.len(), i + 1025)
+        let offset = if previous.is_empty() { 0u64 } else { i }
+        let limit = if previous.is_empty() { 0u64 } else { last }
+        assert apply_gain(mut mix.left[start..end], mut mix.right[start..end], next[i..last], previous[offset..limit])
+        i += 1024
+    }
+}
+
+// Plain gain when there is headroom. Otherwise cap the transient shave
+// at 6 dB, then correct the measured result with the ratio of envelopes.
+priv fn match_level(mut mix: Stereo, target: f64, seamless: bool, ceiling: f64, job: Obj)
+    -> Loudness needs { Mac, MacMath } fails { Problem } {
+    if !between(target, -36.0, -8.0) || !between(ceiling, -6.0, -0.5) { fail .Notice("Choose a valid loudness target.") }
+    let frames = mix.left.len()
+    let peaks = Vec.filled((frames + MILLISECOND - 1) / MILLISECOND, 0.0f32)
+    let meter = measure_levels(mix, seamless, mut peaks, job)?
+    if !meter.level.is_finite() || !meter.peak.is_finite() { return meter }
+    let guard_level = ceiling - 0.05
+    let headroom = guard_level - meter.peak
+    let requested = target - meter.level
+    if requested <= headroom {
+        if requested.abs() < 0.001 { return meter }
+        scale_mix(mut mix, requested)
+        return measure_mix(mix, seamless, job)?
+    }
+    let maximum = (headroom + 6.0).min(requested + 1.25)
+    let drive = requested.min(maximum)
+    let previous: Vec<f32> = []
+    for _ in 0..5u64 {
+        check_job(job)?
+        let next = Vec.filled(peaks.len() + 1, 0.0f32)
+        assert gain_envelope(peaks, frames, seamless, guard_level, drive, mut next)
+        apply_curve(mut mix, next, previous, job)?
+        previous = move next
+        meter = measure_mix(mix, seamless, job)?
+        let error = if meter.level.is_finite() { target - meter.level } else { 0.0f64 }
+        if error.abs() <= 0.035 || (drive >= maximum && error > 0.0) { break }
+        drive = maximum.min(drive + error)
+    }
+    if meter.peak > guard_level + 0.001 {
+        scale_mix(mut mix, guard_level - meter.peak)
+        return measure_mix(mix, seamless, job)?
+    }
+    meter
+}

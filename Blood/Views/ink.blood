@@ -1,0 +1,101 @@
+namespace orbita
+
+priv fn pigment(c: Canvas, rgb: u32, opacity: f64) needs { Graphics } {
+    Graphics.fill(c.ctx, red(rgb), green(rgb), blue(rgb), opacity)
+}
+
+priv fn pen(c: Canvas, rgb: u32, opacity: f64, width: f64) needs { Graphics } {
+    Graphics.stroke(c.ctx, red(rgb), green(rgb), blue(rgb), opacity)
+    Graphics.width(c.ctx, width)
+}
+
+priv fn fill(c: Canvas, b: Box, rgb: u32, opacity: f64) needs { Graphics } {
+    if !b.valid() { return }
+    pigment(c, rgb, opacity)
+    Graphics.rect(c.ctx, b)
+}
+
+priv fn rounded_path(c: Canvas, b: Box, radius: f64) needs { Graphics } {
+    let r = radius.min(b.w * 0.5).min(b.h * 0.5).max(0.0)
+    let path = Graphics.round_rect(b, r, r, 0)
+    Graphics.path(c.ctx, path)
+    Graphics.free_path(path)
+}
+
+priv fn round_box(c: Canvas, b: Box, r: f64, rgb: u32, opacity: f64) needs { Graphics } {
+    if !b.valid() { return }
+    pigment(c, rgb, opacity)
+    rounded_path(c, b, r)
+    Graphics.paint(c.ctx)
+}
+
+priv fn border(c: Canvas, b: Box, r: f64, rgb: u32, opacity: f64, width: f64) needs { Graphics } {
+    if b.w <= width || b.h <= width { return }
+    pen(c, rgb, opacity, width)
+    rounded_path(c, b.inset(width/2.0, width/2.0), r-width/2.0)
+    Graphics.trace(c.ctx)
+}
+
+priv fn plate(c: Canvas, b: Box, r: f64, rgb: u32, opacity: f64, hair: f64) needs { Graphics } {
+    round_box(c, b, r, rgb, opacity)
+    if hair > 0.0 { border(c, b, r, WHITE, hair, 1.0) }
+}
+
+priv fn disc(c: Canvas, x: f64, y: f64, size: f64, rgb: u32, opacity: f64) needs { Graphics } {
+    if size <= 0.0 { return }
+    pigment(c, rgb, opacity)
+    Graphics.ellipse(c.ctx, square(x, y, size))
+}
+
+priv fn ring(c: Canvas, x: f64, y: f64, size: f64, rgb: u32, opacity: f64, width: f64) needs { Graphics } {
+    if size <= width { return }
+    pen(c, rgb, opacity, width)
+    Graphics.outline(c.ctx, square(x, y, size - width))
+}
+
+priv fn segment(c: Canvas, a: XY, b: XY, rgb: u32, opacity: f64, width: f64) needs { Graphics } {
+    pen(c, rgb, opacity, width)
+    Graphics.start(c.ctx, a.x, a.y)
+    Graphics.line(c.ctx, b.x, b.y)
+    Graphics.trace(c.ctx)
+}
+
+priv fn poly(c: Canvas, points: [f64], rgb: u32, opacity: f64, thickness: f64) needs { Graphics } {
+    if points.len() < 4 || points.len() % 2 != 0 { return }
+    Graphics.start(c.ctx, points[0], points[1])
+    for i in 1..points.len()/2 { Graphics.line(c.ctx, points[i*2], points[i*2+1]) }
+    if thickness > 0.0 {
+        pen(c, rgb, opacity, thickness)
+        Graphics.trace(c.ctx)
+    } else {
+        pigment(c, rgb, opacity)
+        Graphics.finish(c.ctx)
+        Graphics.paint(c.ctx)
+    }
+}
+
+priv fn crop(c: Canvas, b: Box) needs { Graphics } {
+    Graphics.save(c.ctx)
+    Graphics.clip(c.ctx, b)
+}
+priv fn uncrop(c: Canvas) needs { Graphics } { Graphics.restore(c.ctx) }
+
+priv fn shadow(c: Canvas, radius: f64, shift: f64, alpha: f64) needs { Paint } {
+    Graphics.save(c.ctx)
+    Graphics.shadow(c.ctx, xy(0.0, -shift*c.scale), radius*c.scale, color(0, alpha).get(c"CGColor"))
+}
+
+priv fn brand(c: Canvas, b: Box) needs { Paint, MacMath } {
+    Graphics.save(c.ctx)
+    Graphics.translate(c.ctx, b.cx(), b.cy())
+    Graphics.rotate(c.ctx, 0.22)
+    let unit = b.w.min(b.h) / 28.0
+    let bars = [5.0f64, 13.0, 20.0, 27.0, 18.0, 11.0, 5.0]
+    for i in 0..7u64 {
+        let h = bars[i] * unit
+        let x = (i.to_f64() - 3.0) * 3.94 * unit
+        let y = MacMath.sin(i.to_f64() * 1.03) * 2.65 * unit - h * 0.5
+        round_box(c, rect(x - 1.28 * unit, y, 2.56 * unit, h), 1.28 * unit, LIME, 1.0)
+    }
+    Graphics.restore(c.ctx)
+}

@@ -1,0 +1,93 @@
+namespace orbita
+
+priv fn example_titles(lib: Library) -> Vec<str> {
+    let names: Vec<str> = ["Night Drive","After Hours","Backlit"]
+    for i in 1..4u64 { names.push(lib.examples[i].song.title.clone()) }
+    names
+}
+
+priv fn write_example(lab: Lab, song: Score, media: Obj, normalize: bool) needs { Engine, std.Unsafe } fails { Problem } {
+    let name = song.title
+    if name.is_empty() || name.contains("/") { fail .Notice("Invalid example title.") }
+    let project = lab.out.child("$name.orbita")
+    let catalog = lab.library.catalog.items
+    write_file(project,encode_project(song,media,.None,catalog)?,false)?
+    let saved = open_project(project,catalog)?
+    if saved.song != song { fail .Notice("Saved project changed on reopening $name.") }
+    write_file(lab.out.child("$name.mid"),export_sequence(saved.song,lab.library,true)?,false)?
+    let clips = prepare_clips(saved.song,saved.media,Obj {},lab.library.root)?
+    let mix = bounce(saved.song,catalog,lab.bank.raw,clips,1,true,Obj {})?
+    if normalize { let _ = match_level(mut mix,-16.0,true,-1.0,Obj {})? }
+    lab_wav(mix,lab.out.child("$name.wav"))?
+    report("$name   ${song.tracks.len()} tracks   ${mix.left.len()} frames   ${level_report(measure_mix(mix,true,Obj {})?)}")
+}
+
+priv fn read_stereo(url: Obj) -> Stereo needs { Mac, SoundFile, std.Unsafe } fails { Problem } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    let pcm = read_audio(url)?
+    let f = pcm.get(c"format")
+    if uint32(f,c"channelCount") != 2 || f.double(c"sampleRate") != RATE { fail .Notice("Expected stereo 48 kHz.") }
+    let frames = uint32(pcm,c"frameLength")
+    Stereo { left: channel_samples(pcm,0,frames)?, right: channel_samples(pcm,1,frames)? }
+}
+
+priv fn difference(a: Stereo, b: Stereo) -> f64 needs { MacMath } fails { Problem } {
+    if a.left.len() != b.left.len() || a.right.len() != b.right.len() { fail .Notice("Frame count changed.") }
+    let peak = 0.0f32
+    for i in 0..a.left.len() {
+        let l = (a.left[i]-b.left[i]).abs()
+        let r = (a.right[i]-b.right[i]).abs()
+        if !l.is_finite() || !r.is_finite() { fail .Notice("Nonfinite mix.") }
+        peak = peak.max(l).max(r)
+    }
+    20.0*MacMath.log10(peak.to_f64().max(1.0e-14))
+}
+
+priv fn verify_examples(lab: Lab, folder: Obj) needs { Engine, std.Unsafe } fails { Problem } {
+    let titles = example_titles(lab.library)
+    let catalog = lab.library.catalog.items
+    for i in 0..titles.len() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let title = titles[i]
+        let p = open_project(folder.child("$title.orbita"),catalog)?
+        if p.imported || p.song.title != title { fail .Notice("Could not reopen $title.") }
+        let mid = folder.child("$title.mid")
+        let m = open_project(mid,catalog)?
+        let parts = 0u64
+        for t in p.song.tracks { if t.take.is_none() && !t.notes.is_empty() { parts += 1 } }
+        if !m.imported || (m.song.bpm-p.song.bpm).abs() >= 0.01 || m.song.meter != p.song.meter ||
+           parts != m.song.tracks.len() || contents(mid).bytes() != export_sequence(p.song,lab.library,true)? {
+            fail .Notice("Unexpected MIDI content in $title.")
+        }
+        let clips = prepare_clips(p.song,p.media,Obj {},lab.library.root)?
+        let voices = if i == 1 { 1u64 } else if i == 2 { 2u64 } else { 0u64 }
+        if clips.count() != voices { fail .Notice("Missing recording in $title.") }
+        let audio = bounce(p.song,catalog,lab.bank.raw,clips,1,true,Obj {})?
+        if i >= 3 { let _ = match_level(mut audio,-16.0,true,-1.0,Obj {})? }
+        let recorded = read_stereo(folder.child("$title.wav"))?
+        let db = difference(audio,recorded)?
+        if db >= -96.0 { fail .Notice("The reopened $title differs from its WAV.") }
+        report("$title   $parts MIDI tracks   $voices vocals   ${audio.left.len()} frames   delta ${fixed_decimal(db,2)} dBFS")
+    }
+}
+
+priv fn example_task(lab: Lab, task: str) needs { Engine, std.Unsafe } fails { Problem } {
+    if task == "verify-examples" {
+        let location = argument(2)
+        verify_examples(lab,file_url(if location.is_empty() { "dist/Examples" } else { location }))?
+    } else if task == "backlit" {
+        let project = backlit(lab.library.catalog.items)?
+        write_example(lab,project.song,project.media,false)?
+    } else if task == "audio" {
+        write_example(lab,lab.library.examples[0].song,Obj {},false)?
+    } else {
+        for i in 1..4u64 {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            write_example(lab,lab.library.examples[i].song,Obj {},true)?
+        }
+    }
+}
+

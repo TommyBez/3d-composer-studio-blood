@@ -1,0 +1,149 @@
+namespace orbita
+
+// Only compiled by blood test. The loopback implements the same Objective-C
+// selectors as NSURLSession and NSURLSessionWebSocketTask. No task is ever
+// given to the OS, no credentials are read and no connection can leave it.
+priv extern service Loopback {
+    @c_symbol("orb_offline_reply") fn reply() -> std.ffi.CFn<fn(Obj, u64, Obj, u64) -> Obj>
+    @c_symbol("orb_offline_send") fn send() -> std.ffi.CFn<fn(Obj, u64, Obj, u64) -> ()>
+    @c_symbol("orb_offline_receive") fn receive() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+    @c_symbol("orb_offline_socket") fn socket() -> std.ffi.CFn<fn(Obj, u64, Obj, Obj) -> Obj>
+    @c_symbol("orb_offline_setmax") fn limit() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+    @c_symbol("orb_offline_resume") fn resume() -> std.ffi.CFn<fn(Obj, u64) -> ()>
+    @c_symbol("orb_offline_close") fn close() -> std.ffi.CFn<fn(Obj, u64, i64, Obj) -> ()>
+    @indirect fn respond(fp: u64, block: u64, data: Obj, response: Obj, error: Obj)
+    @indirect fn accept(fp: u64, block: u64, error: Obj)
+    @indirect fn deliver(fp: u64, block: u64, packet: Obj, error: Obj)
+    @indirect fn http(fp: u64, value: Obj, selector: u64, url: Obj, code: i64, version: Obj, headers: Obj) -> Obj
+}
+
+priv fn invoke(block: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(block).read_at(2)
+}
+
+@c_fn("orb_offline_reply")
+priv fn offline_reply(receiver: Obj, cmd: u64, request: Obj, block: u64) -> Obj {
+    provide { std.Unsafe } {
+        provide { Mac, Loopback } {
+            let handler = receiver.attached(c"replies")
+            let reply = dequeue(handler)
+            let response = alloc(c"NSHTTPURLResponse")
+            let key = sel(c"initWithURL:statusCode:HTTPVersion:headerFields:")
+            let value = Loopback.http(imp(response, key), response, key, request.get(c"URL"), 200, ns("HTTP/1.1"), Obj {}).auto()
+            enqueue(receiver.attached(c"requests"), request)
+            Loopback.respond(invoke(block), block, reply, value, Obj {})
+            receiver
+        }
+    }
+}
+
+@c_fn("orb_offline_send")
+priv fn offline_send(receiver: Obj, cmd: u64, packet: Obj, block: u64) {
+    provide { std.Unsafe } {
+        provide { Mac, Loopback } {
+            enqueue(receiver.attached(c"packets"), packet)
+            Loopback.accept(invoke(block), block, Obj {})
+        }
+    }
+}
+
+@c_fn("orb_offline_receive")
+priv fn offline_receive(receiver: Obj, cmd: u64, block: u64) {
+    provide { std.Unsafe } {
+        provide { Mac, Loopback } {
+            let next = dequeue(receiver.attached(c"voice"))
+            let s = if next.is_kind(c"NSString") { c"initWithString:" } else { c"initWithData:" }
+            let packet = if next.nil() { Obj {} } else { alloc(c"NSURLSessionWebSocketMessage").one(s, next).auto() }
+            Loopback.deliver(invoke(block), block, packet, Obj {})
+        }
+    }
+}
+
+@c_fn("orb_offline_socket")
+priv fn offline_socket(receiver: Obj, cmd: u64, url: Obj, protocols: Obj) -> Obj {
+    provide { std.Unsafe } {
+        provide { Mac } {
+            receiver.attach(c"address", url.get(c"absoluteString"))
+            receiver.attach(c"protocols", protocols)
+            receiver
+        }
+    }
+}
+
+@c_fn("orb_offline_setmax")
+priv fn offline_setmax(receiver: Obj, cmd: u64, size: u64) {
+    provide { std.Unsafe } { provide { Mac } { receiver.attach(c"limit", number(size)) } }
+}
+
+@c_fn("orb_offline_resume")
+priv fn offline_resume(receiver: Obj, cmd: u64) {}
+
+@c_fn("orb_offline_close")
+priv fn offline_close(receiver: Obj, cmd: u64, code: i64, reason: Obj) {
+    provide { std.Unsafe } { provide { Mac } { receiver.attach(c"closed", number(code.to_u64())) } }
+}
+
+priv fn offline_session() -> Obj needs { Mac, Loopback } {
+    let mock = cls(c"OrbitaLoopback")
+    if mock.nil() {
+        mock = Mac.alloc_class(cls(c"NSObject"), c"OrbitaLoopback", 0)
+        install(mock, c"dataTaskWithRequest:completionHandler:", Loopback.reply().raw(), c"@@:@@?")
+        install(mock, c"sendMessage:completionHandler:", Loopback.send().raw(), c"v@:@@?")
+        install(mock, c"receiveMessageWithCompletionHandler:", Loopback.receive().raw(), c"v@:@?")
+        install(mock, c"webSocketTaskWithURL:protocols:", Loopback.socket().raw(), c"@@:@@")
+        install(mock, c"setMaximumMessageSize:", Loopback.limit().raw(), c"v@:q")
+        install(mock, c"resume", Loopback.resume().raw(), c"v@:")
+        install(mock, c"cancel", Loopback.resume().raw(), c"v@:")
+        install(mock, c"invalidateAndCancel", Loopback.resume().raw(), c"v@:")
+        install(mock, c"cancelWithCloseCode:reason:", Loopback.close().raw(), c"v@:q@")
+        Mac.register(mock)
+    }
+    let instance = mock.get(c"new").auto()
+    instance.attach(c"requests", array())
+    instance.attach(c"replies", array())
+    instance.attach(c"packets", array())
+    instance.attach(c"voice", array())
+    instance
+}
+
+test "native HTTPS and WebSocket callbacks exchange requests and PCM offline" {
+    provide { std.Unsafe } {
+        provide { Mac, Network, Loopback, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let local = offline_session()
+            let inbox = array()
+            let body = r#"{"content":[{"type":"text","text":"{\"edits\":[\"bpm 111\"]}"}]}"#
+            local.attached(c"replies").add(data_ref(body))
+            let task = start_post(local, message_request("{}", "offline", "one"), inbox, 41)
+            assert !task.nil()
+            let event = dequeue(inbox)
+            assert event.kind() == "reply" && event.token() == 41 && event.item("status").as_int() == 200
+            let change = response_text(event.item("data").bytes()) ?? ""
+            let lines = answer_lines(change) ?? []
+            assert lines.len() == 1 && lines[0] == "bpm 111"
+            let speech = speech_socket(local, "offline")
+            assert local.attached(c"limit").as_int() == SPEECH_MAX
+            assert local.attached(c"address").text() == SPEECH_URL
+            assert local.attached(c"protocols").at(1).text() == "ai-gateway-auth.offline"
+            send_packet(speech, ns(SPEECH_START), inbox, 45)
+            send_packet(speech, data_ref([0, 1, 0, 2]), inbox, 45)
+            send_packet(speech, ns(SPEECH_DONE), inbox, 45)
+            for _ in 0..3u64 { assert dequeue(inbox).kind() == "voiceSent" }
+            assert local.attached(c"packets").count() == 3
+            assert local.attached(c"packets").at(1).get(c"data").word(c"length") == 4
+            local.attached(c"voice").add(ns(r#"{"type":"text-delta","delta":"Piano"}"#))
+            local.attached(c"voice").add(data_ref(r#"{"type":"finish"}"#))
+            await_message(speech, inbox, 45)
+            await_message(speech, inbox, 45)
+            let first = dequeue(inbox)
+            let second = dequeue(inbox)
+            assert first.kind() == "speech" && second.token() == 45
+            let .Ok(a) = try receive_speech("", first.item("data").bytes()) else { assert false; return }
+            let .Ok(b) = try receive_speech(a.text, second.item("data").bytes()) else { assert false; return }
+            assert b.text == "Piano" && b.finished
+            close_socket(speech, true)
+            assert local.attached(c"closed").as_int() == 1000
+        }
+    }
+}

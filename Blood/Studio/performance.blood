@@ -1,0 +1,141 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct TakeRequest {
+    mode: str
+    selected: str = ""
+    offset: f64 = 0.0
+    name: str = ""
+    expand: bool = false
+    quantize: f64 = 0.25
+    follow: bool = false
+    tempo: Option<f64> = .None
+}
+
+// Analysis returns only its contribution. The main thread can then apply
+// it to the latest score, including any MIDI overdub made in the meantime.
+@derive(std.Json)
+priv struct Contribution { part: Track, bars: u64, reuse: bool = false }
+
+priv fn initial_trim(pcm: [f32]) -> f64 needs { MacMath } {
+    let levels: Vec<f32> = []
+    let i = 0u64
+    while i < pcm.len() {
+        let v = root_mean_square(pcm[i..std.num.min(i + 2400, pcm.len())])
+        if v > 0.001 { levels.push(v) }
+        i += 2400
+    }
+    if levels.is_empty() { return 0.0 }
+    std.slice.sort_f32(mut levels)
+    let reference = levels[((levels.len() - 1).to_f64() * 0.90).to_u64()].to_f64()
+    let gain = (0.65 / max_magnitude(pcm).to_f64()).min(0.084 / reference)
+    (20.0 * MacMath.log10(gain)).clamp(-30.0, 18.0).round()
+}
+
+priv fn waveform_peaks(pcm: [f32]) -> Vec<f32> {
+    let span = std.num.max(1u64, pcm.len() / 1024)
+    let peaks: Vec<f32> = []
+    let start = 0u64
+    while start < pcm.len() {
+        let peak = 0.0f32
+        for v in pcm[start..std.num.min(start + span, pcm.len())] { peak = peak.max(v.abs()) }
+        peaks.push(peak)
+        start += span
+    }
+    peaks
+}
+
+priv fn pitched(t: Track, catalog: [Instrument]) -> bool {
+    if t.take.is_some() { return false }
+    for p in catalog { if p.id == t.sound { return p.range.is_some() } }
+    false
+}
+
+priv fn valid_pcm(pcm: [f32], limit: f32) -> bool {
+    if pcm.is_empty() || pcm.len() > 28800000 { return false }
+    for v in pcm { if !(v.abs() <= limit) { return false } }
+    true
+}
+
+priv fn interpret_take(pcm: [f32], base: Score, request: TakeRequest, catalog: [Instrument], model: Tracker)
+    -> Contribution needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let mode = request.mode
+    let bpm = request.tempo ?? base.bpm
+    if mode == "command" || !valid_pcm(pcm, 8.0) || !between(bpm, 30.0, 260.0) {
+        fail .Notice("Choose a recording up to ten minutes long.")
+    }
+    let start = request.offset.max(0.0)
+    let length = pcm.len().to_f64() * bpm / (60.0 * RATE) + start
+    let bar = bar_span(base.meter)
+    let bars = base.chords.len()
+    if request.expand && length > beats(base) + 0.001 {
+        bars = (length / bar).ceil().to_u64()
+        if bars > BAR_LIMIT {
+            fail .Notice("This file exceeds 128 bars at the current tempo. Choose a shorter section.")
+        }
+    }
+    let id = next_id(base, if mode == "vocal" { "vox" } else { "take" })
+    let label = match mode {
+        "vocal" => "Vocal"
+        "bass" => "Sung bass"
+        "melody" => "Sung lead"
+        _ => "Sung rhythm"
+    }
+    let name = if request.name.is_empty() { label } else { request.name.clone() }
+    let sound = match mode { "vocal" => "piano", "rhythm" => "house", "bass" => "electric", _ => "saw" }
+    let .Ok(patch) = try instrument(catalog, sound) else { fail .Notice("Missing instrument.") }
+    let part = channel(id, patch, base.tracks.len().to_i64())
+    part.name = move name
+    if mode == "vocal" {
+        part.color = 7
+        part.reverb = 0.16
+        part.level = 0.8
+        part.take = .Some(Recording {
+            id: uuid(), bpm, start, trim: .Some(initial_trim(pcm)), peaks: waveform_peaks(pcm)
+        })
+        return Contribution { part: move part, bars }
+    }
+    let tones = analyze_take(pcm, model, mode == "rhythm")?
+    let input = Performance {
+        tones: move tones, chords: [base.chords[i % base.chords.len()].clone() for i in 0..bars],
+        bpm, bar, mode: mode.clone(), offset: request.offset, quantize: request.quantize, follow: request.follow
+    }
+    let events = match try transcribe(input) {
+        .Ok(notes) => notes.clone()
+        .Err(error) => fail .Notice(reason(error))
+    }
+    if events.is_empty() { fail .Notice("The performance falls outside the loop. Record from its start.") }
+    let reuse = false
+    if track_index(base, request.selected) is .Some(i) {
+        let t = base.tracks[i]
+        if pitched(t, catalog) && t.notes.is_empty() {
+            part = t.clone()
+            reuse = true
+        }
+    }
+    for n in mut events { n.id = uuid() }
+    part.notes = move events
+    Contribution { part: move part, bars, reuse }
+}
+
+priv fn merge_performance(base: Score, current: Score, result: Contribution, catalog: [Instrument])
+    -> (Score, str) fails { Problem } {
+    if current.meter != base.meter || current.chords != base.chords {
+        fail .Notice("The bar layout changed during analysis.")
+    }
+    let song = current.clone()
+    if result.bars > base.chords.len() { resize_song(mut song, result.bars, false)? }
+    let part = result.part.clone()
+    if track_index(song, part.id) is .Some(i) {
+        if result.reuse && song.tracks[i].notes.is_empty() && pitched(song.tracks[i], catalog) {
+            song.tracks[i].notes = part.notes.clone()
+            validate(song, catalog)?
+            return (move song, part.id.clone())
+        }
+        part.id = next_id(song, if part.take.is_some() { "vox" } else { "take" })
+    }
+    let id = part.id.clone()
+    song.tracks.push(move part)
+    validate(song, catalog)?
+    (move song, move id)
+}

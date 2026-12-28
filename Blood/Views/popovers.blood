@@ -1,0 +1,135 @@
+namespace orbita
+
+priv fn stage_options(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let b = ui.panel.box.inset(23.0,23.0)
+    label(c,"Stage",rect(b.x,b.y,130.0,22.0),16.0,SEMI,BRIGHT)
+    let reset = rect(b.right()-53.0,b.y,53.0,22.0)
+    right_label(c,"Reset",reset,13.0,REGULAR,LIME)
+    hit(mut hits,reset,"resetLens","Reset stage")
+    segmented(c,mut hits,rect(b.x,b.y+36.0,b.w,26.0),"skyMode",SKIES,ui.lens.mode)
+    let names = ["Zoom","Bloom","Motion"]
+    let keys = ["magnification","bloom","motionSpeed"]
+    let values = [ui.lens.zoom,ui.lens.glow,ui.lens.motion]
+    for i in 0..3u64 {
+        let y = b.y+77.0+i.to_f64()*31.0
+        label(c,names[i],rect(b.x,y,48.0,16.0),12.0,REGULAR,BRIGHT)
+        let rail = rect(b.x+60.0,y,b.w-60.0,16.0)
+        let item = slider(keys[i],"",rail,names[i],values[i].to_f64(),1.0,if i == 0 { 0.5 } else { 0.0 },2.0,8.0)
+        item.action = "panelFader"
+        fader(c,mut hits,ui,move item,LIME,false)
+    }
+    toggle_box(c,mut hits,rect(b.x,b.y+169.0,b.w,21.0),"Beat rings","rings",ui.lens.rings)
+    toggle_box(c,mut hits,rect(b.x,b.y+201.0,b.w,21.0),"Emphasize selected track","focus",ui.focus)
+    thin_rule(c,b.x,b.y+234.0,b.w)
+    let hint = "Drag to rotate, ⌥-drag to pan, scroll to zoom. Double-click a note to edit. Right-click to reset."
+    let _ = paragraph(c,hint,rect(b.x,b.y+245.0,b.w,31.0),11.0,14.0,QUIET)
+}
+
+priv struct CaptureRow {
+    action: str
+    title: str
+    icon: str
+    id: str = ""
+    detail: str = ""
+    enabled: bool = true
+}
+
+priv fn command_row(c: Canvas, mut hits: Vec<Target>, ui: Interface, box: Box, row: CaptureRow) needs { Paint } {
+    let enabled = row.enabled
+    let detail = row.detail
+    if box.contains(ui.mouse) && enabled { round_box(c,box,7.0,WHITE,0.07) }
+    let ink = if enabled { BRIGHT } else { 0x5c5e65 }
+    icon(c,row.icon,square(box.x+18.0,box.cy(),21.0),13.0,ink)
+    let extra = if detail.is_empty() { 0.0f64 } else { 55.0f64 }
+    label(c,row.title,rect(box.x+36.0,box.y,box.w-40.0-extra,box.h),13.0,REGULAR,ink)
+    if !detail.is_empty() { right_label(c,detail,rect(box.right()-62.0,box.y,55.0,box.h),10.0,SEMI,GHOST) }
+    if enabled { specify(mut hits,box,row.action,row.id,0,row.title) }
+}
+
+priv fn voice_options(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let b = ui.panel.box.inset(19.0,18.0)
+    command_row(c,mut hits,ui,rect(b.x,b.y,b.w,27.0),CaptureRow {
+        action: "handsFree", title: "Hands-free commands", icon: "waveform"
+    })
+    thin_rule(c,b.x,b.y+37.0,b.w)
+    let modes = ["melody","bass","rhythm","vocal"]
+    for i in 0..modes.len() {
+        let row = rect(b.x,b.y+48.0+34.0*i.to_f64(),b.w,27.0)
+        command_row(c,mut hits,ui,row,CaptureRow {
+            action: "listen", id: modes[i].clone(), title: capture_label(modes[i]), icon: "mic"
+        })
+    }
+    thin_rule(c,b.x,b.y+191.0,b.w)
+    command_row(c,mut hits,ui,rect(b.x,b.y+205.0,b.w,27.0),CaptureRow {
+        action: "settings", title: "Voice settings…", icon: "gearshape"
+    })
+}
+
+priv fn expression_graph(c: Canvas, mut hits: Vec<Target>, p: Panel, b: Box) needs { Paint } {
+    plate(c,b,7.0,0,0.34,HAIR)
+    for i in 1..8u64 {
+        let x = b.x+i.to_f64()*b.w/8.0
+        fill(c,rect(x,b.y,1.0,b.h),WHITE,if i%2 == 0 { 0.095 } else { 0.045 })
+    }
+    let base = b.y+1.5+(b.h-3.0)*(if p.pressure { 2.0f64/7.0 } else { 0.5f64 })
+    let start = b.x
+    while start < b.right() {
+        fill(c,rect(start,base,3.0,1.0),WHITE,0.35)
+        start += 7.0
+    }
+    let path: Vec<f64> = []
+    for i in 0..p.points.len() {
+        let pt = p.points[i]
+        let ratio = if p.pressure { pt.pressure.to_f64()/140.0 } else { (pt.cents.to_f64()+200.0)/400.0 }
+        path.push(b.x+i.to_f64()*b.w/(p.points.len()-1).to_f64())
+        path.push(b.bottom()-1.5-ratio*(b.h-3.0))
+    }
+    let line = path.len()
+    path.push(b.right())
+    path.push(base)
+    path.push(b.x)
+    path.push(base)
+    poly(c,path,p.ink,0.19,0.0)
+    poly(c,path[0..line],p.ink,1.0,2.0)
+    hit(mut hits,b,"curve","Draw a curve across this note")
+}
+
+priv fn expression_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    let b = p.box.inset(23.0,23.0)
+    let pitch = !p.pressure
+    let y = b.y
+    disc(c,b.x+4.0,y+10.0,8.0,p.ink,1.0)
+    digits(c,p.title,rect(b.x+16.0,y,40.0,20.0),14.0,MEDIUM,BRIGHT,-1)
+    label(c,"Note expression",rect(b.x+59.0,y,182.0,20.0),15.0,SEMI,BRIGHT)
+    digits(c,p.text,rect(b.right()-130.0,y,130.0,20.0),11.0,MEDIUM,QUIET,1)
+    y += 34.0
+    segmented(c,mut hits,rect(b.x,y,185.0,25.0),"lane",["Pitch","Pressure"],if pitch { 0 } else { 1 })
+    if ui.drag.target.action == "curve" {
+        let value = curve_position(ui.drag.target.box,ui.drag.point,p.pressure).y.round().to_i64()
+        let unit = if pitch { " ct" } else { "%" }
+        digits(c,"$value$unit",rect(b.x+195.0,y,128.0,25.0),12.0,MEDIUM,p.ink,1)
+    }
+    let reset = rect(b.right()-48.0,y,48.0,25.0)
+    right_label(c,"Reset",reset,13.0,REGULAR,BRIGHT)
+    specify(mut hits,reset,"shape","flat",0,"Reset lane")
+    y += 39.0
+    digits(c,if pitch { "200 ct" } else { "140%" },rect(b.x,y,56.0,13.0),10.0,MEDIUM,QUIET,1)
+    digits(c,if pitch { "-200 ct" } else { "0%" },rect(b.x,y+138.0,56.0,13.0),10.0,MEDIUM,QUIET,1)
+    expression_graph(c,mut hits,p,rect(b.x+66.0,y,b.w-66.0,151.0))
+    let titles = if pitch { ["Vibrato","Slide in"] } else { ["Crescendo","Swell"] }
+    let shapes = if pitch { ["vibrato","slide"] } else { ["crescendo","swell"] }
+    let x = b.x
+    for i in 0..2u64 {
+        let w = text_width(c,titles[i],12.0,MEDIUM).ceil()+18.0
+        let box = rect(x,b.bottom()-31.0,w,28.0)
+        plate(c,box,8.0,RAISED,1.0,HAIR)
+        centered(c,titles[i],box,12.0,MEDIUM,BRIGHT)
+        specify(mut hits,box,"shape",shapes[i],0,titles[i])
+        x += w+8.0
+    }
+    let start = square(b.right()-89.0,b.bottom()-17.0,25.0)
+    icon(c,if active(st) { "pause.fill" } else { "play.fill" },start,13.0,QUIET)
+    hit(mut hits,start,"playNote","Play from this note")
+    action_button(c,mut hits,rect(b.right()-68.0,b.bottom()-34.0,68.0,34.0),"dismiss","Done",true)
+}

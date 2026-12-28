@@ -1,0 +1,85 @@
+namespace neural
+
+// SwiftF0 0.3.0 by Lars Nieradzik. The three 128-bin spectrograms are the
+// inputs. Six residual blocks cover short and long harmonic intervals.
+pub struct SwiftF0 {
+    features: Vec<Kernel>
+    pitch: Kernel
+    summary: Kernel
+    temporal: Kernel
+    confidence: Matrix
+    classifier: Matrix
+}
+
+pub struct Prediction {
+    pub scores: Vec<f32>
+    pub confidence: Vec<f32>
+}
+
+pub fn swift_f0(bytes: [u8]) -> SwiftF0 fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let features: Vec<Kernel> = [kernel(mut r,12,3,3,3,1)?]
+    for shape in [[7u64,3,1],[7,1,17],[5,1,27],[3,1,40],[3,1,48],[7,3,2]] {
+        for _ in 0..2 {
+            features.push(kernel(mut r,12,12,shape[0],shape[1],shape[2])?)
+        }
+    }
+    let pitch = kernel(mut r,4,12,3,3,1)?
+    let summary = kernel(mut r,4,4,5,1,1)?
+    let temporal = kernel(mut r,16,5,1,3,1)?
+    let confidence = matrix(mut r,1,16,true)?
+    let classifier = matrix(mut r,1,4,true)?
+    if r.remaining() != 0 { fail .Weights }
+    SwiftF0 { features: move features, pitch: move pitch, summary: move summary,
+              temporal: move temporal, confidence: move confidence, classifier: move classifier }
+}
+
+priv fn output_layer(input: Image, head: Matrix, probability: bool) -> Vec<f32> {
+    let result = Vec.filled(input.frames*input.height,0.0f32)
+    let plane = input.height*input.stride
+    for y in 0..input.height {
+        for t in 0..input.frames {
+            let at = y*input.stride+t+1
+            let sum = 0.0f32
+            for i in 0..head.width { sum = head.values[i].fma(input.data[i*plane+at],sum) }
+            sum += head.bias[0]
+            result[y*input.frames+t] = if probability { sigmoid(sum) } else { sum }
+        }
+    }
+    move result
+}
+
+priv fn summarize(features: [f32], maps: Image) -> Image {
+    let result = image(5,1,maps.frames)
+    for t in 0..maps.frames {
+        for channel in 0..4u64 {
+            let first = channel*maps.height*maps.stride+t+1
+            let peak = maps.data[first]
+            for y in 1..maps.height { peak = peak.max(maps.data[first+y*maps.stride]) }
+            result.data[channel*result.stride+t+1] = peak
+        }
+        let mean = 0.0f32
+        for row in 0..384u64 { mean += features[row*maps.frames+t] }
+        result.data[4*result.stride+t+1] = mean/384.0
+    }
+    move result
+}
+
+pub fn predict(model: SwiftF0, features: [f32], frames: u64) -> Prediction fails { Error } {
+    if frames == 0 || frames > 512 || features.len() != 384*frames { fail .Samples }
+    for value in features { if !value.is_finite() { fail .Samples } }
+    let input = from_channels(features,3,128,frames)
+    let x = convolve(input,model.features[0],128,[],true)
+    for i in 0..6u64 {
+        let y = convolve(x,model.features[1+2*i],128,[],true)
+        x = convolve(y,model.features[2+2*i],128,x.data,true)
+    }
+    // The asymmetric padding on the 96 lowest rows returns 95 pitch bins.
+    let low = convolve(x,model.pitch,95,[],true)
+    let scores = output_layer(low,model.classifier,false)
+    let maps = convolve(low,model.summary,95,[],false)
+    let pooled = summarize(features,maps)
+    let temporal = convolve(pooled,model.temporal,1,[],true)
+    let confidence = output_layer(temporal,model.confidence,true)
+    Prediction { scores: move scores, confidence: move confidence }
+}

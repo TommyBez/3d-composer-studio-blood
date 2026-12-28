@@ -1,0 +1,125 @@
+namespace orbita
+
+priv fn snapshot_media(source: Obj) -> Obj needs { Mac } { source.get(c"copy").auto() }
+
+// A work item is fully built before dispatch. It carries an immutable copy
+// of the collection of audio sources (the NSData buffers are shared), never
+// a pointer into a Blood vector owned by the UI. Only status is mutable
+// across threads and access to it is serialized in check_job/set_progress.
+priv fn work_item(mut st: Studio, kind: str, score: bool) -> Obj needs { Mac } {
+    st.jobs.serial += 1
+    let item = notice(kind, st.jobs.serial)
+    item.set("status", dict())
+    item.set("generation", number(st.jobs.generation))
+    item.set("revision", number(st.book.revision))
+    item.set("root", st.library.root)
+    if score {
+        item.set("base", data_ref(std.json.encode(st.book.song)))
+        item.set("media", snapshot_media(st.book.media))
+    }
+    item
+}
+
+priv fn work_score(item: Obj) -> Score needs { Mac } fails { Problem } {
+    let .Ok(song) = try std.json.decode_bytes<Score>(item.item("base").bytes()) else { fail .Notice(BAD_FILE) }
+    move song
+}
+
+priv fn work_analysis(item: Obj, catalog: [Instrument]) needs { Engine, std.Unsafe } fails { Problem } {
+    let .Ok(request) = try std.json.decode_bytes<TakeRequest>(item.item("options").bytes()) else { fail .Notice(BAD_FILE) }
+    let source = item.item("url")
+    let pcm = if source.nil() { samples_of(item.item("pcm")) } else { mono_input(source)? }
+    check_job(item.item("status"))?
+    let model = empty_tracker()
+    if request.mode == "bass" || request.mode == "melody" {
+        model = tracker_at(item.item("root"))?
+    }
+    let contribution = interpret_take(pcm, work_score(item)?, request, catalog, model)?
+    item.set("contribution", data_ref(std.json.encode(contribution)))
+    if contribution.part.take.is_some() && item.item("pcm").nil() { item.set("pcm", sound_data(pcm)) }
+}
+
+priv fn work_recovery(item: Obj, catalog: [Instrument]) needs { Mac, Disk } fails { Problem } {
+    let gate = item.item("gate")
+    let ticket = item.item("ticket").as_int()
+    let bytes = encode_project(work_score(item)?, item.item("media"), .Some(item.item("modified").as_int() == 1), catalog)?
+    let _ = recover_to(gate, ticket, item.item("url"), bytes)?
+}
+
+priv fn work_project(item: Obj, catalog: [Instrument]) needs { Mac, Disk } fails { Problem } {
+    let project = open_project(item.item("url"), catalog)?
+    item.set("base", data_ref(std.json.encode(project.song)))
+    item.set("media", project.media)
+    if project.imported { item.set("imported", number(1)) }
+}
+
+priv fn perform_work(item: Obj) needs { Engine, std.Unsafe } fails { Problem } {
+    check_job(item.item("status"))?
+    let root = item.item("root")
+    let catalog = instrument_list(root)?
+    match item.kind() {
+        "instruments" => {
+            let bank = load_bank(root, catalog.items)?
+            item.set("bank", audio_owner(c"bank", bank.raw.raw()))
+        }
+        "clips" => {
+            let clips = prepare_clips(work_score(item)?, item.item("media"), item.item("cache"), root)?
+            item.set("clips", clips)
+        }
+        "analysis" => work_analysis(item, catalog.items)?
+        "recovery" => work_recovery(item, catalog.items)?
+        "open" => work_project(item, catalog.items)?
+        _ => fail .Notice(BAD_FILE)
+    }
+}
+
+priv fn start_work(inbox: Obj, input: Obj) needs { Engine, std.Unsafe } {
+    let queue = inbox.keep()
+    let item = input.keep()
+    let priority = if item.kind() == "recovery" { -2i64 } else { 0i64 }
+    let work = Workers.task() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        defer queue.drop()
+        defer item.drop()
+        if (try perform_work(item)) is .Err(err) { item.set("error", ns(explanation(err))) }
+        enqueue(queue, item)
+    }
+    defer objc.once_block_release(move work)
+    Workers.submit(Workers.global(priority, 0), work)
+}
+
+priv fn begin_analysis(mut st: Studio, options: TakeRequest, data: Obj, url: Obj, purpose: str) needs { Engine, std.Unsafe } {
+    supersede(mut st.jobs.analysis)
+    let item = work_item(mut st, "analysis", true)
+    item.set("options", data_ref(std.json.encode(options)))
+    item.set("pcm", data)
+    item.set("url", url)
+    item.set("purpose", ns(purpose))
+    st.jobs.analysis.replace(item.item("status"))
+    start_work(st.inbox, item)
+    st.refresh += 1
+}
+
+priv fn finish_analysis(mut st: Studio, item: Obj) needs { Mac } fails { Problem } {
+    if item.item("status") != st.jobs.analysis || item.item("generation").as_int() != st.jobs.generation { return }
+    st.jobs.analysis.clear()
+    let purpose = item.item("purpose").text()
+    if (try job_error(item)) is .Err(e) {
+        let text = explanation(e)
+        if purpose == "capture" { text.push(" Use Record to recover the audio.") }
+        fail .Notice(move text)
+    }
+    let .Ok(result) = try std.json.decode_bytes<Contribution>(item.item("contribution").bytes()) else { fail .Notice(BAD_FILE) }
+    let merged = merge_performance(work_score(item)?, st.book.song, result, st.library.catalog.items)?
+    commit_change(mut st.book, move merged.0, "recording", "", st.library.catalog.items)?
+    if result.part.take is .Some(clip) {
+        st.book.media.set(clip.id, item.item("pcm"))
+        if purpose == "capture" || purpose == "recover" { st.jobs.last_take.clear() }
+    }
+    select_track(mut st.book, merged.1)
+    st.book.subject = merged.1.clone()
+    if purpose == "extract" { open_editor(mut st.book, merged.1) }
+    if result.part.take.is_some() { show(mut st, "Vocal take added", false) }
+    else { show(mut st, "Captured ${result.part.notes.len()} notes", false) }
+}

@@ -1,0 +1,160 @@
+namespace orbita
+
+priv extern service Disk {
+    @indirect fn mkdir(fp: u64, obj: Obj, sel: u64, url: Obj, parents: bool, attrs: Obj, error: u64) -> bool
+    @indirect fn replace(fp: u64, obj: Obj, sel: u64, url: Obj, stage: Obj, backup: Obj, options: u64, result: u64, error: u64) -> bool
+    @indirect fn move_item(fp: u64, obj: Obj, sel: u64, from: Obj, to: Obj, error: u64) -> bool
+    @indirect fn action(fp: u64, obj: Obj, sel: u64, url: Obj, error: u64) -> bool
+    @indirect fn seek(fp: u64, obj: Obj, sel: u64, position: u64, error: u64) -> bool
+    @indirect fn write(fp: u64, obj: Obj, sel: u64, url: Obj, options: u64, error: u64) -> bool
+    @indirect fn mapped(fp: u64, obj: Obj, sel: u64, url: Obj, options: u64, error: u64) -> Obj
+    @indirect fn no_copy(fp: u64, obj: Obj, sel: u64, data: [u8], free_when_done: bool) -> Obj
+    @indirect fn plist(fp: u64, obj: Obj, sel: u64, data: Obj, options: u64, format: u64, error: u64) -> Obj
+    @indirect fn binary(fp: u64, obj: Obj, sel: u64, plist: Obj, format: u64, options: u64, error: u64) -> Obj
+    @indirect fn floats(fp: u64, obj: Obj, sel: u64, @ptr data: [f32], size: u64) -> Obj
+}
+
+priv fn file_manager() -> Obj needs { Mac } { cls(c"NSFileManager").get(c"defaultManager") }
+
+priv fn sound_data(pcm: [f32]) -> Obj needs { Mac, Disk } {
+    let a = cls(c"NSData")
+    let s = sel(c"dataWithBytes:length:")
+    Disk.floats(imp(a, s), a, s, pcm, pcm.len() * 4)
+}
+
+priv fn samples_of(data: Obj) -> Vec<f32> needs { Mac, SoundFile } {
+    let bytes = data.word(c"length")
+    if bytes == 0 || bytes % 4 != 0 { return [] }
+    let out = Vec.filled(bytes / 4, 0.0f32)
+    let _ = SoundFile.load(mut out, data.word(c"bytes"), bytes)
+    out
+}
+
+priv fn has_file(url: Obj) -> bool needs { Mac } {
+    !url.nil() && file_manager().query(c"fileExistsAtPath:", url.get(c"path"))
+}
+
+priv fn folder_at(url: Obj, parents: bool) needs { Mac, Disk } fails { Problem } {
+    let manager = file_manager()
+    let s = sel(c"createDirectoryAtURL:withIntermediateDirectories:attributes:error:")
+    if !Disk.mkdir(imp(manager, s), manager, s, url, parents, Obj {}, 0) { fail .Notice("Could not create the destination folder.") }
+}
+
+priv fn discard_stage(url: Obj) needs { Mac, Disk } {
+    if url.nil() { return }
+    let manager = file_manager()
+    let s = sel(c"removeItemAtURL:error:")
+    let _ = Disk.action(imp(manager, s), manager, s, url, 0)
+}
+
+priv fn safe_name(text: str) -> str {
+    let safe = ""
+    let i = 0u64
+    while i < text.len() {
+        let c = std.text.scalar_at(text, i)
+        if c < 32 || (c >= 127 && c <= 159) || c == 47 || c == 92 || c == 58 { safe.push("-") }
+        else { safe.push_scalar(c) }
+        i += 1
+        while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    }
+    let pos = 0u64
+    for _ in 0..60u64 {
+        if pos >= safe.len() { break }
+        let next = std.text.next_grapheme(safe, pos)
+        if next > 190 { break }
+        pos = next
+    }
+    let name = safe[..pos].clone()
+    if name.replace(".", "").trim().is_empty() { "Untitled" } else { name }
+}
+
+priv fn staging_file(url: Obj) -> Obj needs { Mac } {
+    let ext = url.get(c"pathExtension").text()
+    let name = ".orbita-${uuid()}"
+    url.parent().child(if ext.is_empty() { name.clone() } else { "$name.$ext" })
+}
+
+priv fn commit_file(stage: Obj, destination: Obj) needs { Mac, Disk } fails { Problem } {
+    let manager = file_manager()
+    let ok = if has_file(destination) {
+        let s = sel(c"replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:")
+        Disk.replace(imp(manager, s), manager, s, destination, stage, Obj {}, 0, 0, 0)
+    } else {
+        let s = sel(c"moveItemAtURL:toURL:error:")
+        Disk.move_item(imp(manager, s), manager, s, stage, destination, 0)
+    }
+    if !ok { fail .Notice("Could not replace the destination. Check the folder permissions.") }
+}
+
+// A synchronous borrow avoids copying a potentially large project or WAV.
+// The NSData does not outlive the caller's byte slice and cannot free it.
+priv fn write_file(url: Obj, bytes: [u8], exclusive: bool) needs { Mac, Disk } fails { Problem } {
+    let a = alloc(c"NSData")
+    let init = sel(c"initWithBytesNoCopy:length:freeWhenDone:")
+    let data = Disk.no_copy(imp(a, init), a, init, bytes, false)
+    defer data.drop()
+    let s = sel(c"writeToURL:options:error:")
+    let options = if exclusive { 2u64 } else { 1u64 }
+    if data.nil() || !Disk.write(imp(data, s), data, s, url, options, 0) {
+        fail .Notice("Could not write the file. Check the destination and available space.")
+    }
+}
+
+priv fn system_plist(data: Obj) -> Obj needs { Mac, Disk } {
+    let a = cls(c"NSPropertyListSerialization")
+    let s = sel(c"propertyListWithData:options:format:error:")
+    Disk.plist(imp(a, s), a, s, data, 0, 0, 0)
+}
+
+priv fn open_project(url: Obj, catalog: [Instrument]) -> Project needs { Mac, Disk } fails { Problem } {
+    if !url.flag(c"isFileURL") { fail .Notice(BAD_FILE) }
+    let attrs = file_manager().two(c"attributesOfItemAtPath:error:", url.get(c"path"), Obj {})
+    if attrs.item("NSFileType").text() != "NSFileTypeRegular" || attrs.item("NSFileSize").as_int() > FILE_LIMIT {
+        fail .Notice("Choose an Orbita project or MIDI file up to 750 MB.")
+    }
+    let a = cls(c"NSData")
+    let read = sel(c"dataWithContentsOfURL:options:error:")
+    let data = Disk.mapped(imp(a, read), a, read, url, 1, 0)
+    if data.nil() || data.word(c"length") > FILE_LIMIT { fail .Notice(BAD_FILE) }
+    // Preserve the desktop's support for XML-encoded property lists.
+    if data.word(c"length") == 0 { fail .Notice(BAD_FILE) }
+    let bytes = data.bytes()
+    if bytes.len() > 5 && bytes[0] == '<' {
+        let plist = system_plist(data)
+        if plist.nil() { fail .Notice(BAD_FILE) }
+        let serializer = cls(c"NSPropertyListSerialization")
+        let s = sel(c"dataWithPropertyList:format:options:error:")
+        bytes = Disk.binary(imp(serializer, s), serializer, s, plist, 200, 0, 0).bytes()
+    }
+    let title = url.get(c"URLByDeletingPathExtension").get(c"lastPathComponent").text()
+    decode_project(move bytes, title, catalog)?
+}
+
+priv fn recovery_url() -> Obj needs { Mac } {
+    let list = file_manager().two(c"URLsForDirectory:inDomains:", Obj { raw: 14 }, Obj { raw: 1 })
+    list.get(c"firstObject").child("Orbita Blood").child("Last Session.orbita")
+}
+
+// Each reservation invalidates earlier work, including a background save
+// that is already writing a large recording. Only replacement is serialized.
+priv fn reserve_save(gate: Obj) -> u64 needs { Mac } {
+    let _ = Mac.enter(gate)
+    defer { let _ = Mac.leave(gate) }
+    let ticket = gate.item("generation").as_int() + 1
+    gate.set("generation", number(ticket))
+    ticket
+}
+
+priv fn recover_to(gate: Obj, ticket: u64, url: Obj, data: [u8]) -> bool
+    needs { Mac, Disk } fails { Problem } {
+    if url.nil() { fail .Notice("The session recovery folder is unavailable.") }
+    folder_at(url.parent(), true)?
+    let temporary = staging_file(url)
+    write_file(temporary, data, true)?
+    defer discard_stage(temporary)
+    let _ = Mac.enter(gate)
+    defer { let _ = Mac.leave(gate) }
+    if gate.item("generation").as_int() != ticket { return false }
+    commit_file(temporary, url)?
+    true
+}

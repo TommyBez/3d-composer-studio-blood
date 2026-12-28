@@ -1,0 +1,107 @@
+namespace vocal
+
+test "WORLD transform has conjugate symmetry and unnormalised inverse" {
+    provide { World } {
+        let p = transform(512)
+        let signal = [0.2 * World.cos(i.to_f64() * TAU / 32.0) + 0.3 for i in 0..512u64]
+        let z = bins(512)
+        let result = zeros(512)
+        forward(mut p, signal, mut z)
+        assert (z[0].re - 153.6).abs() < 1.0e-9
+        assert (z[16].re - 51.2).abs() < 1.0e-9
+        inverse(mut p, z, mut result)
+        for i in 0..512u64 { assert (result[i] / 512.0 - signal[i]).abs() < 1.0e-12 }
+    }
+}
+
+test "voice analysis and harmony keep unvoiced samples dry" {
+    provide { World } {
+        let silence = Vec.filled(4900, 0.0f32)
+        let f0 = pitch(silence, 48000)
+        assert f0.len() == 21
+        for f in f0 { assert f == 0.0 }
+        assert tune(silence, f0, f0) == silence
+        let result = harmonize(silence, f0, f0, 1.08, f0, 0.91)
+        assert result.lead == silence && result.harmony == silence
+        assert pitch(silence, 12345).is_empty()
+        assert tune(silence, f0, []).is_empty()
+        assert harmonize(silence, f0, f0, 0.0, [], 0.0).lead.is_empty()
+    }
+}
+
+// Reference samples from the original desktop WORLD and PSOLA pipeline.
+test "vibrato and a rest retain pitch, correction and both formant-shifted voices" {
+    provide { World } {
+        let n = 49856u64
+        let pcm = Vec.filled(n, 0.0f32)
+        let phase = 0.0f64
+        for i in 0..n {
+            let f = 440.0 * (1.0 + 0.027 * World.sin(i.to_f64() * 0.00059))
+            phase += f * TAU / FS
+            let wave = World.sin(phase) + 0.44 * World.sin(2.0 * phase + 0.3)
+                + 0.21 * World.sin(3.0 * phase + 0.7) + 0.04 * World.sin(8.0 * phase)
+            let fade = (i.to_f64() / 1200.0).min((n - i).to_f64() / 850.0).min(1.0)
+            if i / 24000 != 1 { pcm[i] = (0.28 * wave * fade).to_f32() }
+        }
+        let hz = pitch(pcm, 48000)
+        assert hz.len() == 208
+        assert (hz[14] - 450.87316912).abs() < 0.0001 && (hz[57] - 451.56996999).abs() < 0.0001
+        assert (hz[89] - 440.32030706).abs() < 0.0001 && hz[109] == 0.0
+        let natural = tune(pcm, hz, [f * 0.976 for f in hz])
+        assert (natural[7277] + 0.22369732).abs() < 0.00001
+        let up = [f * World.pow(2.0, 4.0 / 12.0) for f in hz]
+        let down = [f * World.pow(2.0, -5.0 / 12.0) for f in hz]
+        let choir = harmonize(pcm, hz, up, 1.08, down, 0.91)
+        assert choir.lead.len() == n && choir.harmony.len() == n
+        assert (choir.lead[10000] + 0.25965667).abs() < 0.0001
+        assert (choir.harmony[15234] - 0.04514514).abs() < 0.0001
+        for i in 26000..44500u64 { assert choir.lead[i] == 0.0 && choir.harmony[i] == 0.0 }
+    }
+}
+
+priv fn pcm_fingerprint(pcm: [f32]) -> str {
+    let bytes: Vec<u8> = []
+    for value in pcm { bytes.push_u32_le(value.to_bits()) }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+// Hashes captured from the desktop WORLD and PSOLA implementations on
+// Apple Silicon. Integer-valued oscillators make the input reproducible.
+// The length crosses an analysis tile boundary and includes a rest.
+test "the complete vocal render matches the desktop samples" {
+    provide { World } {
+        let n = 24961u64
+        let pcm = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            if i >= 11800 && i < 16800 { continue }
+            let wave = ((i % 218).to_f32() - 109.0).abs() - 54.0
+            let color = (((i * 3 + 12) % 218).to_f32() - 109.0).abs() - 54.0
+            pcm[i] = (wave * 5.0 + color) / 1024.0
+        }
+        let hz = pitch(pcm, 48000)
+        let bytes: Vec<u8> = []
+        for f in hz { bytes.push_u64_le(f.to_bits()) }
+        assert std.enc.hex_32(std.crypto.sha256(bytes)) == "1bd3f781cb44998b89a3156f003e7edd9b9aa20a49b699df679965a2e49f89a3"
+        let up = [f * 1.25 for f in hz]
+        let down = [f * 0.75 for f in hz]
+        let corrected = tune(pcm, hz, up)
+        assert pcm_fingerprint(corrected) == "21e5a806e13e52b545dd5baead08ff54709203b93fd6406337e18a03e56f7da0"
+        let pair = harmonize(pcm, hz, up, 1.08, down, 0.91)
+        assert pcm_fingerprint(pair.lead) == "a2eeb08f265b8c5cb2049489535103ea6e7e666b529581135f2924b50a3559e5"
+        assert pcm_fingerprint(pair.harmony) == "d3d77dabb482958be4bd13ecb494c1d1a0f4d56b98f7ff7374cde8a6cf8b3cda"
+    }
+}
+
+test "real FFT round trips both split-radix leaf sizes and block boundaries" {
+    provide { World } {
+        for size in [64u64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072] {
+            let fft = transform(size)
+            let bins_out = bins(size)
+            let samples = [(i % 71).to_f64() / 64.0 - 0.5 for i in 0..size]
+            forward(mut fft, samples, mut bins_out)
+            let output = zeros(size)
+            inverse(mut fft, bins_out, mut output)
+            for i in 0..size { assert (output[i] / size.to_f64() - samples[i]).abs() < 1.0e-12 }
+        }
+    }
+}

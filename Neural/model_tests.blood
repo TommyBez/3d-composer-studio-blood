@@ -1,0 +1,59 @@
+namespace neural
+
+test "Truncated, extra and non-finite model values are rejected" {
+    assert (try silero([])).is_err()
+    assert (try swift_f0([])).is_err()
+    let pitch = Vec.filled(74232,0u8)
+    pitch.push(0)
+    assert (try swift_f0(pitch)).is_err()
+    pitch[2] = 128
+    pitch[3] = 127
+    assert (try swift_f0(pitch[..74232])).is_err()
+    let speech = Vec.filled(1238532,0u8)
+    assert (try silero(speech[..speech.len()-1])).is_err()
+    speech[2] = 255
+    speech[3] = 127
+    assert (try silero(speech)).is_err()
+}
+
+test "The recurrent state belongs to one detector and only accepts a complete finite packet" {
+    let model = silero(Vec.filled(1238532,0u8))?
+    let memory = state()
+    let packet = [0.0f32; 512]
+    assert (try probability(model,mut memory,packet[..511])).is_err()
+    packet[507] = std.f32.NAN
+    assert (try probability(model,mut memory,packet)).is_err()
+    assert memory.context[59] == 0.0
+    packet[507] = 0.36
+    assert probability(model,mut memory,packet)? == 0.5
+    assert memory.context[59] == 0.36 && state().context[59] == 0.0
+}
+
+test "Dilated convolution agrees with individual taps at both padded edges" {
+    let raw: Vec<u8> = []
+    for i in 0..76u64 { raw.push_u32_le(((i.to_f32()-29.0)/13.0).to_bits()) }
+    let bytes = std.bytes.Reader.new(raw)
+    let k = kernel(mut bytes,4,2,3,3,2)?
+    for width in [1u64,9,16,17,31,32,513] {
+        let data = [((i%11).to_f32()-5.0)*0.41 for i in 0..10*width]
+        let image = from_channels(data,2,5,width)
+        let result = convolve(image,k,5,[],false)
+        for channel in 0..4u64 {
+            for y in 0..5u64 {
+                let base = (channel*5+y)*result.stride
+                assert result.data[base] == 0.0 && result.data[base+width+1] == 0.0
+                for t in 0..width {
+                    let sum = 0.0f32
+                    for i in 0..18u64 {
+                        let row = y+(i%9)/3*2
+                        let col = t+i%3
+                        if row < 2 || row >= 7 || col < 1 || col > width { continue }
+                        let weight = ((channel*18+i).to_f32()-29.0)/13.0
+                        sum = weight.fma(data[((i/9)*5+row-2)*width+col-1],sum)
+                    }
+                    assert result.data[base+1+t] == sum+k.bias[channel]
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,152 @@
+namespace orbita
+
+priv fn key_label(event: Obj, code: u64) -> str needs { Mac } {
+    match code {
+        49 => "Space"
+        36 | 76 => "Return"
+        53 => "Esc"
+        51 | 117 => "Delete"
+        _ => event.get(c"charactersIgnoringModifiers").get(c"lowercaseString").text()
+    }
+}
+
+priv fn default_panel_action(p: Panel) -> str {
+    match p.kind {
+        "rename" => "renameProject"
+        "harmony" => "applyHarmony"
+        "library" | "instrument" => "choose"
+        "tempo" => "setTempo"
+        "export" => "deliver"
+        "settings" => "dismiss"
+        _ => ""
+    }
+}
+
+priv fn key_down(mut ui: Interface, mut st: Studio, event: Obj) -> bool needs { Desktop, std.Unsafe } fails { Problem } {
+    let code = event.word(c"keyCode")
+    let flags = event.word(c"modifierFlags")
+    let control = (flags & CTRL) != 0
+    let cmd = (flags & CMD) != 0
+    let option = (flags & ALT) != 0
+    let shift = (flags & SHIFT) != 0
+    let key = key_label(event,code)
+    let command = pressed(ui.commands,key,flags)
+    let picker = ui.panel.kind == "instrument" || ui.panel.kind == "library"
+    if key == "Esc" {
+        run_command(mut ui,mut st,"escape")
+        return true
+    }
+    if picker && !cmd && !control && (code == 125 || code == 126) {
+        select_result(mut ui.panel,st.library,code == 125)
+        invalidate(mut ui,TILE_PANEL)
+        return true
+    }
+    if typing(ui) {
+        if ui.field.native.get(c"currentEditor").flag(c"hasMarkedText") { return false }
+        if cmd && edit_text(ui,command) { sync_text(mut ui,mut st); return true }
+        if key == "Return" && !option && !shift {
+            let kind = ui.field.kind.clone()
+            if kind == "secret" { run_command(mut ui,mut st,"saveKey"); return true }
+            end_field(mut ui,mut st,true)?
+            if kind == "composer" { run_command(mut ui,mut st,"submit") }
+            else if kind != "trackName" { run_command(mut ui,mut st,default_panel_action(ui.panel)) }
+            return true
+        }
+        if code == 48 { end_field(mut ui,mut st,true)?; return true }
+        if !cmd || !ui.panel.kind.is_empty() { return false }
+    }
+    if !ui.panel.kind.is_empty() {
+        if key == "Return" { run_command(mut ui,mut st,default_panel_action(ui.panel)); return true }
+        if ui.panel.kind == "expression" && key == "Space" {
+            run_command(mut ui,mut st,"playNote")
+            return true
+        }
+        if picker && !cmd && !control && (code == 48 || key.len() == 1) {
+            focus_text(mut ui,st,"search")?
+            return code == 48
+        }
+        return !cmd
+    }
+    if !cmd && !control && code >= 123 && code <= 126 {
+        arrow_key(mut st,code,shift,option)?
+        invalidate_all(mut ui)
+        return true
+    }
+    if command.is_empty() { return false }
+    if !event.flag(c"isARepeat") { run_command(mut ui,mut st,command) }
+    true
+}
+
+priv fn mouse_event(mut ui: Interface, mut st: Studio, event: Obj, kind: u64, projection: bool) -> bool
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let pos = event.pair(c"locationInWindow")
+    let height = if projection { ui.projection.height } else { ui.main.height }
+    let p = xy(pos.x,height-pos.y)
+    let down = kind == 1 || kind == 3
+    let flags = event.word(c"modifierFlags")
+    let ctrl = (flags & CTRL) != 0
+    if !projection && typing(ui) && ui.field.box.contains(p) && (down || ui.drag.target.action.is_empty()) { return false }
+    if kind == 22 || kind == 30 {
+        let mag = kind == 30
+        let scale = if mag || event.flag(c"hasPreciseScrollingDeltas") { 1.0f64 } else { 15.0f64 }
+        let dx = if mag { 0.0f64 } else { event.double(c"scrollingDeltaX")*scale }
+        let dy = if mag { 0.0f64 } else { event.double(c"scrollingDeltaY")*scale }
+        let zoom = if mag { event.double(c"magnification") } else { 0.0f64 }
+        scroll_workspace(mut ui,mut st,p,dx,dy,zoom,projection)
+        return true
+    }
+    let free = ui.drag.target.action.is_empty()
+    if free && p.x < 81.0 && p.y < (if projection { 30.0f64 } else { 56.0f64 }) {
+        if !projection && kind == 5 && !ui.highlighted.action.is_empty() { clear_hover(mut ui); pointer_cursor(ui) }
+        return false
+    }
+    if kind == 5 {
+        if !projection && free { change_hover(mut ui,p); pointer_cursor(ui) }
+        return false
+    }
+    let twice = (kind == 1 || kind == 2) && event.word(c"clickCount") > 1
+    // In the piano roll Control bypasses snapping for the entire drag,
+    // including the initial press. Only a true secondary click deletes.
+    let secondary = ctrl && kind == 1 && (projection || target_at(ui,p).action != "grid")
+    let click = Click { point: p, option: (flags & ALT) != 0, shift: (flags & SHIFT) != 0,
+                        ctrl, twice, right: kind == 3 || secondary }
+    if down {
+        let win = event.get(c"window")
+        if !st.testing && !win.flag(c"isKeyWindow") { win.send(c"makeKeyWindow") }
+        if !projection && ui.layout.top.contains(p) && target_at(ui,p).action.is_empty() {
+            if twice { win.put(c"performZoom:",Obj {}) }
+            else if !st.testing { win.put(c"performWindowDragWithEvent:",event) }
+            return true
+        }
+        press_workspace(mut ui,mut st,click,projection)?
+    } else if kind == 6 && !free {
+        motion(mut ui,mut st,click)?
+    } else if kind == 2 && !free {
+        release_workspace(mut ui,mut st,click)?
+        if !projection { change_hover(mut ui,p); pointer_cursor(ui) }
+    } else { return false }
+    true
+}
+
+priv fn handle_event(mut ui: Interface, mut st: Studio, event: Obj) -> bool needs { Desktop, std.Unsafe } fails { Problem } {
+    let win = event.get(c"window")
+    let projection = !win.nil() && win == ui.projection.window
+    if win != ui.main.window && !projection { return false }
+    let kind = event.word(c"type")
+    match kind {
+        10 => key_down(mut ui,mut st,event)?
+        1 | 2 | 3 | 5 | 6 | 22 | 30 => mouse_event(mut ui,mut st,event,kind,projection)?
+        _ => false
+    }
+}
+
+priv fn send_event(mut ui: Interface, mut st: Studio, event: Obj) needs { Desktop, std.Unsafe } {
+    if event.nil() { return }
+    if is_pulse(event) { return }
+    match try handle_event(mut ui,mut st,event) {
+        .Ok(handled) => if !handled { app().put(c"sendEvent:",event) }
+        .Err(err) => { ui.drag = Drag {}; action_error(mut ui,mut st,err) }
+    }
+    sync_text(mut ui,mut st)
+}
+

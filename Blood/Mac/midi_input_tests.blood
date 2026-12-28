@@ -1,0 +1,89 @@
+namespace orbita
+
+priv extern service MidiFixture {
+    @c_symbol("kMIDIPropertyPrivate") fn hidden() -> std.ffi.Ptr<Obj>
+    fn source(client: u32, name: Obj, protocol: i32, mut endpoint: u32) -> i32 = "MIDISourceCreateWithProtocol"
+    fn set(src: u32, key: Obj, value: i32) -> i32 = "MIDIObjectSetIntegerProperty"
+    fn get(src: u32, key: Obj, mut value: i32) -> i32 = "MIDIObjectGetIntegerProperty"
+    fn deliver(src: u32, list: u64) -> i32 = "MIDIReceivedEventList"
+    fn close(src: u32) -> i32 = "MIDIEndpointDispose"
+    fn init(list: u64, protocol: i32) -> u64 = "MIDIEventListInit"
+    fn add(list: u64, size: u64, packet: u64, stamp: u64, count: u64, @ptr words: [u32]) -> u64 = "MIDIEventListAdd"
+}
+
+test "Core MIDI native packets, sustain, recording across loop and hot unplug" {
+    provide { std.Unsafe } { provide { Mac, MidiFixture, audio.Heap, audio.Math, audio.Words } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let catalog = test_catalog()
+        let b = new_book(Score {}, Obj {}, Obj {}, false)
+        defer close_book(mut b)
+        choose_sound(mut b, "piano", "", catalog)?
+        let bank = audio.bank_create()
+        defer audio.bank_free(bank)
+        let p = open_player(bank)?
+        defer close_player(mut p)
+        let k = Keyboard {}
+        let inbox = array()
+        let data = cls(c"NSMutableData").indexed(c"dataWithLength:", 1024)
+        let list = data.word(c"mutableBytes")
+        let begin = MidiFixture.init(list, 1)
+        let first = MidiFixture.add(list, 1024, begin, 1, 3, [0x20903c64, 0x20b0407f, 0x20803c40])
+        assert first != 0
+        let last = MidiFixture.add(list, 1024, first, 2, 2, [0x20b04000, 0x20904040])
+        assert last != 0
+        process_midi(list, inbox)
+        assert inbox.count() == 5
+        b.record_midi = true
+        audio.play(p.device, true)
+        audio.seek(p.device, 372000)
+        for _ in 0..3u64 { receive_midi(mut k, mut b, p, dequeue(inbox).token(), catalog)? }
+        assert k.notes.len() == 1 && k.sustain && k.deferred.contains(60)
+        assert b.song.tracks[0].notes.is_empty()
+        audio.seek(p.device, 12000)
+        for _ in 0..2u64 { receive_midi(mut k, mut b, p, dequeue(inbox).token(), catalog)? }
+        assert b.song.tracks[0].notes.len() == 1 && !k.sustain
+        let n = b.song.tracks[0].notes[0].clone()
+        assert n.pitch == 60 && n.velocity == 100 && n.at == 15.5 && n.length == 1.0
+        audio.seek(p.device, 24000)
+        lift_keys(mut k, mut b, p, true, catalog)?
+        assert b.song.tracks[0].notes[0].pitch == 64 && k.notes.is_empty()
+        assert b.before.len() == 2
+        let _ = history_step(mut b, false)?
+        assert b.song.tracks[0].notes.is_empty()
+    } }
+}
+
+// No enumeration of hardware. Only the test's own private endpoint is
+// connected, and only after Core MIDI has acknowledged its visibility.
+test "Core MIDI delivers a private virtual keyboard through the production input port" {
+    provide { std.Unsafe } { provide { Mac, MidiIn, MidiFixture, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let inbox = array()
+        let input = create_midi_port(inbox)
+        defer close_midi(mut input)
+        assert input.client != 0 && input.port != 0 && input.connected.is_empty()
+        let endpoint = 0u32
+        assert MidiFixture.source(input.client,ns("Orbita local test"),1,mut endpoint) == 0
+        defer { let _ = MidiFixture.close(endpoint) }
+        let hidden = MidiFixture.hidden().read()
+        assert MidiFixture.set(endpoint,hidden,1) == 0
+        let value = 0i32
+        assert MidiFixture.get(endpoint,hidden,mut value) == 0 && value == 1
+        assert MidiIn.connect(input.port,endpoint,0) == 0
+        defer { let _ = MidiIn.disconnect(input.port,endpoint) }
+        let data = cls(c"NSMutableData").indexed(c"dataWithLength:",1024)
+        let list = data.word(c"mutableBytes")
+        let begin = MidiFixture.init(list,1)
+        let notes = [0x20903c64u32,0x20b0407f,0x20803c40,0x20b04000,0x20914040,0x20814000]
+        let stamp = Mac.ticks()
+        let last = MidiFixture.add(list,1024,begin,stamp,notes.len(),notes)
+        assert last != 0 && MidiFixture.deliver(endpoint,list) == 0
+        for word in notes {
+            let item = take_notice(inbox)
+            while item.kind() == "midiSetup" { item = take_notice(inbox) }
+            assert item.kind() == "midi" && item.token() == word.to_u64()
+        }
+    } }
+}

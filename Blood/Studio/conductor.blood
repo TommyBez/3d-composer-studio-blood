@@ -1,0 +1,176 @@
+namespace orbita
+
+priv struct Conductor {
+    session: Obj
+    inbox: Obj
+    affinity: str
+    serial: u64 = 0
+    prompt: str = ""
+    transcript: str = ""
+    current: Option<Request> = .None
+    task: Obj = Obj {}
+    token: u64 = 0
+    utterance: Vec<f32> = []
+    voices: Vec<Recognition> = []
+    hands_free: bool = false
+}
+
+priv struct Change {
+    applied: bool = false
+    message: str = ""
+    actions: Vec<Instruction> = []
+    utterance: Vec<f32> = []
+}
+
+priv struct Recognition {
+    token: u64
+    until: f64
+    socket: Obj
+    outgoing: Obj
+    sending: bool = false
+    closed: bool = false
+    ready: bool = false
+    text: str = ""
+    utterance: Vec<f32> = []
+    taps: Vec<f32>
+    past: Vec<f32>
+}
+
+priv fn new_conductor(session: Obj, inbox: Obj) -> Conductor needs { Mac } {
+    Conductor { session: session.keep(), inbox: inbox.keep(), affinity: uuid() }
+}
+
+priv fn capture_label(mode: str) -> str {
+    match mode {
+        "melody" => "Sing a melody"
+        "rhythm" => "Sing a rhythm"
+        "bass" => "Sing a bass line"
+        "vocal" => "Record vocals"
+        _ => "Voice commands"
+    }
+}
+
+priv fn describe_action(action: Instruction) -> str {
+    match action.kind {
+        "record" | "hum" => capture_label(action.mode)
+        "play" => "Playing"
+        "pause" => "Paused"
+        "stop" => "Stopped"
+        "rewind" => "Back to the start"
+        "undo" => "Undo"
+        "redo" => "Redo"
+        "stoplistening" => "Microphone off"
+        _ => ""
+    }
+}
+
+priv fn summarize_change(before: Score, change: Draft) -> str {
+    let next = change.session
+    let entries: Vec<str> = []
+    let added: Vec<str> = []
+    let changed: Vec<str> = []
+    for t in next.tracks {
+        if track_index(before, t.id) is .Some(i) {
+            if before.tracks[i] != t { changed.push(t.name.clone()) }
+        } else { added.push(t.name.clone()) }
+    }
+    if !added.is_empty() {
+        let names = if added.len() > 2 { "${added.len()} tracks" } else { std.text.join(added, " & ") }
+        entries.push("Added $names")
+    }
+    if before.bpm != next.bpm { entries.push("${short_number(next.bpm)} BPM") }
+    if before.chords != next.chords { entries.push("${next.chords.len()} bars") }
+    if !changed.is_empty() {
+        let names = if changed.len() > 2 { "${changed.len()} tracks" } else { std.text.join(changed, " & ") }
+        entries.push("Updated $names")
+    }
+    if !entries.is_empty() { return std.text.join(entries, " · ") }
+    if !change.actions.is_empty() { return describe_action(change.actions[0]) }
+    if next == before { "No changes" } else { "Updated the arrangement" }
+}
+
+priv fn composing(c: Conductor) -> bool { c.current.is_some() }
+
+priv fn compose(mut c: Conductor, b: Book, rules: str, text: str, key: str, move pcm: Vec<f32>)
+    needs { Mac, Network, objc.BlockRuntime } fails { Problem } {
+    let prompt = text.trim()
+    if composing(c) || prompt.is_empty() { return }
+    if c.session.nil() { fail .Notice(BUSY) }
+    if prompt.len() > 12000 { fail .Notice("Enter a shorter musical request.") }
+    let ids = if b.workspace.editor && b.workspace.tab == "piano" { b.selection.items() } else { [] }
+    let input = edit_request(b.song, b.selected, ids, [])
+    let body = composer_message(input, b.subject, prompt, rules)
+    c.serial += 1
+    let task = start_post(c.session, message_request(body, key, c.affinity), c.inbox, c.serial)
+    if task.nil() { fail .Notice(BUSY) }
+    c.task.replace(task)
+    c.token = c.serial
+    c.current = .Some(move input)
+    if pcm.is_empty() { c.prompt = "" }
+    c.transcript = move prompt
+    c.utterance = move pcm
+}
+
+priv fn apply_reply(mut b: Book, current: Request, response: Obj, catalog: [Instrument])
+    -> Change needs { Mac } fails { Problem } {
+    let code = response.item("status").as_int().to_i64()
+    let data = response.item("data")
+    check_gateway(code, data.word(c"length"))?
+    let plan = completion(data.bytes(), code, current.session, b.song, catalog, current.selected, current.selection)?
+    let result = Change { applied: true, message: summarize_change(b.song, plan), actions: move plan.actions }
+    commit_change(mut b, move plan.session, "composer edit", "", catalog)?
+    if plan.subject is .Some(subject) && track_index(b.song, subject).is_some() {
+        b.subject = subject.clone()
+        if b.selected == current.selected { select_track(mut b, subject) }
+    }
+    if current.session.tracks.is_empty() && !b.song.tracks.is_empty() && result.actions.is_empty() {
+        result.actions.push(Instruction { kind: "play" })
+    }
+    result
+}
+
+priv fn accept_reply(mut c: Conductor, mut b: Book, response: Obj, catalog: [Instrument])
+    -> Change needs { Mac } fails { Problem } {
+    if response.token() != c.token || response.kind() != "reply" { return Change {} }
+    let .Some(current) = std.mem.replace(mut c.current, .None) else { return Change {} }
+    c.task.clear()
+    c.token = 0
+    let text = std.mem.replace(mut c.transcript, "")
+    let pcm = std.mem.replace(mut c.utterance, [])
+    match try apply_reply(mut b, current, response, catalog) {
+        .Err(e) => {
+            if c.prompt.is_empty() { c.prompt = move text }
+            fail .Notice(explanation(e))
+        }
+        .Ok(reply) => Change { utterance: move pcm, ..reply }
+    }
+}
+
+priv fn finish_recognition(mut r: Recognition, normal: bool) needs { Mac, Network } {
+    close_socket(r.socket, normal)
+    r.socket.clear()
+    r.outgoing.clear()
+}
+
+priv fn stop_dialogue(mut c: Conductor) needs { Mac, Network } {
+    c.hands_free = false
+    for v in mut c.voices { finish_recognition(mut v, false) }
+    c.voices.clear()
+    if !composing(c) { c.transcript = "" }
+}
+
+priv fn cancel_composition(mut c: Conductor) needs { Mac, Network } {
+    c.task.send(c"cancel")
+    c.task.clear()
+    c.current = .None
+    c.token = 0
+    c.utterance.clear()
+    stop_dialogue(mut c)
+}
+
+priv fn close_conductor(mut c: Conductor) needs { Mac, Network } {
+    cancel_composition(mut c)
+    c.session.send(c"invalidateAndCancel")
+    c.session.clear()
+    c.inbox.clear()
+}

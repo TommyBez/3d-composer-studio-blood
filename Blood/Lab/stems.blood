@@ -1,0 +1,76 @@
+namespace orbita
+
+priv fn stem_check(lab: Lab, variation: u64) needs { Engine, std.Unsafe } fails { Problem } {
+    let target = lab.out.child("Stems-$variation")
+    let folder = staging_file(target)
+    defer discard_stage(folder)
+    folder_at(folder,false)?
+    let loops = if variation == 1 { 2i64 } else { 1i64 }
+    let seamless = variation != 1 && variation != 3
+    let song = lab.library.examples[0].song.clone()
+    let catalog = lab.library.catalog.items
+    let clips = Obj {}
+    if variation == 1 {
+        song.tracks[1].mute = true
+        song.master = 1.0
+        song.bpm = 127.0
+        song.duck = 1.0
+        for t in mut song.tracks { t.level = 1.0 }
+    } else if variation == 2 {
+        for i in 0..song.tracks.len() {
+            song.tracks[i].solo = i == 0 || i == 4
+            song.tracks[i].reverb = 0.0
+            song.tracks[i].delay = 0.0
+        }
+    } else if variation >= 3 {
+        let path = if variation == 5 { "Backlit.orbita" } else { "After Hours.orbita" }
+        let p = open_project(lab.out.child(path),catalog)?
+        song = move p.song
+        clips = prepare_clips(song,p.media,Obj {},lab.library.root)?
+    }
+    let stems = render_stems(song,catalog,lab.bank.raw,clips,loops,seamless,folder,Obj {})?
+    let reference = bounce(song,catalog,lab.bank.raw,clips,loops,seamless,Obj {})?
+    let length = reference.left.len()
+    let count = 1u64
+    let solo = has_solo(song)
+    for t in song.tracks { if !t.mute && (!solo || t.solo) { count += 1 } }
+    if stems.len() != count || !stems[count-1].ends_with("Shared FX.wav") { fail .Notice("Missing stems or effects.") }
+    let left = Vec.filled(length,0.0f64)
+    let right = Vec.filled(length,0.0f64)
+    let wet = 0.0f32
+    for i in 0..count {
+        if variation == 1 && stems[i].contains("Finger Bass") { fail .Notice("Muted bass leaked into the export.") }
+        let src = read_stereo(folder.child(stems[i]))?
+        if src.left.len() != length { fail .Notice("Stem duration mismatch.") }
+        let peak = 0.0f32
+        for j in 0..length {
+            left[j] += src.left[j].to_f64()
+            right[j] += src.right[j].to_f64()
+            peak = peak.max(src.left[j].abs()).max(src.right[j].abs())
+        }
+        if i+1 == count { wet = peak }
+        else if peak < 0.00001 { fail .Notice("An audible track produced a silent stem.") }
+    }
+    let abs_peak = 0.0f64
+    let rms = 0.0f64
+    for j in 0..length {
+        let a = reference.left[j].to_f64()-left[j]
+        let b = reference.right[j].to_f64()-right[j]
+        abs_peak = abs_peak.max(a.abs()).max(b.abs())
+        rms += a*a+b*b
+    }
+    let db = 20.0*MacMath.log10(abs_peak.max(1.0e-14))
+    let correct = if variation == 2 { wet < 0.000003 } else { wet > 0.0001 }
+    if db >= -126.0 || !rms.is_finite() || !correct { fail .Notice("The stems did not reproduce the mix.") }
+    report("Stems $variation   ${song.title}   $count files   $length frames   null peak ${fixed_decimal(db,2)} dBFS")
+    commit_file(folder,target)?
+}
+
+priv fn check_stems(lab: Lab) needs { Engine, std.Unsafe } fails { Problem } {
+    for i in 0..6u64 {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        stem_check(lab,i)?
+    }
+}
+

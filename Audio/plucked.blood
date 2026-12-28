@@ -1,0 +1,1592 @@
+namespace audio
+
+// The brief noise of a finger, a plectrum, a hammer or a damper.
+@derive(Copy)
+priv struct Burst {
+    filter: Filter
+    level: f32
+    keep: f32
+}
+
+priv fn Burst.new(b: Touch, elapsed: f32, rate: f32) -> Burst needs { Math } {
+    Burst {
+        filter: Filter.new(b.hz.min(0.42 * rate), b.q, rate),
+        level: b.level * Math.exp((-elapsed / b.seconds)),
+        keep: pole(b.seconds, rate),
+    }
+}
+
+priv fn Burst.render(mut voice: Burst, mut noise: Noise, mut left: [f32; 32], mut right: [f32; 32]) {
+    for i in 0..CHUNK {
+        let x = voice.filter.tick(noise.next() * voice.level).1
+        left[i] += x
+        right[i] += x
+        voice.level *= voice.keep
+    }
+}
+
+@derive(Copy)
+priv struct Touch {
+    hz: f32
+    q: f32
+    level: f32
+    seconds: f32
+}
+
+priv fn touch(hz: f32, q: f32, level: f32, seconds: f32) -> Touch {
+    Touch {
+        hz,
+        q,
+        level,
+        seconds,
+    }
+}
+
+// Three pairs of sine operators, as in the first digital pianos: a tine at a
+// high harmonic and two detuned bodies whose brightness follows the key.
+@derive(Copy)
+priv struct Operators {
+    phase: [simd<f32, 4>; 2]
+    speed: [simd<f32, 4>; 2]
+    index: simd<f32, 4>
+    index_keep: simd<f32, 4>
+    level: simd<f32, 4>
+    level_keep: simd<f32, 4>
+    pan: simd<f32, 4>
+}
+
+priv fn Operators.new(n: Note, bite: f32) -> Operators needs { Math } {
+    // The highest keys need a lower tine to stay below the audible limit.
+    let tine = (17600.0 / n.hz - 1.0).floor().clamp(3.0, 14.0)
+    let register = Math.pow((n.hz / 261.6), -0.35)
+    let detune = 0.6 + 4.2 * n.motion
+    let ratio = [1.0f32, cents(detune), cents(-detune), 0.0]
+    let modulator = [tine, 1.0, cents(-1.4 * detune), 0.0]
+    let decay = [1.5f32, 1.9, 1.3, 1.0]
+    let fall = [0.17f32, 0.62, 0.95, 1.0]
+    let dull = (1500.0 / n.hz).min(1.0)
+    let index = [
+        0.10f32 * bite * bite,
+        0.31 * Math.pow(bite, 1.4) * dull,
+        0.17 * bite * dull,
+        0.0,
+    ]
+    let level = [0.62f32, 0.56, 0.5, 0.0]
+    let phase = [splat(0.0); 2]
+    let speed = phase
+    for j in 0..2u64 {
+        let ratios = if j == 0 { ratio } else { modulator }
+        let start = [0.0f32; 4]
+        for i in 0..4u64 {
+            start[i] = (ratios[i].to_f64() * n.hz.to_f64() * n.elapsed.to_f64()).fract().to_f32()
+        }
+        phase[j] = quad(start)
+        speed[j] = quad(ratios) * splat(n.hz) / splat(n.rate)
+    }
+    for i in 0..4u64 {
+        decay[i] *= register
+        fall[i] *= register
+        index[i] *= Math.exp(-n.elapsed / fall[i])
+        level[i] *= Math.exp(-n.elapsed / decay[i])
+        fall[i] = pole(fall[i], n.rate)
+        decay[i] = pole(decay[i], n.rate)
+    }
+    Operators {
+        phase, speed, index: quad(index), index_keep: quad(fall)
+        level: quad(level), level_keep: quad(decay)
+        pan: quad([0.0, 0.7 * n.motion, -0.7 * n.motion, 0.0]),
+    }
+}
+
+priv fn Operators.render(mut voice: Operators, mut left: [f32; 32], mut right: [f32; 32]) {
+    for i in 0..CHUNK {
+        let modulator = sines(step4(mut voice.phase[1], voice.speed[1])) * voice.index
+        let tone = sines(step4(mut voice.phase[0], voice.speed[0]) + modulator) * voice.level
+        let sum = sums(tone, tone * voice.pan)
+        left[i] += sum.0 - sum.1
+        right[i] += sum.0 + sum.1
+        voice.index = voice.index * voice.index_keep
+        voice.level = voice.level * voice.level_keep
+    }
+}
+
+// Everything an instrument decides about a note.
+@derive(Copy)
+priv struct Design {
+    spectrum: Spectrum
+    operators: Option<Operators>
+    // Attack and release times in seconds, and loudness.
+    rise: f32
+    release: f32
+    gain: f32
+    click: Touch
+    stop: Touch
+    // Initial sharpness in cents and the time it takes to settle.
+    bend: (f32, f32)
+    // The pitch can follow a slide or a sung gesture. Keys and bars cannot.
+    slides: bool
+    // Cents, cycles per second, seconds before it opens.
+    vibrato: (f32, f32, f32)
+    tremolo: (f32, f32)
+    // Level of the signal in the pickup and its distance from the centre.
+    drive: f32
+    skew: f32
+    // When the late strings start, and where the partials of the first one are.
+    delay: f32
+    first: u64
+    // How hard, bright and close to the bridge the hand plays, 1 at rest.
+    hard: f32
+    // Fixed character of this key, then of this single stroke.
+    key: Noise
+    stroke: Noise
+}
+
+// A string, described by what the ear recognises.
+@derive(Copy)
+priv struct Course {
+    // Where it is excited and heard, as a fraction of its length.
+    position: f32
+    pickup: f32
+    slope: f32
+    // Above this frequency the finger, plectrum or hammer is too wide.
+    contact: f32
+    stiffness: f32
+    // Decay of the fundamental, and frequency that halves it.
+    sustain: f32
+    loss: f32
+    top: f32
+    // Partials heard on both planes of vibration, and their beating.
+    planes: u64
+    split: f32
+    width: f32
+    body: [(f32, f32, f32)]
+    floor: f32
+}
+
+// Resonances of the bodies: frequency, sharpness and gain.
+priv const CLASSICAL: [(f32, f32, f32); 6] = [
+    (98.0, 9.0, 1.3),
+    (204.0, 11.0, 1.7),
+    (246.0, 14.0, 0.8),
+    (408.0, 9.0, 0.8),
+    (640.0, 6.0, 0.5),
+    (1120.0, 3.0, 0.4),
+]
+
+priv const DREADNOUGHT: [(f32, f32, f32); 6] = [
+    (104.0, 8.0, 1.4),
+    (188.0, 10.0, 1.5),
+    (223.0, 12.0, 0.7),
+    (385.0, 8.0, 0.6),
+    (710.0, 4.0, 0.45),
+    (2700.0, 1.6, 0.9),
+]
+
+priv const HEAD: [(f32, f32, f32); 5] = [
+    (270.0, 4.0, 0.8),
+    (440.0, 5.0, 1.1),
+    (790.0, 3.2, 1.6),
+    (1230.0, 3.4, 1.4),
+    (2350.0, 1.8, 1.3),
+]
+
+priv const TEARDROP: [(f32, f32, f32); 5] = [
+    (196.0, 7.0, 0.9),
+    (415.0, 8.0, 1.4),
+    (560.0, 8.0, 0.9),
+    (980.0, 4.0, 1.1),
+    (2900.0, 1.7, 1.2),
+]
+
+priv const SOPRANO: [(f32, f32, f32); 4] = [
+    (258.0, 7.0, 1.5),
+    (412.0, 8.0, 1.6),
+    (590.0, 7.0, 0.7),
+    (1010.0, 4.0, 0.6),
+]
+
+priv const GOURD: [(f32, f32, f32); 5] = [
+    (128.0, 6.0, 0.7),
+    (270.0, 6.0, 0.9),
+    (610.0, 4.0, 0.8),
+    (1450.0, 2.4, 1.2),
+    (2800.0, 2.0, 1.3),
+]
+
+priv const PAULOWNIA: [(f32, f32, f32); 4] = [
+    (146.0, 6.0, 0.7),
+    (292.0, 7.0, 1.3),
+    (530.0, 5.0, 1.2),
+    (1080.0, 3.0, 0.7),
+]
+
+priv const LUTE: [(f32, f32, f32); 5] = [
+    (102.0, 6.0, 1.4),
+    (168.0, 7.0, 1.5),
+    (305.0, 7.0, 1.2),
+    (480.0, 6.0, 0.7),
+    (890.0, 4.0, 0.4),
+]
+
+priv const ZITHER: [(f32, f32, f32); 4] = [
+    (210.0, 6.0, 0.9),
+    (430.0, 6.0, 1.0),
+    (880.0, 4.0, 0.8),
+    (2100.0, 2.0, 0.9),
+]
+
+priv const VIOLINS: [(f32, f32, f32); 5] = [
+    (110.0, 5.0, 0.9),
+    (278.0, 9.0, 1.4),
+    (460.0, 9.0, 1.3),
+    (560.0, 9.0, 0.9),
+    (1100.0, 4.0, 0.5),
+]
+
+priv const SPINET: [(f32, f32, f32); 4] = [
+    (150.0, 5.0, 0.4),
+    (340.0, 5.0, 0.5),
+    (1500.0, 2.0, 0.6),
+    (3400.0, 1.4, 1.0),
+]
+
+priv const SALOON: [(f32, f32, f32); 5] = [
+    (118.0, 5.0, 0.4),
+    (245.0, 5.0, 0.6),
+    (520.0, 4.0, 0.8),
+    (1300.0, 2.0, 0.9),
+    (2600.0, 1.8, 0.7),
+]
+
+priv const DOUBLE: [(f32, f32, f32); 6] = [
+    (61.0, 6.0, 0.9),
+    (104.0, 8.0, 1.6),
+    (152.0, 8.0, 0.9),
+    (215.0, 7.0, 0.8),
+    (520.0, 4.0, 0.5),
+    (880.0, 3.0, 0.3),
+]
+
+priv fn radiated(body: [(f32, f32, f32)], floor: f32, hz: f32) -> f32 {
+    if body.len() == 0 { return 1.0 }
+    let first = body[0]
+    let modes = 0.0f32
+    for (f, q, g) in body { modes += g / (1.0 + square(q * (hz / f - f / hz))).sqrt() }
+    // A box cannot push air below its first resonance.
+    (floor + modes) / (1.0 + fourth_power((0.62 * first.0 / hz)))
+}
+
+priv fn Design.envelope(mut d: Design, rise: f32, release: f32, gain: f32) {
+    d.rise = rise
+    d.release = release
+    d.gain = gain
+}
+
+priv fn Design.new(n: Note) -> Design needs { Math } {
+    let hard = Math.exp2((1.9 * (n.touch - 0.5) + 1.5 * (n.v - 0.8)))
+    Design {
+        spectrum: Spectrum {
+            list: [Partial {
+                hz: 0.0,
+                level: 0.0,
+                decay: 1.0,
+                pan: 0.0,
+                phase: 0.0,
+                late: false,
+            }; 128],
+            count: 0,
+            top: 0.45 * n.rate,
+            late: false,
+        },
+        operators: .None,
+        rise: 0.0012,
+        release: 0.25,
+        gain: 0.2,
+        click: touch(1000.0, 0.7, 0.0, 0.004),
+        stop: touch(700.0, 0.7, 0.0, 0.01),
+        bend: (0.0, 0.05),
+        slides: false,
+        vibrato: (0.0, 5.3, 0.3),
+        tremolo: (0.0, 5.0),
+        drive: 0.0,
+        skew: 0.0,
+        delay: 0.0,
+        first: 0,
+        hard,
+        key: Noise { state: (n.midi + 1).wrapping_mul(3767529413) | 1 },
+        stroke: Noise { state: n.seed },
+    }
+}
+
+// The case, struck by the same gesture that moves the string.
+priv fn Design.knock(mut voice: Design, body: [(f32, f32, f32)], level: f32, ring: f32) {
+    for (hz, q, gain) in body {
+        let pan = 0.3 * voice.key.next()
+        let phase = 0.1 * voice.stroke.next()
+        voice.spectrum
+            .add(hz, level * gain, ring * q / hz, pan, phase)
+    }
+}
+
+priv fn comb(k: f32, at: f32) -> f32 {
+    let x = sine(0.5 * k * at)
+    (x * x + 0.012).sqrt().copysign(x)
+}
+
+priv fn Design.string(mut voice: Design, s: Course, hz: f32, level: f32) needs { Math } {
+    // The fundamental keeps the pitch of the key on a stiff string.
+    // A soft stroke is duller all along the spectrum, not only at its end.
+    let contact = s.contact * voice.hard
+    let slope = s.slope * Math.pow(voice.hard, -0.3)
+    // The notes of a chord must not all push the bridge the same way.
+    let start = 0.21 + 0.35 * voice.key.next()
+    if !voice.spectrum.late {
+        voice.first = voice.spectrum.count
+    }
+    let k = 1.0f32
+    let order = 0u64
+    let dense = 1.0f32
+    loop {
+        let f = string_partial(hz, s.stiffness, k)
+        if f > s.top.min(voice.spectrum.top) || voice.spectrum.count >= PARTIALS - 1 {
+            return
+        }
+        // Partials on either side of a node of the pluck move oppositely.
+        let amp = level * dense * comb(k, s.position) / Math.pow(k, slope)
+        if s.pickup > 0.0 {
+            amp *= comb(k, s.pickup)
+        }
+        amp *= radiated(s.body, s.floor, f) / (1.0 + square((f / contact)))
+        let decay = s.sustain / (1.0 + f / s.loss + square((f / (3.0 * s.loss))))
+        let pan = s.width * voice.key.next()
+        let phase = start + 0.11 * voice.key.next() + 0.02 * voice.stroke.next()
+        if voice.spectrum.late {
+            phase = voice.answer(f) ?? phase
+        }
+        if order < s.planes {
+            // The plane facing the bridge gives its energy to the body
+            // at once, the other one holds the note.
+            voice.spectrum.add(f, 0.72 * amp, 0.55 * decay, pan, phase)
+            voice.spectrum.add(
+                f * cents(s.split),
+                0.36 * amp,
+                1.5 * decay,
+                -pan,
+                phase + 0.04,
+            )
+        } else {
+            voice.spectrum.add(f, amp, decay, pan, phase)
+        }
+        order += 1
+        // Far above the fundamental, irregular groups stand for all.
+        let step = if k < 40.0 {
+            1.0
+        } else {
+            (3.0 + 1.49 * voice.key.next()).round()
+        }
+        dense = step.sqrt()
+        k += step
+    }
+}
+
+// Phase of a late partial, a quarter turn behind the one it doubles. Strings
+// almost in unison would otherwise add on one key and cancel on the next.
+priv fn Design.answer(voice: Design, hz: f32) -> Option<f32> {
+    let best = 1.0e30f32
+    let answer: Option<f32> = .None
+    for i in voice.first..voice.spectrum.count {
+        let p = voice.spectrum.list[i]
+        let gap = (p.hz - hz).abs()
+        if !p.late && gap < best {
+            best = gap
+            answer = .Some(p.phase - 0.25 + (hz * voice.delay).fract())
+        }
+    }
+    answer
+}
+
+// Ratio, level and decay of the modes of a bar, each split in two by the
+// small asymmetries of the metal or of the wood.
+priv fn Design.bars(mut voice: Design, hz: f32, modes: [(f32, f32, f32)], contact: f32, split: f32, width: f32) needs { Math } {
+    for i in 0..modes.len() {
+        let (ratio, level, decay) = modes[i]
+        let f = hz * ratio
+        let soft = 1.0 / (1.0 + square((f / (contact * voice.hard))))
+        // The mallet is chosen for the instrument: it colours the
+        // overtones, while the fundamental always speaks.
+        let level = level
+            * (if i == 0 {
+                0.35 + 0.65 * soft
+            } else {
+                soft * Math.pow(voice.hard, 0.7)
+            })
+        let pan = width * voice.key.next()
+        let phase = 0.05 * voice.stroke.next()
+        voice.spectrum.add(f, 0.7 * level, decay, pan, phase)
+        voice.spectrum.add(
+            f * cents(split * (1.0 + 0.3 * voice.key.next())),
+            0.3 * level,
+            1.15 * decay,
+            -pan,
+            phase + 0.03,
+        )
+    }
+}
+
+// Decay of a register that shortens towards the top: seconds at middle C.
+priv fn lasting(seconds: f32, slope: f32, hz: f32) -> f32 needs { Math } {
+    seconds * Math.pow((hz / 261.63), -slope)
+}
+
+// Pluck closer to the bridge with a firm touch. No two strokes fall on the
+// same point, and an expressive hand wanders further.
+priv fn reach(n: Note, mut d: Design, position: f32) -> f32 {
+    (position * (1.25 - 0.5 * n.touch) + 0.05 * n.motion * d.stroke.next()).clamp(0.03, 0.5)
+}
+
+priv fn guitars(n: Note, mut d: Design) needs { Math } {
+    let hz = n.hz
+    d.slides = true
+    d.vibrato = (15.0 * n.motion * n.motion, 5.1 + 0.4 * d.stroke.next(), 0.42)
+    // A finger high on the neck shortens the string, while the pickup and the
+    // plectrum stay where they are: the note loses its edge and gains body.
+    let fret = 1.0 + ((n.midi.to_f32() - 52.0) / 40.0).clamp(0.0, 1.0)
+    let electric = Course {
+        position: reach(n, mut d, 0.17 * fret),
+        pickup: 0.19 * fret,
+        slope: 0.62,
+        contact: 3900.0,
+        stiffness: 0.00006,
+        sustain: lasting(2.3, 0.45, hz),
+        loss: 1100.0,
+        top: 7200.0,
+        planes: 6,
+        split: 0.5,
+        width: 0.0,
+        body: [],
+        floor: 1.0,
+    }
+    match n.sound {
+        .Nylon => {
+            let s = Course {
+                position: reach(n, mut d, 0.2),
+                pickup: 0.0,
+                slope: 0.76,
+                contact: 2700.0,
+                stiffness: 0.00003,
+                sustain: lasting(0.72, 0.5, hz),
+                loss: 520.0,
+                top: 6500.0,
+                planes: 8,
+                split: 0.7,
+                width: 0.12 + 0.1 * n.motion,
+                body: CLASSICAL,
+                floor: 0.34,
+            }
+            d.knock(CLASSICAL, 0.2, 0.32)
+            d.string(s, hz, 1.0)
+            d.envelope(0.0021, 0.24, 0.0673)
+            d.click = touch(1250.0 * d.hard, 0.7, 0.2 * d.hard, 0.0045)
+            d.stop = touch(420.0, 0.8, 0.12, 0.012)
+            d.bend = (5.0 * n.v, 0.05)
+        }
+        .Steel | .Twelve => {
+            let twelve = n.sound == .Twelve
+            let s = Course {
+                position: reach(n, mut d, 0.14),
+                pickup: 0.0,
+                slope: 0.66,
+                contact: 4300.0,
+                stiffness: 0.00007,
+                sustain: lasting(1.5, 0.55, hz),
+                loss: if twelve { 1250.0 } else { 950.0 },
+                top: if twelve { 8000.0 } else { 9500.0 },
+                planes: if twelve { 0 } else { 8 },
+                split: 0.5,
+                width: 0.14 + 0.16 * n.motion,
+                body: DREADNOUGHT,
+                floor: 0.42,
+            }
+            d.knock(DREADNOUGHT, 0.12, 0.3)
+            d.string(s, hz, 1.0)
+            if twelve {
+                // The lower courses pair a string with its octave, the upper
+                // ones with a unison: never quite in tune, never together.
+                let octave = n.midi < 59
+                d.spectrum.late = true
+                d.delay = 0.006 + 0.007 * n.motion + 0.002 * d.stroke.next()
+                let sharp = cents(2.0 + 4.0 * n.motion + 0.8 * d.key.next())
+                let pair = Course {
+                    width: 0.4 * s.width - 0.2,
+                    ..s
+                }
+                if octave {
+                    d.string(pair, 2.0 * hz * sharp, 0.72)
+                } else {
+                    d.string(pair, hz * sharp, 0.85)
+                }
+                d.spectrum.late = false
+            }
+            d.rise = 0.0009
+            d.release = 0.27
+            d.gain = if twelve { 0.077 } else { 0.0676 }
+            d.click = touch(3300.0 * d.hard, 0.8, 0.3 * d.hard, 0.0032)
+            d.stop = touch(900.0, 0.8, 0.09, 0.01)
+            d.bend = (9.0 * n.v, 0.035)
+        }
+        .Clean => {
+            let s = Course {
+                position: reach(n, mut d, 0.2 * fret),
+                pickup: 0.23 * fret,
+                ..electric
+            }
+            d.string(s, hz, 1.0)
+            d.envelope(0.0011, 0.22, 0.08)
+            d.click = touch(2600.0 * d.hard, 0.8, 0.14 * d.hard, 0.003)
+            d.stop = touch(1100.0, 0.8, 0.03, 0.008)
+            d.bend = (8.0 * n.v, 0.04)
+        }
+        .Muted => {
+            let held = n.length.sqrt()
+            // The palm rests on the bridge: every partial meets soft skin.
+            let s = Course {
+                position: reach(n, mut d, 0.12 * fret),
+                pickup: 0.17 * fret,
+                slope: 0.7,
+                sustain: lasting(0.17, 0.35, hz) * (1.2 - 0.3 * n.touch) * held,
+                loss: 900.0,
+                planes: 0,
+                ..electric
+            }
+            d.string(s, hz, 1.0)
+            d.knock([(92.0, 3.0, 1.0), (178.0, 4.0, 0.8)], 0.5, 0.35)
+            d.envelope(0.0012, 0.09, 0.0971)
+            d.gain *= Math.pow((hz / 220.0), -0.12)
+            d.click = touch(1900.0 * d.hard, 0.8, 0.36 * d.hard, 0.004)
+            d.bend = (12.0 * n.v, 0.03)
+        }
+        _ => {
+            // Short notes are palm muted, long ones are left to sing.
+            let lead = n.sound == .Distortion
+            let palm = ((0.2 - n.gate - n.elapsed) / 0.1).clamp(0.0, 1.0)
+            let open = lasting(if lead { 4.6 } else { 3.2 }, 0.3, hz)
+            let s = Course {
+                position: reach(n, mut d, 0.18 * fret),
+                pickup: (if lead { 0.17 } else { 0.22 }) * fret,
+                slope: if lead { 0.85 } else { 0.7 },
+                // Light strings: a stiff one would beat against itself once
+                // the tubes have multiplied its partials.
+                stiffness: 0.000016,
+                sustain: open + (0.12 - open) * palm,
+                loss: 1500.0 - 700.0 * palm,
+                ..electric
+            }
+            d.string(s, hz, 1.0)
+            d.knock([(88.0, 3.0, 1.0)], 0.6 * palm, 0.4)
+            d.envelope(0.0012, 0.16 - 0.07 * palm, 0.25)
+            d.click = touch(2300.0 * d.hard, 0.8, 0.2 * d.hard, 0.004)
+            d.bend = (11.0 * n.v, 0.045)
+            d.vibrato = (34.0 * n.motion * n.motion, 5.4 + 0.4 * d.stroke.next(), 0.5)
+        }
+    }
+}
+
+priv fn plucked(n: Note, mut d: Design) needs { Math } {
+    let hz = n.hz
+    let motion = n.motion
+    match n.sound {
+        .Banjo => {
+            // A membrane, not a board: loud, bright and soon over.
+            let s = Course {
+                position: reach(n, mut d, 0.11),
+                pickup: 0.0,
+                slope: 0.42,
+                contact: 5200.0,
+                stiffness: 0.00005,
+                sustain: lasting(0.34, 0.5, hz),
+                loss: 3400.0,
+                top: 10500.0,
+                planes: 8,
+                split: 1.6 + 2.2 * motion,
+                width: 0.1 + 0.2 * motion,
+                body: HEAD,
+                floor: 0.24,
+            }
+            d.knock(HEAD, 0.34, 0.45)
+            d.string(s, hz, 1.0)
+            // The open drones answer the partials they share with the note.
+            for (ratio, level) in [(2.0f32, 0.1f32), (3.0, 0.075), (4.0, 0.06)] {
+                let f = hz * ratio * cents(5.0 * d.key.next())
+                let level = level * radiated(HEAD, 0.24, f)
+                d.spectrum.bloom(f, level, 0.75, 0.07, 0.25, 0.0)
+            }
+            d.envelope(0.0006, 0.3, 0.0818)
+            d.click = touch(3900.0 * d.hard, 1.0, 0.42 * d.hard, 0.0024)
+            d.stop = touch(1500.0, 0.8, 0.08, 0.006)
+            d.bend = (13.0 * n.v, 0.03)
+            d.slides = true
+            d.vibrato = (8.0 * motion, 5.6, 0.3)
+        }
+        .Mandolin => {
+            let s = Course {
+                position: reach(n, mut d, 0.13),
+                pickup: 0.0,
+                slope: 0.5,
+                contact: 5600.0,
+                stiffness: 0.00012,
+                sustain: lasting(0.72, 0.62, hz),
+                loss: 1900.0,
+                top: 11000.0,
+                planes: 0,
+                split: 0.0,
+                width: 0.12 + 0.12 * motion,
+                body: TEARDROP,
+                floor: 0.34,
+            }
+            d.knock(TEARDROP, 0.2, 0.3)
+            d.string(s, hz, 1.0)
+            d.spectrum.late = true
+            d.delay = 0.0045 + 0.004 * motion
+            let apart = cents(3.4 + 5.0 * motion + 2.0 * d.key.next())
+            d.string(s, hz * apart, 0.9)
+            d.spectrum.late = false
+            d.envelope(0.0006, 0.24, 0.079)
+            d.click = touch(4300.0 * d.hard, 0.9, 0.36 * d.hard, 0.0024)
+            d.stop = touch(1300.0, 0.8, 0.07, 0.007)
+            d.bend = (7.0 * n.v, 0.02)
+            d.slides = true
+        }
+        .Ukulele => {
+            let s = Course {
+                position: reach(n, mut d, 0.27),
+                pickup: 0.0,
+                slope: 0.85,
+                contact: 2700.0,
+                stiffness: 0.00004,
+                sustain: lasting(0.36, 0.6, hz) * Math.pow(n.length, 0.3),
+                loss: 900.0,
+                top: 7000.0,
+                planes: 7,
+                split: 1.4,
+                width: 0.1 + 0.12 * motion,
+                body: SOPRANO,
+                floor: 0.26,
+            }
+            d.knock(SOPRANO, 0.24, 0.3)
+            d.string(s, hz, 1.0)
+            d.envelope(0.0018, 0.17, 0.0705)
+            d.click = touch(1700.0 * d.hard, 0.7, 0.24 * d.hard, 0.004)
+            d.stop = touch(620.0, 0.8, 0.12, 0.01)
+            d.bend = (8.0 * n.v, 0.03)
+            d.slides = true
+            d.vibrato = (11.0 * motion, 5.7, 0.25)
+        }
+        .Harp => {
+            // Plucked near the middle, where the even partials are weak, and
+            // never damped: the strings ring over the following notes.
+            let s = Course {
+                position: reach(n, mut d, 0.36),
+                pickup: 0.0,
+                slope: 1.12,
+                contact: 2500.0,
+                stiffness: 0.00003,
+                sustain: lasting(1.35, 0.62, hz),
+                loss: 850.0,
+                top: 7000.0,
+                planes: 9,
+                split: 0.6 + motion,
+                width: 0.1 + 0.26 * motion,
+                body: ZITHER,
+                floor: 1.1,
+            }
+            d.knock(ZITHER, 0.05, 0.4)
+            d.string(s, hz, 1.0)
+            let long = lasting(1.8, 0.3, hz).min(1.95)
+            d.envelope(0.0028, long, 0.0673)
+            d.click = touch(900.0 * d.hard, 0.7, 0.1 * d.hard, 0.006)
+        }
+        .Sitar => {
+            // The curved bridge touches the string at every vibration: its
+            // energy climbs to the upper partials, which rise one after the
+            // other from the highest down and outlive the fundamental.
+            let s = reach(n, mut d, 0.13)
+            let decay = lasting(1.25, 0.45, hz)
+            d.knock(GOURD, 0.12, 0.35)
+            // The thin strings under the frets hum with the main one.
+            for (ratio, level) in [(1.0f32, 0.12f32), (2.0, 0.17), (3.0, 0.12), (4.0, 0.12), (6.0, 0.07)] {
+                let f = hz * ratio * cents((4.0 + 7.0 * motion) * d.key.next())
+                d.spectrum
+                    .bloom(f, level, 2.3, 0.22, 0.5 * d.key.next(), 0.0)
+            }
+            for i in 1..=48u64 {
+                let k = i.to_f32()
+                let f = hz * k * (1.0 + 0.00002 * k * k).sqrt()
+                if f > 9500.0 {
+                    break
+                }
+                let pluck = (square(sine(0.5 * k * s)) + 0.05).sqrt()
+                let tone = radiated(GOURD, 0.4, f) / (1.0 + square((f / (5200.0 * d.hard))))
+                let level = pluck * tone / Math.pow(k, 0.38)
+                let (pan, phase) = (0.12 * d.key.next(), 0.5 * d.key.next())
+                let life = decay / (1.0 + f / 6500.0)
+                // The immediate pluck, then the buzz.
+                d.spectrum.add(f, 0.42 * level, 0.3 * life, pan, phase)
+                if d.spectrum.count < PARTIALS - 3 {
+                    let rise = 0.012 + 0.3 / (1.0 + square((f / 700.0)))
+                    let buzz = level * (0.45 + 0.75 * n.touch)
+                    d.spectrum.bloom(f, buzz, life, rise, pan, phase)
+                }
+            }
+            d.envelope(0.0007, 0.75, 0.0857)
+            d.click = touch(3600.0 * d.hard, 1.2, 0.34 * d.hard, 0.003)
+            d.bend = (16.0 * n.v, 0.06)
+            d.slides = true
+            d.vibrato = (26.0 * motion * motion, 4.6, 0.55)
+        }
+        .Koto => {
+            // Ivory picks on taut silk: a hard, dry attack over a hollow
+            // board. The left hand presses the string behind the bridge.
+            let s = Course {
+                position: reach(n, mut d, 0.085),
+                pickup: 0.0,
+                slope: 0.72,
+                contact: 4100.0,
+                stiffness: 0.00005,
+                sustain: lasting(0.85, 0.5, hz),
+                loss: 900.0,
+                top: 9000.0,
+                planes: 10,
+                split: 1.1,
+                width: 0.1 + 0.16 * motion,
+                body: PAULOWNIA,
+                floor: 0.3,
+            }
+            d.knock(PAULOWNIA, 0.26, 0.34)
+            d.string(s, hz, 1.0)
+            d.envelope(0.0006, 0.6, 0.0681)
+            d.click = touch(2700.0 * d.hard, 1.3, 0.5 * d.hard, 0.0035)
+            d.bend = (14.0 * n.v + 20.0 * motion * motion, 0.075)
+            d.slides = true
+            d.vibrato = (24.0 * motion * motion, 4.9, 0.4)
+        }
+        .Oud => {
+            // Paired gut strings over a deep bowl, without frets: dark,
+            // short, and every note is found by sliding into it.
+            let s = Course {
+                position: reach(n, mut d, 0.17),
+                pickup: 0.0,
+                slope: 0.82,
+                contact: 2300.0,
+                stiffness: 0.00005,
+                sustain: lasting(0.42, 0.5, hz),
+                loss: 800.0,
+                top: 6500.0,
+                planes: 0,
+                split: 0.0,
+                width: 0.08 + 0.1 * motion,
+                body: LUTE,
+                floor: 0.2,
+            }
+            d.knock(LUTE, 0.3, 0.36)
+            d.string(s, hz, 1.0)
+            d.spectrum.late = true
+            d.delay = 0.005 + 0.004 * motion
+            let apart = cents(2.6 + 4.0 * motion + 2.0 * d.key.next())
+            d.string(s, hz * apart, 0.85)
+            d.spectrum.late = false
+            d.envelope(0.0012, 0.22, 0.0705)
+            d.click = touch(1500.0 * d.hard, 0.9, 0.5 * d.hard, 0.0055)
+            d.stop = touch(380.0, 0.8, 0.12, 0.012)
+            d.bend = (-34.0 * motion, 0.028)
+            d.slides = true
+            d.vibrato = (17.0 * motion, 5.0, 0.22)
+        }
+        .Dulcimer => {
+            // Two courses struck by a light wooden hammer and left to ring.
+            let s = Course {
+                position: reach(n, mut d, 0.12),
+                pickup: 0.0,
+                slope: 0.5,
+                contact: 3600.0,
+                stiffness: 0.00016,
+                sustain: lasting(1.3, 0.55, hz),
+                loss: 1500.0,
+                top: 9500.0,
+                planes: 0,
+                split: 0.0,
+                width: 0.12 + 0.2 * motion,
+                body: ZITHER,
+                floor: 0.55,
+            }
+            d.knock(ZITHER, 0.2, 0.3)
+            let apart = 1.6 + 4.5 * motion
+            let first = cents(apart * (0.8 + 0.2 * d.key.next()))
+            d.string(s, hz * first, 1.0)
+            d.string(s, hz * cents(-apart), 0.8)
+            d.envelope(0.0005, 1.5, 0.0857)
+            d.click = touch(3000.0 * d.hard, 1.6, 0.6 * d.hard, 0.003)
+        }
+        _ => {
+            // Pizzicato: a few players with the flesh of the finger. The
+            // short string has no time to sing, the body says the note.
+            let s = Course {
+                position: reach(n, mut d, 0.25),
+                pickup: 0.0,
+                slope: 0.95,
+                contact: 1900.0,
+                stiffness: 0.00004,
+                sustain: lasting(0.2, 0.42, hz) * Math.pow(n.length, 0.3),
+                loss: 1300.0,
+                top: 6000.0,
+                planes: 0,
+                split: 0.0,
+                width: 0.12,
+                body: VIOLINS,
+                floor: 0.4,
+            }
+            d.knock(VIOLINS, 0.2, 0.3)
+            let apart = 2.0 + 7.0 * motion
+            let first = cents(apart * d.stroke.next())
+            d.string(s, hz * first, 1.0)
+            d.spectrum.late = true
+            d.delay = 0.004 + 0.012 * motion
+            let desk = Course { width: 0.5, ..s }
+            d.string(desk, hz * cents(apart), 0.6)
+            d.string(desk, hz * cents(-apart), 0.6)
+            d.spectrum.late = false
+            d.envelope(0.0026, 0.24, 0.098)
+            d.click = touch(800.0 * d.hard, 0.7, 0.3 * d.hard, 0.006)
+            d.bend = (10.0 * n.v, 0.025)
+            d.slides = true
+        }
+    }
+}
+
+priv fn keyboards(n: Note, mut d: Design) needs { Math } {
+    let hz = n.hz
+    let motion = n.motion
+    match n.sound {
+        .Harpsichord => {
+            // Two choirs plucked by quills at different points. The key does
+            // not control the force, only a little of the attack.
+            let s = Course {
+                position: 0.17 - 0.09 * n.touch,
+                pickup: 0.0,
+                slope: 0.3,
+                contact: 5200.0,
+                stiffness: 0.00003,
+                sustain: lasting(1.15, 0.5, hz),
+                loss: 2300.0,
+                top: 11500.0,
+                planes: 0,
+                split: 0.0,
+                width: 0.1 + 0.2 * motion,
+                body: SPINET,
+                floor: 0.45,
+            }
+            d.knock(SPINET, 0.05, 0.3)
+            d.string(s, hz, 1.0)
+            d.spectrum.late = true
+            d.delay = 0.007
+            let second = Course {
+                position: 0.27 - 0.09 * n.touch,
+                ..s
+            }
+            let apart = cents(1.2 + 3.0 * motion + 0.8 * d.key.next())
+            d.string(second, hz * apart, 0.62)
+            d.spectrum.late = false
+            d.envelope(0.0004, 0.2, 0.0779)
+            d.click = touch(4600.0, 0.9, 0.3, 0.0022)
+            // The quill brushes the string again as the jack falls back.
+            d.stop = touch(3100.0, 1.1, 0.13, 0.006)
+        }
+        .Clavinet => {
+            // A rubber tip nails the string to an anvil. Two pickups in
+            // opposite phase leave the hollow, biting middle.
+            let s = Course {
+                position: 0.064,
+                pickup: 0.09 + 0.05 * motion,
+                slope: 0.36,
+                contact: 4200.0,
+                stiffness: 0.00003,
+                sustain: lasting(1.05, 0.5, hz),
+                loss: 1700.0,
+                top: 9000.0,
+                planes: 5,
+                split: 0.8,
+                width: 0.0,
+                body: [],
+                floor: 1.0,
+            }
+            d.string(s, hz, 1.0)
+            d.envelope(0.0005, 0.06, 0.0803)
+            d.click = touch(2400.0 * d.hard, 1.1, 0.42 * d.hard, 0.0022)
+            d.stop = touch(1700.0, 1.0, 0.24, 0.0045)
+            d.bend = (18.0 * n.v, 0.012)
+            d.slides = true
+            d.drive = 0.5 + 0.5 * n.touch
+            d.skew = 0.18
+            d.vibrato = (5.0 * motion, 5.4, 0.5)
+        }
+        .Wurlitzer => {
+            // A steel reed swings close to a charged plate. Soft notes are
+            // nearly pure; a firm key brings the reed near and it barks.
+            let decay = lasting(1.35, 0.5, hz)
+            let ping = d.hard / (1.0 + square((hz * 6.3 / 5200.0)))
+            for (ratio, level, life) in [
+                (1.0f32, 1.0f32, 1.0f32),
+                (2.002, 0.05, 0.6),
+                (6.27, 0.075 * ping, 0.075),
+                (6.31, 0.05 * ping, 0.05),
+                (17.5, 0.03 * ping, 0.025),
+            ] {
+                let phase = 0.02 * d.stroke.next()
+                d.spectrum.add(hz * ratio, level, decay * life, 0.0, phase)
+            }
+            d.knock([(140.0, 4.0, 1.0), (310.0, 5.0, 0.6)], 0.09, 0.3)
+            d.envelope(0.0018, 0.16, 0.0698)
+            d.click = touch(1300.0 * d.hard, 0.8, 0.12 * d.hard, 0.004)
+            d.stop = touch(480.0, 0.8, 0.05, 0.012)
+            let high = 1.0 / (1.0 + square((hz / 1300.0)))
+            d.drive = 0.62
+            d.skew = (0.30 + 0.62 * (n.touch * 0.75 + n.v * 0.6)) * (0.35 + 0.65 * high)
+            d.tremolo = (0.52 * motion, 5.7)
+        }
+        .Digital => {
+            d.operators = .Some(Operators.new(n, d.hard.sqrt() * (0.35 + 0.8 * n.v)))
+            d.spectrum
+                .add(hz * 2.0, 0.03, lasting(0.9, 0.4, hz), 0.3 * motion, 0.0)
+            d.envelope(0.0014, 0.34, 0.1062)
+            d.click = touch(3800.0, 0.8, 0.05 * d.hard, 0.003)
+            // Equal operators leave a slow offset, stopped by the converter.
+            d.drive = 0.2
+        }
+        .Toy => {
+            // Steel rods screwed to a block and hit by plastic hammers in a
+            // small wooden box, each key with its own idea of the pitch.
+            let decay = lasting(0.62, 0.75, hz)
+            let out = 1.0 + 7.0 * d.key.next() * motion
+            let f = hz * cents(out)
+            d.bars(
+                f,
+                [
+                    (1.0, 1.0, decay),
+                    (2.0, 0.16, 0.5 * decay),
+                    (2.83, 0.34, 0.4 * decay),
+                    (5.62, 0.42, 0.17 * decay),
+                    (6.27, 0.5, 0.2 * decay),
+                    (12.1, 0.2, 0.07 * decay),
+                ],
+                6500.0,
+                5.0 + 9.0 * motion,
+                0.1 + 0.3 * motion,
+            )
+            d.knock(
+                [
+                    (390.0, 5.0, 1.0),
+                    (720.0, 6.0, 0.9),
+                    (1240.0, 6.0, 0.7),
+                    (2150.0, 7.0, 0.5),
+                ],
+                0.4,
+                0.35,
+            )
+            d.envelope(0.0004, 0.3, 0.078)
+            d.click = touch(3300.0 * d.hard, 1.4, 0.8 * d.hard, 0.0026)
+            d.stop = touch(900.0, 1.0, 0.1, 0.006)
+        }
+        _ => {
+            // An old upright: hard felt, a boxy case and three strings that
+            // nobody has tuned for years.
+            let low = n.midi < 45
+            let s = Course {
+                position: 0.125,
+                pickup: 0.0,
+                slope: 0.62,
+                contact: 3600.0,
+                stiffness: 0.0002 + 0.0003 * square((hz / 407.0)).min(8.0),
+                sustain: lasting(1.15, 0.45, hz).min(2.4),
+                loss: 1500.0,
+                top: if low { 4200.0 } else { 7500.0 },
+                planes: 0,
+                split: 0.0,
+                width: 0.12 + 0.2 * motion,
+                body: SALOON,
+                floor: 0.62,
+            }
+            d.knock(SALOON, 0.3, 0.3)
+            let sour = 0.35 + 1.3 * motion
+            let first = -(5.5 + 3.0 * d.key.next()) * sour
+            let last = (7.0 + 3.5 * d.key.next()) * sour
+            if !low {
+                let middle = cents(0.8 * d.key.next())
+                d.string(s, hz * middle, 0.9)
+            }
+            d.string(s, hz * cents(first), 0.8)
+            d.string(s, hz * cents(last), 0.8)
+            let undamped = ((n.midi.to_f32() - 86.0) / 8.0).clamp(0.0, 1.0)
+            d.envelope(0.0009, 0.3 + undamped, 0.0795)
+            d.click = touch(2300.0 * d.hard, 0.8, 0.4 * d.hard, 0.0045)
+            d.stop = touch(420.0, 0.8, 0.07, 0.014)
+        }
+    }
+}
+
+priv fn basses(n: Note, mut d: Design) needs { Math } {
+    let hz = n.hz
+    let motion = n.motion
+    d.slides = true
+    let electric = Course {
+        position: reach(n, mut d, 0.11),
+        pickup: 0.13,
+        slope: 0.72,
+        contact: 2900.0,
+        stiffness: 0.00012,
+        sustain: lasting(1.0, 0.45, hz),
+        loss: 1100.0,
+        top: 6000.0,
+        planes: 5,
+        split: 0.4,
+        width: 0.0,
+        body: [],
+        floor: 1.0,
+    }
+    match n.sound {
+        .Upright => {
+            // The side of the finger pulls a thick string at the end of the
+            // fingerboard: a woody thump, a little growl, then the box.
+            let s = Course {
+                position: reach(n, mut d, 0.27),
+                pickup: 0.0,
+                slope: 0.92,
+                contact: 1050.0,
+                stiffness: 0.00008,
+                sustain: lasting(0.34, 0.42, hz),
+                loss: 620.0,
+                top: 3600.0,
+                planes: 6,
+                split: 1.2,
+                width: 0.05 + 0.1 * motion,
+                body: DOUBLE,
+                floor: 0.5,
+            }
+            d.knock(DOUBLE, 0.16, 0.32)
+            d.string(s, hz, 1.0)
+            for k in 5..=14u64 {
+                let f = hz * k.to_f32()
+                let level = 0.075 * d.hard * radiated(DOUBLE, 0.5, f) / (1.0 + square((f / 1300.0)))
+                let phase = 0.5 * d.key.next()
+                d.spectrum.bloom(f, level, 0.16, 0.05, 0.0, phase)
+            }
+            d.envelope(0.0048, 0.14, 0.1456)
+            d.click = touch(620.0 * d.hard, 0.8, 0.2 * d.hard, 0.009)
+            d.stop = touch(260.0, 0.8, 0.09, 0.014)
+            d.bend = (-22.0 * motion + 6.0 * n.v, 0.04)
+            d.vibrato = (13.0 * motion, 4.7, 0.28)
+        }
+        .Pick => {
+            d.string(electric, hz, 1.0)
+            d.envelope(0.0011, 0.11, 0.1751)
+            d.click = touch(2500.0 * d.hard, 1.0, 0.3 * d.hard, 0.0042)
+            d.stop = touch(900.0, 0.8, 0.05, 0.008)
+            d.bend = (10.0 * n.v, 0.03)
+            d.drive = 0.55
+            d.skew = 0.08
+            d.vibrato = (7.0 * motion, 5.0, 0.4)
+        }
+        .Fretless => {
+            // The string leans on bare wood and slaps it ever more gently.
+            // The middle partials open after the attack, like a vowel.
+            let s = Course {
+                position: reach(n, mut d, 0.2),
+                pickup: 0.16,
+                slope: 1.25,
+                contact: 900.0,
+                sustain: lasting(1.5, 0.4, hz),
+                loss: 700.0,
+                top: 3000.0,
+                planes: 4,
+                ..electric
+            }
+            d.string(s, hz, 1.0)
+            for k in 2..=16u64 {
+                let f = hz * k.to_f32()
+                let vowel = 1.0 / (1.0 + square(((f - 520.0) / 330.0))) + 0.25 / (1.0 + square((f / 1400.0)))
+                let level = 0.23 * vowel * (0.4 + 0.9 * n.touch) / Math.pow((k.to_f32()), 0.25)
+                let phase = 0.21 + 0.1 * d.key.next()
+                let rise = 0.055 + 0.13 * (f / 900.0).min(1.0)
+                d.spectrum
+                    .bloom(f, level, lasting(0.62, 0.3, hz), rise, 0.0, phase)
+            }
+            d.envelope(0.0065, 0.15, 0.1615)
+            d.click = touch(480.0 * d.hard, 0.7, 0.06 * d.hard, 0.008)
+            d.bend = (-38.0 * motion, 0.045)
+            d.vibrato = (22.0 * motion, 4.9, 0.2)
+        }
+        _ => {
+            // The thumb throws the string against the frets. Hard and high
+            // notes are pulled by a finger instead, and snap back.
+            let pop = ((n.v - 0.72) * 5.0 + (n.midi.to_f32() - 45.0) * 0.09).clamp(0.0, 1.0)
+            let s = Course {
+                position: reach(n, mut d, 0.075 + 0.04 * pop),
+                pickup: 0.11,
+                slope: 0.42,
+                contact: 4300.0 + 1500.0 * pop,
+                sustain: lasting(0.75, 0.42, hz),
+                loss: 1900.0,
+                top: 7800.0,
+                ..electric
+            }
+            d.string(s, hz, 1.0)
+            // The rebound on the metal: brief, high and irregular.
+            for i in 0..12u64 {
+                let f = 1500.0 + 480.0 * i.to_f32() + 210.0 * d.stroke.next()
+                let level = (0.07 + 0.13 * pop) * d.hard / (1.0 + fourth_power((f / 5200.0)))
+                let phase = d.stroke.next()
+                d.spectrum.add(f, level, 0.012 + 0.014 * pop, 0.0, phase)
+            }
+            // A firm bottom under a hollow middle.
+            for i in 0..d.spectrum.count {
+                let p = d.spectrum.list[i]
+                let low = 1.0 / (1.0 + fourth_power((p.hz / 130.0)))
+                d.spectrum.list[i].level *= 1.0 + low - 0.6 / (1.0 + square(((p.hz - 560.0) / 300.0)))
+            }
+            d.envelope(0.0007, 0.08, 0.1981)
+            d.click = touch(3000.0 * d.hard, 1.0, (0.35 + 0.5 * pop) * d.hard, 0.0035)
+            d.stop = touch(1400.0, 0.9, 0.12, 0.006)
+            d.bend = (20.0 * n.v, 0.022)
+            d.drive = 0.7
+            d.skew = 0.05
+            d.vibrato = (9.0 * motion, 5.2, 0.35)
+        }
+    }
+}
+
+priv fn mallets(n: Note, mut d: Design) needs { Math } {
+    let hz = n.hz
+    let motion = n.motion
+    let width = 0.06 + 0.34 * motion
+    match n.sound {
+        .Kalimba => {
+            // A flat tongue released by the thumb nail over a hollow box.
+            let decay = lasting(0.62, 0.7, hz)
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (2.0, 0.045, 0.4 * decay),
+                    (5.42, 0.3, 0.1 * decay),
+                    (6.3, 0.16, 0.13 * decay),
+                    (14.6, 0.12, 0.05 * decay),
+                ],
+                4200.0,
+                1.5 + 4.0 * motion,
+                width,
+            )
+            d.knock(
+                [(174.0, 6.0, 1.0), (365.0, 7.0, 0.9), (840.0, 6.0, 0.5)],
+                0.17,
+                0.4,
+            )
+            d.envelope(0.0013, 0.55, 0.0671)
+            d.click = touch(2500.0 * d.hard, 1.4, 0.32 * d.hard, 0.0032)
+            d.tremolo = (0.16 * motion, 4.4)
+        }
+        .Marimba => {
+            // Rosewood tuned to 1, 4 and nearly 10, over long resonators.
+            let decay = lasting(0.34, 0.95, hz).min(1.5)
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (3.94, 0.27, 0.2 * decay),
+                    (9.3, 0.13, 0.07 * decay),
+                    (16.2, 0.05, 0.03 * decay),
+                ],
+                1500.0 + 0.7 * hz,
+                0.8 + 2.0 * motion,
+                width,
+            )
+            d.knock([(150.0, 4.0, 1.0), (260.0, 5.0, 0.7)], 0.1, 0.4)
+            d.envelope(0.0016, 0.7, 0.0576)
+            d.click = touch(700.0 * d.hard + 0.4 * hz, 0.9, 0.4 * d.hard, 0.0045)
+        }
+        .Vibraphone => {
+            // Aluminium rings for seconds. The motor opens and closes the
+            // tubes: the fundamental breathes, the overtones hardly move.
+            let decay = lasting(2.3, 0.75, hz)
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (3.99, 0.2, 0.3 * decay),
+                    (10.1, 0.12, 0.06 * decay),
+                    (17.3, 0.04, 0.025 * decay),
+                ],
+                3300.0,
+                0.3 + motion,
+                width,
+            )
+            d.envelope(0.0014, 0.5, 0.0642)
+            d.click = touch(1500.0 * d.hard, 0.9, 0.16 * d.hard, 0.004)
+            d.stop = touch(1200.0, 0.8, 0.02, 0.01)
+            d.tremolo = (0.62 * motion, 5.3)
+        }
+        .Xylophone => {
+            // Hard sticks on short wood, tuned to the twelfth.
+            let decay = lasting(0.24, 0.8, hz) * n.length.sqrt()
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (3.0, 0.46, 0.42 * decay),
+                    (6.1, 0.26, 0.2 * decay),
+                    (9.9, 0.15, 0.1 * decay),
+                ],
+                6500.0,
+                2.0 + 4.0 * motion,
+                width,
+            )
+            d.envelope(0.0004, 0.35, 0.0632)
+            d.click = touch(2900.0 * d.hard, 1.6, 1.1 * d.hard, 0.0024)
+        }
+        .Glockenspiel => {
+            // Free steel bars, left as physics made them.
+            let decay = lasting(4.2, 0.85, hz)
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (2.756, 0.42, 0.42 * decay),
+                    (5.404, 0.3, 0.17 * decay),
+                    (8.93, 0.16, 0.08 * decay),
+                ],
+                9500.0,
+                0.6 + 2.2 * motion,
+                width,
+            )
+            d.envelope(0.0004, 1.3, 0.069)
+            d.click = touch(6200.0 * d.hard, 1.3, 0.5 * d.hard, 0.0018)
+        }
+        .Celesta => {
+            // Small steel plates on wooden boxes, struck by felt.
+            let decay = lasting(1.5, 0.6, hz)
+            d.bars(
+                hz,
+                [
+                    (1.0, 1.0, decay),
+                    (2.0, 0.07, 0.6 * decay),
+                    (2.71, 0.055, 0.25 * decay),
+                    (4.02, 0.16, 0.3 * decay),
+                    (5.3, 0.06, 0.1 * decay),
+                ],
+                4300.0,
+                1.0 + 3.0 * motion,
+                width,
+            )
+            d.knock([(220.0, 4.0, 1.0), (470.0, 4.0, 0.7)], 0.07, 0.35)
+            d.envelope(0.0021, 0.5, 0.0737)
+            d.click = touch(1300.0 * d.hard, 0.7, 0.13 * d.hard, 0.006)
+            d.stop = touch(520.0, 0.8, 0.04, 0.014)
+        }
+        .Musicbox => {
+            // Teeth of a steel comb lifted by pins. No two agree perfectly.
+            let decay = lasting(1.9, 0.7, hz)
+            let f = hz * cents(3.5 * motion * d.key.next())
+            d.bars(
+                f,
+                [
+                    (1.0, 1.0, decay),
+                    (2.0, 0.12, 0.7 * decay),
+                    (3.01, 0.05, 0.5 * decay),
+                    (6.27, 0.34, 0.13 * decay),
+                    (17.5, 0.12, 0.03 * decay),
+                ],
+                8000.0,
+                3.0 + 6.0 * motion,
+                0.15 + 0.4 * motion,
+            )
+            d.knock([(640.0, 7.0, 1.0), (1180.0, 8.0, 0.8)], 0.06, 0.5)
+            d.envelope(0.0005, 1.1, 0.0693)
+            d.click = touch(5000.0 * d.hard, 1.8, 0.32 * d.hard, 0.002)
+        }
+        .Tubular => {
+            // The note is an illusion: the fourth, fifth and sixth modes are
+            // almost 2, 3 and 4 times a fundamental that does not exist.
+            let decay = lasting(3.4, 0.4, hz)
+            d.bars(
+                hz,
+                [
+                    (2.0, 1.0, decay),
+                    (0.617, 0.2, 1.3 * decay),
+                    (1.21, 0.42, 1.2 * decay),
+                    (2.988, 0.85, 0.72 * decay),
+                    (4.173, 0.62, 0.48 * decay),
+                    (5.556, 0.42, 0.3 * decay),
+                    (7.136, 0.28, 0.19 * decay),
+                    (8.91, 0.2, 0.13 * decay),
+                    (10.88, 0.13, 0.08 * decay),
+                ],
+                4600.0,
+                0.8 + 1.8 * motion,
+                width,
+            )
+            d.envelope(0.0007, 1.9, 0.0649)
+            d.click = touch(2600.0 * d.hard, 1.5, 0.45 * d.hard, 0.004)
+        }
+        .Steeldrum => {
+            // The dome passes its motion to the octave and to the twelfth,
+            // tuned on the same note, then to the notes around it.
+            let decay = lasting(0.46, 0.55, hz)
+            let shine = 0.5 * d.hard + 0.35 * n.v
+            d.spectrum.add(hz, 0.75, decay, 0.05, 0.0)
+            d.spectrum
+                .add(hz * cents(5.0 + 6.0 * motion), 0.3, 1.3 * decay, -width, 0.02)
+            for (ratio, level, life, rise) in [
+                (2.003f32, 0.85f32, 0.85f32, 0.028f32),
+                (1.996, 0.3, 1.0, 0.05),
+                (3.01, 0.42, 0.55, 0.02),
+                (4.03, 0.4, 0.42, 0.014),
+                (4.97, 0.2, 0.3, 0.009),
+                (6.08, 0.2, 0.24, 0.006),
+                (7.21, 0.13, 0.18, 0.004),
+                (8.35, 0.1, 0.14, 0.003),
+            ] {
+                let f = hz * ratio
+                let level = level * shine / (1.0 + square((f / 5200.0)))
+                let pan = width * d.key.next()
+                d.spectrum.bloom(f, level, life * decay, rise, pan, 0.01)
+            }
+            d.knock(
+                [(310.0, 6.0, 1.0), (690.0, 9.0, 0.8), (1010.0, 9.0, 0.6)],
+                0.09,
+                0.5,
+            )
+            d.envelope(0.0011, 0.45, 0.0808)
+            d.click = touch(1500.0 * d.hard, 1.1, 0.4 * d.hard, 0.004)
+            d.bend = (15.0 * n.v, 0.03)
+        }
+        _ => {
+            // Timpani: air loads the skin until its lopsided modes fall near
+            // 1, 1.5, 2 and 2.5. The round ones only make the thud.
+            let decay = lasting(0.5, 0.35, hz)
+            for (ratio, level, life) in [
+                (1.0f32, 1.0f32, 1.0f32),
+                (1.504, 0.62, 0.95),
+                (1.99, 0.42, 0.75),
+                (2.44, 0.26, 0.6),
+                (2.9, 0.17, 0.5),
+                (3.36, 0.1, 0.4),
+                (0.85, 0.5, 0.1),
+                (1.68, 0.4, 0.06),
+                (2.25, 0.36, 0.05),
+                (3.17, 0.3, 0.045),
+                (4.3, 0.26, 0.035),
+                (5.6, 0.2, 0.03),
+            ] {
+                let tone = 1.0 / (1.0 + square((hz * ratio / (420.0 * d.hard))))
+                let level = level * (0.25 + 1.1 * tone)
+                let pan = width * d.key.next()
+                d.spectrum.add(hz * ratio, level, life * decay, pan, 0.0)
+                let twin = hz * ratio * cents(2.0 + 7.0 * motion)
+                d.spectrum.add(twin, 0.3 * level, life * decay, -pan, 0.05)
+            }
+            d.envelope(0.0021, 0.9, 0.077)
+            d.click = touch(330.0 * d.hard, 0.7, 0.8 * d.hard, 0.011)
+            d.bend = (13.0 * n.v * n.v, 0.06)
+            d.slides = true
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Plucked {
+    gesture: Gesture
+    ring: Ring
+    operators: Option<Operators>
+    noise: Noise
+    click: Burst
+    stop: Burst
+    // The second string of a course gets a click of its own.
+    again: u32
+    second: f32
+    gate: u32
+    bend: f32
+    bend_keep: f32
+    slides: bool
+    vibrato: f32
+    vibrato_speed: f32
+    depth: f32
+    opening: f32
+    opening_keep: f32
+    tremolo: f32
+    tremolo_speed: f32
+    sway: f32
+    drive: f32
+    skew: f32
+    center: [f32; 2]
+    leak: f32
+    mono: bool
+}
+
+pub fn Plucked.play(n: Note) -> (Plucked, f32, f32, f32) needs { Math } {
+    let d = Design.new(n)
+    match n.sound {
+        s if s.within(.Nylon, .Distortion) => guitars(n, mut d),
+        s if s.within(.Banjo, .Pizzicato) => plucked(n, mut d),
+        s if s.within(.Harpsichord, .Toy) => keyboards(n, mut d),
+        s if s.within(.Upright, .Slap) => basses(n, mut d),
+        _ => mallets(n, mut d),
+    }
+    // A connected note is reached by the hand that is already holding the
+    // string: it slides there, with little left of the attack.
+    let tied = d.slides && n.glide != 0.0
+    if tied {
+        d.bend = (100.0 * n.glide, 0.02)
+        d.click.level *= 0.3
+        d.rise = d.rise.max(0.006)
+    }
+    // While the late strings wait, a slide turns the first one further.
+    let turned = (cents(d.bend.0) - 1.0) * d.bend.1 * (1.0 - Math.exp((-d.delay / d.bend.1)))
+    for i in 0..d.spectrum.count {
+        if d.spectrum.list[i].late {
+            d.spectrum.list[i].phase += d.spectrum.list[i].hz * turned
+        }
+    }
+    let mono = d.operators is .None
+    let scale = if mono { 1.0 / d.spectrum.loudness() } else { 1.0 }
+    let block = CHUNK.to_f32()
+    for i in 0..d.spectrum.count {
+        if d.spectrum.list[i].pan != 0.0 { mono = false }
+    }
+    let (cents_deep, speed, onset) = d.vibrato
+    let model = Plucked {
+        gesture: n.gesture,
+        ring: Ring.new(mut d.spectrum, scale, d.delay, n),
+        operators: d.operators,
+        noise: d.stroke,
+        click: Burst.new(d.click, n.elapsed, n.rate),
+        stop: Burst.new(d.stop, 0.0, n.rate),
+        again: if d.delay > n.elapsed && d.click.level > 0.0 {
+            ((d.delay - n.elapsed) * n.rate / block).to_u32() + 1
+        } else {
+            0
+        },
+        second: 0.7 * d.click.level,
+        gate: (n.gate * n.rate / block).to_u32() + 1,
+        bend: (cents(d.bend.0) - 1.0) * Math.exp((-n.elapsed / d.bend.1)),
+        bend_keep: pole(d.bend.1, n.rate / block),
+        slides: d.slides,
+        vibrato: (speed * n.elapsed).fract(),
+        vibrato_speed: speed * block / n.rate,
+        depth: cents(cents_deep) - 1.0,
+        opening: Math.exp((-n.elapsed / onset)),
+        opening_keep: pole(onset, n.rate / block),
+        tremolo: (d.tremolo.1 * n.elapsed).fract(),
+        tremolo_speed: d.tremolo.1 / n.rate,
+        sway: d.tremolo.0,
+        drive: d.drive,
+        skew: d.skew,
+        center: [0.0; 2],
+        leak: 1.0 - pole(0.012, n.rate),
+        mono,
+    }
+    let force = n.v * (0.66 + 0.4 * n.v)
+    (model, d.rise, d.release, d.gain * force)
+}
+
+// Deviation of the pitch, constant over a chunk of less than a millisecond.
+priv fn Plucked.pitch(mut voice: Plucked, mut pressure: [f32; 32]) -> f32 {
+    let ratio = 1.0f32
+    if voice.slides && voice.gesture.present() {
+        for x in mut pressure {
+            let control = voice.gesture.tick()
+            ratio = control.0
+            x = control.1
+        }
+    } else {
+        let open = 1.0 - voice.opening
+        ratio += voice.depth * open * sine(voice.vibrato)
+        voice.vibrato = (voice.vibrato + voice.vibrato_speed).fract()
+        voice.opening *= voice.opening_keep
+    }
+    ratio *= 1.0 + voice.bend
+    voice.bend *= voice.bend_keep
+    if voice.bend.abs() < 1e-6 {
+        voice.bend = 0.0
+    }
+    ratio - 1.0
+}
+
+pub fn Plucked.render(mut voice: Plucked, mut left: [f32; 32], mut right: [f32; 32]) {
+    let pressure = [1.0f32; 32]
+    let shift = voice.pitch(mut pressure)
+    voice.ring.render(shift, mut left, mut right)
+    if voice.operators is .Some(previous) {
+        let operators = previous
+        operators.render(mut left, mut right)
+        voice.operators = .Some(operators)
+    }
+    if voice.again > 0 {
+        voice.again -= 1
+        if voice.again == 0 {
+            voice.click.level += voice.second
+        }
+    }
+    if voice.click.level > QUIET {
+        voice.click.render(mut voice.noise, mut left, mut right)
+    }
+    if voice.gate > 0 {
+        voice.gate -= 1
+    } else if voice.stop.level > QUIET {
+        voice.stop.render(mut voice.noise, mut left, mut right)
+    }
+    if voice.drive > 0.0 {
+        voice.pickup(0, mut left)
+        if voice.mono {
+            right = left
+        } else {
+            voice.pickup(1, mut right)
+        }
+    }
+    if voice.sway > 0.0 {
+        for i in 0..CHUNK {
+            voice.tremolo += voice.tremolo_speed
+            let wave = 1.0 - voice.sway * (0.5 - 0.5 * sine(voice.tremolo + 0.25))
+            left[i] *= wave
+            right[i] *= wave
+        }
+        voice.tremolo = voice.tremolo.fract()
+    }
+    if voice.slides && voice.gesture.present() {
+        for i in 0..CHUNK {
+            left[i] *= pressure[i]
+            right[i] *= pressure[i]
+        }
+    }
+}
+
+// The signal grows faster on the side where the metal nears the pickup.
+// The slow part of the asymmetry does not pass the output capacitor.
+priv fn Plucked.pickup(mut voice: Plucked, side: u64, mut bus: [f32; 32]) {
+    let level = 1.0 / voice.drive
+    let center = voice.center[side]
+    for x in mut bus {
+        let near = x * voice.drive
+        let y = 2.0 * saturate(0.5 * near / (1.0 - voice.skew * near.clamp(-1.0, 1.0)))
+        center += voice.leak * (y - center)
+        x = (y - center) * level
+    }
+    voice.center[side] = center
+}
+
+// How much of the common wooden body answers each instrument.
+priv fn board(sound: Sound) -> f32 {
+    match sound {
+        .Honkytonk => 0.2,
+        .Harpsichord | .Harp | .Dulcimer => 0.14,
+        .Nylon | .Steel | .Twelve | .Mandolin | .Koto | .Oud | .Upright | .Sitar => 0.1,
+        .Ukulele | .Banjo | .Pizzicato | .Toy | .Celesta => 0.12,
+        _ => 0.0,
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "factory"
+    entry: "factory.main"
+    deps: [Dep { name: "pcm" }, Dep { name: "vocal", allow_ffi: true }]
+    caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "dlclose", "@indirect"] }
+}

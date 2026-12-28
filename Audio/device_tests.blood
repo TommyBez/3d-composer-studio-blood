@@ -1,0 +1,148 @@
+namespace audio
+
+test "null and empty buffers, range checks and released snapshots" {
+    provide { Heap, Words, std.Unsafe } {
+        assert score_create(Timeline { length: 1 }).is_null()
+        assert score_create(Timeline { bpm: 0.0 }).is_null()
+        let song = score_create(Timeline {})
+        assert !score_append(song, Strip {}, [Event { length: 1, pitch: 128 }], [], .None)
+        assert !score_append(song, Strip { sound: 142 }, [], [], .None)
+        assert score_append(song, Strip {}, [], [], .None)
+        let previous = score_snapshot(song)
+        score_free(song)
+        let next = score_create(Timeline {})
+        assert !score_reuse(next, Strip { identity: 25 }, previous, 0, .None)
+        assert score_reuse(next, Strip {}, previous, 0, .None)
+        score_free(previous)
+        assert next.read().tracks.read_at(0).refs.unique()
+        score_free(next)
+    }
+}
+
+// Playback fingerprints from the released desktop engine. Each case covers
+// simultaneous and out-of-order events, expression, a fader update, seeking,
+// looping and blocks from one to sixteen thousand frames.
+priv fn reference_track(id: u32, sampled: bool) -> (std.ffi.MutPtr<Song>, std.ffi.MutPtr<Song>) needs { Heap, Words, std.Unsafe } {
+    let events: Vec<Event> = []
+    events.push(Event { length: 25375, pitch: 60, seed: 14527, velocity: 0.87 })
+    events.push(Event { frame: 21, length: 8100, pitch: 67, seed: 672, velocity: 0.53, point_count: 3 })
+    events.push(Event { frame: 20903, length: 3058, pitch: 36, seed: 55, velocity: 0.74 })
+    events.push(Event { frame: 7294, length: 1704, pitch: 64, seed: 4658, velocity: 0.66 })
+    events.push(Event { frame: 7294, length: 8419, pitch: 69, seed: 67, velocity: 0.49 })
+    events.push(Event { frame: 25500, length: 2400, pitch: 59, seed: 53, velocity: 0.74 })
+    let points: Vec<Pressure> = []
+    points.push(Pressure { cents: 0, pressure: 102 })
+    points.push(Pressure { cents: 100, pressure: 63 })
+    points.push(Pressure { cents: -27, pressure: 122 })
+    let info = Timeline { length: 40184, bpm: 121.5, master: 0.77, duck: 0.41 }
+    let strip = Strip {
+        identity: 213, sound: id, flags: if sampled { 1 } else { 0 }
+        level: 0.79, pan: 0.34, tone: 0.54, reverb: 0.41, delay: 0.36
+        attack: 0.54, release: 0.71, touch: 0.44, motion: 0.61, rotary: 0.39
+        phaser: 0.31, low: -0.5, high: 0.63, width: 1.1, drive: 0.22
+    }
+    let song = new_song(info)
+    assert score_append(song, strip, events, points, .None)
+    let snapshot = snapshot(song)
+    let next = new_song(info)
+    strip.level = 0.68
+    assert reuse(next, strip, snapshot, 0, .None)
+    drop_song(snapshot)
+    (song, next)
+}
+
+priv fn sample_bank(mode: u32) -> std.ffi.MutPtr<Library> needs { Math, Heap, Words, std.Unsafe } {
+    let bank = empty_library()
+    if mode == 0 { return bank }
+    // The desktop oracle receives these same signed 16-bit samples as
+    // exact multiples of 2^-15, before interpolation or DSP.
+    let bytes: Vec<u8> = []
+    for i in 0..32000u64 {
+        let left = std.f32.round_ties_even(32768.0*0.22*Math.sin(i.to_f32()*0.201)).to_i16()
+        bytes.push_byte(left.to_u8())
+        bytes.push_byte((left.to_u16() >> 8).to_u8())
+        if mode == 2 {
+            let right = std.f32.round_ties_even(32768.0*0.21*Math.cos(i.to_f32()*0.221)).to_i16()
+            bytes.push_byte(right.to_u8())
+            bytes.push_byte((right.to_u16() >> 8).to_u8())
+        }
+    }
+    let data = InstrumentPCM { bytes, channels: mode.to_u64() }
+    let zones: Vec<Zone> = []
+    zones.push(Zone { key: 60, velocity: 80, offset: 0, length: 16000, loop_at: 201, cents: 2.1 })
+    zones.push(Zone { key: 67, velocity: 110, offset: 16000, length: 16000, loop_at: 1200, cents: 0.0 })
+    zones.push(Zone { key: 36, velocity: 100, offset: 0, length: 16000, loop_at: 0, cents: 0.3 })
+    for id in 0..142u32 { assert bank_add(bank,[id],data,zones) }
+    bank
+}
+
+@overflow(wrap)
+priv fn render_catalog(mode: u32) -> u64 needs { Heap, Math, Words, Silence, std.Unsafe } {
+    let result = 14695981039346656037u64
+    let size = [1u64, 280, 127, 13, 513, 128, 255, 329, 3090, 8192, 63, 512, 8191, 16000, 4096]
+    let bank = sample_bank(mode)
+    let l = reserve<f32>(53000)
+    let r = reserve<f32>(53000)
+    for id in 0..142u32 {
+        let d = new_device(bank)
+        let (song, next) = reference_track(id, mode != 0)
+        publish(d.read(), song)
+        d.read().store(PLAYING, 1)
+        let offset = 0u64
+        let j = 0u64
+        while offset < 53000 {
+            let n = std.num.min(size[j % size.len()], 53000 - offset)
+            if j == 6 { publish(d.read(), next) }
+            if j == 10 { d.read().store(SEEK, 15004) }
+            if j == 11 { collect(d.read()) }
+            assert render_device(d.read(), l.add(offset), r.add(offset), n, 1234 + j, Stems {})
+            assert d.read().load(PLAYING) != 0
+            offset += n
+            j += 1
+        }
+        for channel in [l, r] {
+            for i in 0..53000u64 {
+                let x = channel.read_at(i).to_bits().to_u64()
+                result = (result ^ x) * 1099511628211
+            }
+        }
+        close_device(d)
+    }
+    dispose(l)
+    dispose(r)
+    drop_library(bank)
+    result
+}
+
+test "all 142 synthesized patches through the complete mix match desktop output" {
+    provide { Math, Heap, Words, Silence, std.Unsafe } { assert render_catalog(0) == 0xbe167c9ffa1baec5 }
+}
+test "mono samples, pitch mapping and loop boundaries match the reference" {
+    provide { Math, Heap, Words, Silence, std.Unsafe } { assert render_catalog(1) == 0x1eaa2cf598a83153 }
+}
+test "stereo samples and percussion fallback match the reference" {
+    provide { Math, Heap, Words, Silence, std.Unsafe } { assert render_catalog(2) == 0xff091525dd4ed2a9 }
+}
+
+test "one sample set can serve multiple patches without duplicate owners" {
+    provide { Heap, Words, std.Unsafe } {
+        let handle = bank_create()
+        defer bank_free(handle)
+        let pcm = InstrumentPCM { bytes: Vec.filled(32,0u8), channels: 1 }
+        let zone = Zone { key: 55, velocity: 94, offset: 0, length: 16, loop_at: 0, cents: -3.2 }
+        assert !bank_add(handle,[],pcm,[zone])
+        assert !bank_add(handle,[3,3],pcm,[zone])
+        assert !bank_add(handle,[3,142],pcm,[zone])
+        let bank = handle.read()
+        assert bank.slots.read_at(3).samples.is_null()
+        assert bank_add(handle,[3,0,1],pcm,[zone])
+        let data = bank.slots.read_at(3)
+        assert !data.shares && !data.samples.is_null()
+        for i in 0..2u64 {
+            let item = bank.slots.read_at(i)
+            assert item.shares && item.samples.raw() == data.samples.raw()
+        }
+        assert !bank_add(handle,[2,0],pcm,[zone])
+        assert bank.slots.read_at(2).samples.is_null()
+    }
+}

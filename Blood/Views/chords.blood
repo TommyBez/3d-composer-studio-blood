@@ -1,0 +1,143 @@
+namespace orbita
+
+priv fn chord_words(line: str) -> Vec<str> {
+    let separated = std.text.replace(std.text.replace(line,"|"," "),","," ")
+    std.text.split_whitespace(separated)
+}
+
+priv fn chord_scroll_limit(p: Panel, count: u64) -> f64 {
+    let rows = (std.num.min(count,BAR_LIMIT)+5)/6
+    (rows.to_f64()*50.0-chord_area(p).h).max(0.0)
+}
+
+priv fn fit_chords(mut p: Panel, count: u64) {
+    p.index = std.num.min(p.index,std.num.max(1u64,std.num.min(count,BAR_LIMIT))-1)
+    p.scroll = p.scroll.clamp(0.0,chord_scroll_limit(p,count))
+}
+
+priv fn replace_chords(mut panel: Panel, words: Vec<str>) {
+    panel.text = std.text.join(words," ")
+    fit_chords(mut panel,words.len())
+    panel.message = ""
+}
+
+priv fn shift_chords(mut panel: Panel, delta: i64) {
+    let labels = chord_words(panel.text)
+    for name in mut labels {
+        if (try parse_chord(name)) is .Ok(c) { name = chord_name(c,delta) }
+    }
+    replace_chords(mut panel,labels)
+}
+
+priv fn resize_chords(mut panel: Panel, add: bool) {
+    let base = chord_words(panel.text)
+    let count = if add { std.num.min(BAR_LIMIT,std.num.max(1u64,base.len())+1) } else { std.num.max(2u64,base.len())-1 }
+    if base.is_empty() { base.push("C") }
+    let next = [base[i%base.len()].clone() for i in 0..count]
+    replace_chords(mut panel,next)
+    panel.scroll = chord_scroll_limit(panel,count)
+}
+
+priv fn patch_chord(mut panel: Panel, root: bool, index: u64) {
+    let labels = chord_words(panel.text)
+    let i = panel.index
+    if i >= labels.len() || index >= 19 { return }
+    let key = "C"
+    let suffix = ""
+    if (try parse_chord(labels[i])) is .Ok(chord) {
+        key = spelling(chord.root)
+        suffix = chord.quality.clone()
+    }
+    if root { key = spelling(index.to_i64()) } else { suffix = COMMON_CHORDS[index].clone() }
+    labels[i] = "$key$suffix"
+    replace_chords(mut panel,labels)
+}
+
+priv fn apply_harmony(mut book: Book, panel: Panel, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let words = chord_words(panel.text)
+    if words.is_empty() || words.len() > BAR_LIMIT { fail .Notice("Use 1 to 128 bars.") }
+    let song = book.song.clone()
+    resize_song(mut song,words.len(),panel.repeat_parts)?
+    for i in 0..words.len() {
+        if song.chords[i] != words[i] { set_harmony(mut song,i,words[i],panel.follow,catalog)? }
+    }
+    commit_change(mut book,move song,"harmony","",catalog)?
+}
+
+priv fn modal_link(c: Canvas, mut hits: Vec<Target>, b: Box, action: str, title: str, hint: str) needs { Paint } {
+    plate(c,b,6.0,RAISED,1.0,HAIR)
+    centered(c,title,b,12.0,MEDIUM,BRIGHT)
+    hit(mut hits,b,action,hint)
+}
+
+priv fn chord_area(p: Panel) -> Box { rect(p.box.x+23.0,p.box.y+205.0,p.box.w-46.0,150.0) }
+
+priv fn harmony_panel(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    panel_title(c,mut hits,p,"Harmony & loop")
+    let b = p.box.inset(23.0,23.0)
+    let labels = chord_words(p.text)
+    let y = b.y+43.0
+    label(c,"One chord per bar",rect(b.x,y,265.0,24.0),13.0,REGULAR,QUIET)
+    right_label(c,"${labels.len()} bars",rect(b.right()-135.0,y,108.0,24.0),13.0,MEDIUM,BRIGHT)
+    stepper(c,mut hits,rect(b.right()-20.0,y,20.0,24.0),"bars","","loop length")
+    panel_field(c,mut hits,ui,rect(b.x,y+40.0,b.w,82.0),"chords","Dm7 Dm7 Fmaj7 G",15.0)
+    let v = chord_area(p)
+    let width = (v.w-30.0)/6.0
+    let start = hits.len()
+    crop(c,v)
+    for i in 0..std.num.min(labels.len(),BAR_LIMIT) {
+        let x = v.x+(i%6).to_f64()*(width+6.0)
+        let top = v.y+(i/6).to_f64()*50.0-p.scroll
+        let box = rect(x,top,width,44.0)
+        if !v.overlap(box).valid() { continue }
+        let selected = p.index == i
+        let valid = (try parse_chord(labels[i])).is_ok()
+        let ink = if !valid { ALERT } else if selected { LIME } else { BRIGHT }
+        plate(c,box,7.0,if selected { LIME } else { RAISED },if selected { 0.13 } else { 1.0 },HAIR)
+        digits(c,"${i+1}",rect(x,top+6.0,width,12.0),10.0,MEDIUM,GHOST,0)
+        centered(c,labels[i],rect(x+3.0,top+20.0,width-6.0,18.0),13.0,SEMI,ink)
+        specify(mut hits,box,"selectBar","",i,"Bar ${i+1} · ${labels[i]}")
+    }
+    fit_hits(mut hits,start,v)
+    uncrop(c)
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollChords", label: "Chord rows", area: rect(v.x,v.y,v.w+12.0,v.h)
+        extra: chord_scroll_limit(p,labels.len()), step: 50.0
+    })
+    y = v.bottom()+14.0
+    dropdown(c,mut hits,"Root",rect(b.x,y,92.0,25.0),"rootChoices","",true)
+    dropdown(c,mut hits,"Quality",rect(b.x+101.0,y,109.0,25.0),"qualityChoices","",true)
+    modal_link(c,mut hits,rect(b.right()-94.0,y,43.0,25.0),"downOne","−1","Transpose down one semitone")
+    modal_link(c,mut hits,rect(b.right()-43.0,y,43.0,25.0),"upOne","+1","Transpose up one semitone")
+    toggle_box(c,mut hits,rect(b.x,y+41.0,b.w,22.0),"Move pitched notes with chords","follow",p.follow)
+    toggle_box(c,mut hits,rect(b.x,y+75.0,b.w,22.0),"Repeat existing parts when extending the loop","repeatParts",p.repeat_parts)
+    if !p.message.is_empty() { label(c,p.message,rect(b.x,y+106.0,b.w,20.0),12.0,REGULAR,ALERT) }
+    else if labels.len() < st.book.song.chords.len() {
+        let note = "Notes beyond bar ${labels.len()} will be removed. You can undo this."
+        label(c,note,rect(b.x,y+106.0,b.w,20.0),12.0,REGULAR,QUIET)
+    }
+    action_button(c,mut hits,rect(b.right()-157.0,b.bottom()-34.0,76.0,34.0),"dismiss","Cancel",false)
+    action_button(c,mut hits,rect(b.right()-73.0,b.bottom()-34.0,73.0,34.0),"applyHarmony","Apply",true)
+}
+
+priv fn name_panel(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    panel_title(c,mut hits,p,"Rename project")
+    let b = p.box.inset(23.0,23.0)
+    panel_field(c,mut hits,ui,rect(b.x,b.y+42.0,b.w,41.0),"projectName","Project title",15.0)
+    action_button(c,mut hits,rect(b.right()-86.0,b.bottom()-34.0,86.0,34.0),"renameProject","Rename",true)
+    alert_line(c,p)
+}
+
+priv fn tempo_panel(c: Canvas, mut hits: Vec<Target>, ui: Interface) needs { Paint } {
+    let p = ui.panel
+    let b = p.box.inset(23.0,23.0)
+    label(c,"Tempo",rect(b.x,b.y,96.0,34.0),15.0,SEMI,BRIGHT)
+    action_button(c,mut hits,rect(b.right()-55.0,b.y,55.0,34.0),"tap","Tap",false)
+    stepper(c,mut hits,rect(b.x,b.y+55.0,20.0,24.0),"stepTempo","","tempo")
+    let field = rect(b.x+28.0,b.y+51.0,96.0,32.0)
+    panel_field(c,mut hits,ui,field,"bpmField","BPM",14.0)
+    if !p.message.is_empty() { border(c,field,7.0,ALERT,1.0,1.0) }
+    action_button(c,mut hits,rect(b.right()-58.0,b.bottom()-34.0,58.0,34.0),"setTempo","Set",true)
+}

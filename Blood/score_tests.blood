@@ -1,0 +1,31 @@
+namespace orbita
+
+test "the document representation survives a Blood round trip" {
+    let score = Score {}
+    let track = Track { id: "keys", name: "Electric piano", sound: "rhodes", color: 2 }
+    track.notes.push(placed(1.0, 60, 0.8, 102))
+    track.notes.push(placed(0.0, 50, 0.2, 70))
+    sort_notes(mut track)
+    score.tracks.push(move track)
+    let json = std.json.encode(score)
+    let restored = std.json.decode<Score>(json)?
+    assert restored.tracks[0].notes[0].pitch == 50
+    assert restored.tracks[0].notes[1].velocity == 102
+    assert beats(restored) == 16.0
+    assert json.contains("swingGrid")
+    assert limit_text("♯D♭m7", 3) == "♯D♭"
+}
+
+test "opening song has the eight original parts" {
+    let score = night_drive()?
+    assert score.title == "Night Drive"
+    assert score.bpm == 118.0
+    assert beats(score) == 32.0
+    let counts: [u64; 8] = [152, 47, 139, 96, 21, 47, 30, 37]
+    assert score.tracks.len() == 8
+    for i in 0..8u64 {
+        let part = score.tracks[i]
+        assert part.notes.len() == counts[i]
+        for j in 1..part.notes.len() { assert part.notes[j].at >= part.notes[j - 1].at }
+    }
+}

@@ -1,0 +1,168 @@
+namespace checks
+
+priv const MODELS: [str; 2] = ["Silero","SwiftF0"]
+priv const APP: str = "dist/Orbita.app"
+priv const APP_ID: str = "studio.orbita.blood"
+priv const LAB: str = ".build/Lab/StudioLab"
+
+priv fn folder(path: str) needs { std.sys.Fs } fails { Issue } {
+    if (try std.sys.Fs.make_dir_all(path)).is_err() { fail .Message("Cannot create $path.") }
+}
+
+// A private staging directory on the same volume as the destination.
+priv fn temporary(label: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Issue } {
+    let pid = std.sys.Process.pid()
+    for i in 0..128u64 {
+        let path = ".build/$label.$pid.$i"
+        if (try std.sys.Fs.create_dir_mode(path,448)).is_ok() { return path }
+    }
+    fail .Message("Cannot stage $label.")
+}
+
+priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { Issue } {
+    let .Ok(parent) = try std.path.parent(to) else { fail .Message("Missing parent for $to.") }
+    folder(parent)?
+    if (try std.sys.Fs.copy_file(from,to)).is_err() { fail .Message("Cannot copy $from.") }
+}
+
+priv fn copy_tree(from: str, to: str, resources: bool) needs { std.sys.Fs } fails { Issue } {
+    let paths: Vec<str> = []
+    files(from,"",resources,mut paths)?
+    for path in paths { copy("$from/$path","$to/$path")? }
+}
+
+priv fn model_version() -> str needs { std.sys.Process, std.sys.Fs } fails { Issue } {
+    let compiler = run("/usr/bin/xcrun",["--find","coremlcompiler"])?.stdout.trim()
+    let stamp = std.enc.hex_32(std.crypto.sha256(read(compiler)?))
+    for model in MODELS {
+        let root = "Resources/Models/$model.mlpackage"
+        let paths: Vec<str> = []
+        files(root,"",false,mut paths)?
+        paths.sort()
+        for path in paths {
+            if path.ends_with(".DS_Store") { continue }
+            let digest = std.enc.hex_32(std.crypto.sha256(read("$root/$path")?))
+            stamp.push("\n$model/$path $digest")
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(stamp))
+}
+
+priv fn prepare_models() needs { Audit } fails { Issue } {
+    let name = model_version()?
+    let root = ".build/Models"
+    let final = "$root/$name"
+    folder(root)?
+    if !(std.sys.Fs.exists(final) ?? false) {
+        let stage = temporary("models")?
+        defer { let _ = try std.sys.Fs.remove_tree(stage) }
+        for model in MODELS {
+            let _ = run("/usr/bin/xcrun",["coremlcompiler","compile","Resources/Models/$model.mlpackage",stage.clone()])?
+        }
+        if (try std.sys.Fs.rename(stage,final)).is_err() && !(std.sys.Fs.exists(final) ?? false) {
+            fail .Message("Cannot install the compiled models.")
+        }
+    }
+    for model in MODELS {
+        require(!read("$final/$model.mlmodelc/coremldata.bin")?.is_empty(),"Incomplete compiled model $model.")?
+    }
+    if (try std.sys.Fs.write_atomic("$root/active","$name\n")).is_err() { fail .Message("Cannot write the model stamp.") }
+}
+
+priv fn sign(app: str, binary: str) needs { std.sys.Process, std.sys.Fs } fails { Issue } {
+    let exe = "$app/Contents/MacOS"
+    folder(exe)?
+    let _ = run("/usr/bin/xcrun",["strip","-S","-x","-no_code_signature_warning","-o","$exe/Orbita",binary.clone()])?
+    let _ = run("/usr/bin/plutil",["-lint","$app/Contents/Info.plist"])?
+    let _ = run("/usr/bin/codesign",["--force","--sign","-","--timestamp=none",app.clone()])?
+    let _ = run("/usr/bin/codesign",["--verify","--deep","--strict",app.clone()])?
+}
+
+priv fn install_app(app: str, stage: str) needs { std.sys.Process, std.sys.Fs } fails { Issue } {
+    folder("dist")?
+    let previous = "$stage/previous.app"
+    let backup = false
+    if (try std.sys.Fs.lstat(APP)) is .Ok(existing) {
+        require(existing.kind is .Dir,"Unexpected entry at $APP. Existing files preserved.")?
+        let id = run("/usr/bin/plutil",["-extract","CFBundleIdentifier","raw","$APP/Contents/Info.plist"])?.stdout.trim()
+        require(id == APP_ID,"Another app already exists at $APP. Existing files preserved.")?
+        if (try std.sys.Fs.rename(APP,previous)).is_err() { fail .Message("Cannot preserve the previous application.") }
+        backup = true
+    }
+    if (try std.sys.Fs.rename(app,APP)).is_err() {
+        if backup && (try std.sys.Fs.rename(previous,APP)).is_err() {
+            fail .Message("Could not install. The previous application is safe at $previous.")
+        }
+        fail .Message("Could not install the new application.")
+    }
+}
+
+priv fn package_app() needs { Audit } fails { Issue } {
+    let stage = temporary("bundle")?
+    let app = "$stage/Orbita.app"
+    let assets = "$app/Contents/Resources"
+    // Never delete a staging directory if it is the only copy of an earlier app.
+    let installed = false
+    defer {
+        if installed || !(std.sys.Fs.exists("$stage/previous.app") ?? true) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+        }
+    }
+    copy("Bundle/Info.plist","$app/Contents/Info.plist")?
+    copy("Bundle/Orbita.icns","$assets/Orbita.icns")?
+    copy_tree(".build/Runtime",assets,false)?
+    sign(app,".build/application/Orbita")?
+    verify_bundle(app)?
+    install_app(app,stage)?
+    installed = true
+    std.sys.Stdio.eprintln("Signed and installed $APP.")
+}
+
+priv fn synthetic_voice(path: str) needs { std.sys.Process } fails { Issue } {
+    let _ = run("/usr/bin/say",["-v","Samantha","-o",path.clone(),"Set the tempo to one hundred and thirty two beats per minute."])?
+}
+
+priv fn check_windows(paid: bool) needs { Audit } fails { Issue } {
+    let _ = run("/usr/bin/codesign",["--verify","--deep","--strict",APP.clone()])?
+    let stage = temporary("inspection")?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let app = "$stage/Orbita.app"
+    let plist = "$app/Contents/Info.plist"
+    copy("$APP/Contents/Info.plist",plist)?
+    copy_tree("$APP/Contents/Resources","$app/Contents/Resources",false)?
+    let _ = run("/usr/bin/plutil",["-replace","CFBundleIdentifier","-string","$APP_ID.verification",plist.clone()])?
+    for entry in ["CFBundleDocumentTypes","UTExportedTypeDeclarations","NSMicrophoneUsageDescription"] {
+        let _ = run("/usr/bin/plutil",["-remove",entry.clone(),plist.clone()])?
+    }
+    sign(app,LAB)?
+    let mode = if paid { "ai-check" } else { "windows" }
+    if paid {
+        std.sys.Stdio.eprintln("Paid AI Gateway check with a new score and synthetic voice.")
+        synthetic_voice("$stage/command.aiff")?
+    }
+    let cmd = std.sys.command("$app/Contents/MacOS/Orbita")
+    cmd.args = [mode.clone()]
+    cmd.timeout_ns = if paid { 540000000000u64 } else { 90000000000u64 }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { fail .Message("Cannot start the verification bundle.") }
+    require(result.status is .Code { code: 0 },"The packaged application check failed.")?
+    if !paid { verify_key_lookup(stage)? }
+}
+
+priv fn prepare_runtime() needs { Audit } fails { Issue } {
+    let path = ".build/Runtime"
+    let program = metal_source()?
+    let stage = temporary("runtime")?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    copy_tree("Resources","$stage/assets",true)?
+    prepare_weights("$stage/assets/Models")?
+    if (try std.sys.Fs.write_atomic("$stage/assets/Stage.metal",program)).is_err() {
+        fail .Message("Cannot write the generated device program.")
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(previous) {
+        require(previous.kind is .Dir,"Unexpected entry at $path.")?
+        if (try std.sys.Fs.rename(path,"$stage/old")).is_err() { fail .Message("Cannot stage the runtime assets.") }
+    }
+    if (try std.sys.Fs.rename("$stage/assets",path)).is_err() { fail .Message("Cannot install the runtime assets.") }
+}

@@ -1,0 +1,94 @@
+namespace pcm
+
+priv fn riff(bits: u16, tag: u16, extended: bool, raw: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str("RIFF")
+    v.push_u32_le(0)
+    v.push_str("WAVEJUNK")
+    v.push_u32_le(1)
+    v.push_u16_le(0x7f)
+    v.push_str("fmt ")
+    v.push_u32_le(if extended { 40u32 } else { 16u32 })
+    v.push_u16_le(if extended { 0xfffeu16 } else { tag })
+    v.push_u16_le(1)
+    v.push_u32_le(48000)
+    v.push_u32_le(48000*bits.to_u32()/8)
+    v.push_u16_le(bits/8)
+    v.push_u16_le(bits)
+    if extended {
+        v.push_u16_le(22)
+        v.push_u16_le(bits)
+        v.push_u32_le(4)
+        v.push_u32_le(tag.to_u32())
+        v.push_u32_be(0x00001000)
+        v.push_u64_be(0x800000aa00389b71)
+    }
+    v.push_str("data")
+    v.push_u32_le(raw.len().to_u32())
+    v.push_bytes(raw)
+    if raw.len()%2 == 1 { v.push_byte(0) }
+    v.put_u32_le(4,v.len().to_u32()-8)
+    move v
+}
+
+test "RIFF honors chunk padding, depth, signedness and extensible type" {
+    let v = decode(riff(8,1,false,[0,128,255]))?
+    assert v.rate == 48000 && v.channels == 1
+    assert v.data == [-1.0f32,0.0,127.0/128.0]
+    for extended in [true,false] {
+        assert decode(riff(16,1,extended,[0,128,0,64]))?.data == [-1.0f32,0.5]
+        assert decode(riff(24,1,extended,[255,255,255,0,0,128]))?.data == [-1.0f32/8388608.0,-1.0]
+        assert decode(riff(32,1,extended,[0,0,0,96]))?.data == [0.75f32]
+        assert decode(riff(32,3,extended,[0,0,0,191]))?.data == [-0.5f32]
+        assert decode(riff(64,3,extended,[0,0,0,0,0,0,240,63]))?.data == [1.0f32]
+    }
+}
+
+priv fn form(kind: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str("FORM")
+    v.push_u32_be(0)
+    v.push_str(if kind.is_empty() { "AIFF" } else { "AIFC" })
+    v.push_str("COMM")
+    v.push_u32_be(if kind.is_empty() { 18u32 } else { 24u32 })
+    v.push_u16_be(1)
+    v.push_u32_be(2)
+    v.push_u16_be(16)
+    v.push_u16_be(0x400e)
+    v.push_u64_be(0xbb80000000000000)
+    if !kind.is_empty() { v.push_str(kind); v.push_u16_be(0) }
+    v.push_str("SSND")
+    v.push_u32_be(14)
+    v.push_u32_be(2)
+    v.push_u32_be(0)
+    v.push_u16_be(0xffff)
+    v.push_u16_be(0x8000)
+    v.push_u16_be(0x4000)
+    v.put_u32_be(4,v.len().to_u32()-8)
+    move v
+}
+
+test "AIFF and AIFC honor the sound offset and compression byte order" {
+    for name in ["","twos","NONE"] {
+        let v = decode(form(name))?
+        assert v.rate == 48000 && v.channels == 1 && v.data == [-1.0f32,0.5]
+    }
+    assert decode(form("sowt"))?.data == [128.0f32/32768.0,64.0/32768.0]
+    assert (try decode(form("ulaw"))) is .Err(.Unsupported)
+}
+
+test "Short headers, forged lengths and invalid audio cannot escape the payload" {
+    for valid in [form(""),form("sowt"),riff(24,1,true,[1,2,3]),riff(16,1,false,[0,1])] {
+        for i in 0..valid.len() { assert (try decode(valid[0..i])).is_err() }
+    }
+    let a = form("NONE")
+    a.put_u32_be(22,0xffffffff)
+    assert (try decode(a)) is .Err(.TooLong)
+    let w = riff(16,1,true,[0,1,0,1])
+    w.put_u32_le(26,0xffffffff)
+    assert (try decode(w)) is .Err(.Malformed)
+    assert (try decode(riff(24,1,false,[0,1]))) is .Err(.Malformed)
+    assert (try decode(riff(32,3,false,[0,0,192,127]))) is .Err(.Malformed)
+    assert (try decode(riff(64,3,false,[0,0,0,0,0,0,240,127]))) is .Err(.Malformed)
+    assert (try decode("fLaC")) is .Err(.Malformed)
+}

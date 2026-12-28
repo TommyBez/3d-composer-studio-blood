@@ -1,0 +1,83 @@
+namespace orbita
+
+priv fn find_accessible(view: Obj, identifier: str) -> Obj needs { Mac } {
+    let children = view.get(c"accessibilityChildren")
+    for i in 0..children.count() {
+        let item = children.at(i)
+        if item.get(c"accessibilityIdentifier").text() == identifier { return item }
+    }
+    Obj {}
+}
+
+// Query only our own NSView. No Accessibility permission or other app is involved.
+test "AppKit accessibility elements operate tracks, faders, panels and native text" {
+    provide { std.Unsafe } { provide { Desktop, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        let view = ui.main.view
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert view.flag(c"isAccessibilityElement")
+        let tracks = find_accessible(view,"tracks")
+        assert !tracks.nil() && tracks.get(c"accessibilityRole").text() == "AXButton"
+        assert tracks.get(c"accessibilityLabel").text().contains("Tracks")
+        assert tracks.get(c"accessibilityParent") == view
+        let box = tracks.rect(c"accessibilityFrameInParentSpace")
+        assert box.valid() && tracks.rect(c"accessibilityFrame").valid()
+        assert tracks.flag(c"accessibilityPerformPress")
+        handle_inbox(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert st.book.workspace.tracks && tracks == find_accessible(view,"tracks")
+        let fader = find_accessible(view,"fader.master")
+        assert !fader.nil() && fader.get(c"accessibilityRole").text() == "AXSlider"
+        let initial = st.book.song.master
+        assert fader.get(c"accessibilityValue").double(c"doubleValue") == initial
+        assert fader.flag(c"accessibilityPerformDecrement")
+        handle_inbox(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert st.book.song.master < initial && fader == find_accessible(view,"fader.master")
+        assert fader.flag(c"accessibilityPerformIncrement")
+        handle_inbox(mut ui,mut st)
+        assert (st.book.song.master - initial).abs() < 0.000001
+        fader.put(c"setAccessibilityValue:",decimal(0.35))
+        handle_inbox(mut ui,mut st)
+        assert st.book.song.master == 0.35
+        let composer = find_accessible(view,"composer")
+        assert composer.flag(c"accessibilityPerformPress")
+        handle_inbox(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert typing(ui) && view.get(c"accessibilityChildren").query(c"containsObject:",ui.field.native)
+        assert find_accessible(view,"composer").nil()
+        end_field(mut ui,mut st,false)?
+        run_command(mut ui,mut st,"stageOptions")
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert find_accessible(view,"tracks").nil()
+        assert !find_accessible(view,"resetLens").nil()
+        // The modal hides the old controls, including stale actions still queued by AppKit.
+        let _ = fader.flag(c"accessibilityPerformDecrement")
+        handle_inbox(mut ui,mut st)
+        assert st.book.song.master == 0.35
+        assert find_accessible(view,"dismiss").flag(c"accessibilityPerformPress")
+        handle_inbox(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert ui.panel.kind.is_empty() && !find_accessible(view,"tracks").nil()
+        run_command(mut ui,mut st,"inspector")
+        prepare_screen(mut ui,st,AppKit.now())?
+        let bar = find_accessible(view,"scrollbar.scrollInspector.1")
+        assert !bar.nil() && bar.get(c"accessibilityRole").text() == "AXScrollBar"
+        assert bar.word(c"accessibilityOrientation") == 1
+        assert bar.flag(c"accessibilityPerformIncrement")
+        handle_inbox(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert ui.scroll.controls == 48.0
+        let scrolled = find_accessible(view,"scrollbar.scrollInspector.1")
+        scrolled.put(c"setAccessibilityValue:",decimal(10000.0))
+        handle_inbox(mut ui,mut st)
+        assert ui.scroll.controls == inspector_limit(st.book,ui.layout.controls)
+    } }
+}

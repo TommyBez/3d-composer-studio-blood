@@ -1,0 +1,7 @@
+Package {
+    name: "vocal"
+    caps: []
+    ffi: Ffi {
+        symbols: ["__sincos_stret", "sin", "cos", "log", "log2", "exp", "pow", "log10", "fmod"]
+    }
+}

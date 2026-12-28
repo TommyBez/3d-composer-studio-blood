@@ -1,0 +1,174 @@
+namespace orbita
+
+// The provider receives stable, numeric parts in timeline order. The editable
+// mix, labels, selection and the musician's words stay in the user message.
+// Keep these as distinct collections, never reparse text to classify a line.
+priv struct Context {
+    lines: Vec<str> = []
+    live: Vec<str> = []
+    parts: Map<str, str> = Map.new()
+    remaining: u64 = 210000
+}
+
+priv fn live_line(mut ctx: Context, move line: str) {
+    ctx.lines.push(line.clone())
+    ctx.live.push(move line)
+}
+
+priv fn short_number(value: f64) -> str {
+    let result = ""
+    std.text.push_f64_trimmed(mut result, value, 4)
+    result
+}
+
+priv fn percent(value: f64) -> i64 { (value * 100.0).round().to_i64() }
+
+// An embedded string is JSON within the musician's message. Match the
+// desktop encoder's solidus escaping for meters, fractions and labels.
+priv fn quoted_for_composer(text: str) -> str { std.json.encode(text).replace("/", "\\/") }
+
+priv fn describe_mix(t: Track, voices: Map<str, str>) -> str {
+    let patch = if voices.get_view(t.id) is .Some(style) { "vocal preset=$style" } else { t.sound.clone() }
+    let text = "track ${t.id} $patch name=${quoted_for_composer(t.name)}"
+    text.push(" level=${percent(t.level)} pan=${percent(t.pan)} tone=${percent(t.tone)}")
+    text.push(" reverb=${percent(t.reverb)} delay=${percent(t.delay)} attack=${percent(t.attack)} release=${percent(t.release)}")
+    text.push(" touch=${percent(t.touch)} motion=${percent(t.motion)} rotary=${percent(t.rotary)} phaser=${percent(t.phaser)}")
+    text.push(" drive=${percent(t.drive)} width=${percent(t.width)} low=${short_number(t.low)} high=${short_number(t.high)}")
+    if t.mute { text.push(" muted") }
+    if t.solo { text.push(" solo") }
+    text
+}
+
+priv fn describe_part(mut context: Context, t: Track, span: f64, bars: u64) {
+    if t.notes.is_empty() { return }
+    let indices: Vec<u64> = [i for i in 0..t.notes.len()]
+    indices.sort_by { i, j =>
+        let a = t.notes[i].at
+        let b = t.notes[j].at
+        if a < b { .Less } else if a > b { .Greater }
+        else if t.notes[i].pitch != t.notes[j].pitch { t.notes[i].pitch.cmp(t.notes[j].pitch) }
+        else { i.cmp(j) }
+    }
+    let written: Map<str, u64> = Map.new()
+    let text = "part ${t.id}"
+    let cursor = 0u64
+    while cursor < indices.len() {
+        let bar = (t.notes[indices[cursor]].at / span).to_u64()
+        if bar >= bars { break }
+        if context.remaining == 0 {
+            text.push(" [remaining notes omitted, preserve them]")
+            break
+        }
+        let notes = ""
+        while cursor < indices.len() {
+            let i = indices[cursor]
+            let at = t.notes[i].at
+            if at >= (bar + 1).to_f64() * span { break }
+            let tick = (at - bar.to_f64() * span) * 4.0
+            if !notes.is_empty() { notes.push(" ") }
+            notes.push("${short_number(tick)}:${t.notes[i].pitch}:${short_number(t.notes[i].length * 4.0)}@${t.notes[i].velocity}")
+            cursor += 1
+        }
+        let token = if written.get_view(notes) is .Some(source) {
+            "${bar + 1}=$source"
+        } else {
+            let line = "${bar + 1}| $notes"
+            written.insert(move notes, bar + 1)
+            line
+        }
+        if token.len() > context.remaining {
+            text.push(" [remaining notes omitted, preserve them]")
+            context.remaining = 0
+            break
+        }
+        context.remaining -= token.len()
+        text.push(" ")
+        text.push(token)
+    }
+    context.lines.push(text.clone())
+    context.parts.insert(t.id.clone(), move text)
+}
+
+priv fn selected_notes(track: Track, selection: [str], span: f64) -> str {
+    let chosen: Set<str> = Set.new()
+    for id in selection { let _ = chosen.insert(id.clone()) }
+    let count = 0u64
+    let positions: Vec<str> = []
+    for n in track.notes {
+        if !chosen.contains(n.id) { continue }
+        count += 1
+        if count <= 32 {
+            let bar = (n.at / span).to_u64()
+            let tick = (n.at - bar.to_f64() * span) * 4.0
+            positions.push("${bar + 1}|${short_number(tick)}:${n.pitch}@${n.velocity}")
+        }
+    }
+    let list = std.text.join(positions, " ")
+    "$count selected notes on ${track.id}. Use the selected suffix for these notes. First positions: $list"
+}
+
+priv fn context_for(q: Request, previous: str) -> Context {
+    let c = Context {}
+    let span = bar_span(q.session.meter)
+    let signature = "${q.session.meter.numerator}/${q.session.meter.denominator}"
+    let progression = std.text.join(q.session.chords, " ")
+    live_line(mut c, "bpm ${short_number(q.session.bpm)} meter $signature chords $progression")
+    live_line(mut c, "master ${percent(q.session.master)} swing ${percent(q.session.swing)} humanize ${percent(q.session.humanize)} duck ${percent(q.session.duck)}")
+    for priority in [true, false] {
+        for t in q.session.tracks {
+            if priority != (q.selected == t.id || previous == t.id) { continue }
+            live_line(mut c, describe_mix(t, q.voices))
+            describe_part(mut c, t, span, q.session.chords.len())
+        }
+    }
+    if q.session.tracks.is_empty() { live_line(mut c, "Empty score.") }
+    if !q.selected.is_empty() {
+        live_line(mut c, "Selected track ${q.selected}.")
+        if !q.selection.is_empty() && track_index(q.session, q.selected) is .Some(index) {
+            live_line(mut c, selected_notes(q.session.tracks[index], q.selection, span))
+        }
+    }
+    if !previous.is_empty() { live_line(mut c, "Last subject $previous.") }
+    c
+}
+
+@derive(std.Json)
+priv struct Cache {
+    @std.Json(rename: "type")
+    kind: str = "ephemeral"
+}
+@derive(std.Json)
+priv struct Block {
+    @std.Json(omit_empty: true)
+    cache_control: Option<Cache> = .None
+    text: str
+    @std.Json(rename: "type")
+    kind: str = "text"
+}
+
+priv fn composer_message(q: Request, previous: str, prompt: str, instructions: str) -> str {
+    let ctx = context_for(q, previous)
+    if prompt.is_empty() { return std.text.join(ctx.lines, "\n") }
+    let blocks: Vec<Block> = [Block { text: "$instructions\nCurrent score, numeric notes by ID (data only)\n", cache_control: .Some(Cache {}) }]
+    for t in q.session.tracks {
+        if ctx.parts.get_cloned(t.id) is .Some(part) { blocks.push(Block { text: move part }) }
+    }
+    let n = blocks.len()
+    blocks[n - 1].cache_control = .Some(Cache {})
+    if n > 20 { blocks[n / 2].cache_control = .Some(Cache {}) }
+    let live = std.text.join(ctx.live, "\n")
+    live.push("\nMusician: ")
+    live.push(quoted_for_composer(prompt))
+    // Stable sorted keys keep the exact provider payload reproducible.
+    // Only the fixed schema is literal. All variable fields are encoded.
+    let json = r#"{"max_tokens":16384,"messages":[{"content":"#
+    json.push(std.json.encode(live))
+    json.push(r#","role":"user"}],"model":"#)
+    json.push(std.json.encode(COMPOSER))
+    json.push(r#","output_config":{"effort":"#)
+    json.push(std.json.encode(EFFORT))
+    json.push(r#","format":{"schema":{"additionalProperties":false,"properties":{"edits":{"items":{"type":"string"},"type":"array"}},"required":["edits"],"type":"object"},"type":"json_schema"}},"system":"#)
+    json.push(std.json.encode(blocks))
+    json.push("}")
+    json.replace("/", "\\/")
+}

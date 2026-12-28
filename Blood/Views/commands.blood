@@ -1,0 +1,99 @@
+namespace orbita
+
+priv const SHIFT: u64 = 131072
+priv const CTRL: u64 = 262144
+priv const ALT: u64 = 524288
+priv const CMD: u64 = 1048576
+
+priv struct Command {
+    id: str
+    title: str
+    key: str
+    mods: u64
+    hint: str
+}
+
+priv fn command(id: str, title: str, key: str, mods: u64, hint: str) -> Command {
+    Command { id: id.clone(), title: title.clone(), key: key.clone(), mods, hint: if hint.is_empty() { title.clone() } else { hint.clone() } }
+}
+
+priv fn commands() -> Vec<Command> {
+    [
+        command("settings", "Settings…", ",", CMD, "Settings")
+        command("new", "New Project", "n", CMD, "")
+        command("open", "Open…", "o", CMD, "")
+        command("library", "Examples & Starting Points…", "o", CMD | SHIFT, "Projects and starting points")
+        command("import", "Import Audio…", "i", CMD, "")
+        command("save", "Save", "s", CMD, "")
+        command("saveAs", "Save As…", "s", CMD | SHIFT, "")
+        command("export", "Export…", "e", CMD, "Export")
+        command("guide", "Orbita Guide", "/", CMD, "")
+        command("undo", "Undo", "z", CMD, "")
+        command("redo", "Redo", "z", CMD | SHIFT, "")
+        command("add", "Add Track…", "t", CMD, "Add track")
+        command("duplicateTrack", "Duplicate Track", "d", CMD | SHIFT, "")
+        command("harmony", "Harmony & Loop…", "j", CMD, "Harmony")
+        command("composer", "Focus Composer", "k", CMD, "Compose")
+        command("mute", "Mute", "m", 0, "")
+        command("solo", "Solo", "s", 0, "")
+        command("selectAll", "Select All", "a", CMD, "")
+        command("cut", "Cut", "x", CMD, "")
+        command("copy", "Copy", "c", CMD, "")
+        command("paste", "Paste", "v", CMD, "")
+        command("duplicateNotes", "Duplicate selected notes", "d", CMD, "")
+        command("deleteNotes", "Delete selected notes", "Delete", 0, "")
+        command("quantize", "Quantize", "q", 0, "Quantize selection or part")
+        command("snap", "Snap", "g", 0, "Snap to grid")
+        command("pen", "Draw", "p", 0, "Pencil")
+        command("toggle", "Play / Pause", "Space", 0, "Play or pause")
+        command("stop", "Stop and Rewind", "Space", SHIFT, "Stop and rewind")
+        command("rewind", "Rewind", "Return", 0, "Return to start")
+        command("click", "Metronome", "k", 0, "")
+        command("loop", "Loop", "l", 0, "")
+        command("tap", "Tap Tempo", "t", CMD | SHIFT, "")
+        command("voice", "Voice Command", "v", 0, "Voice command")
+        command("handsFree", "Hands-Free Commands", "v", SHIFT, "Hands-free commands")
+        command("record", "Record…", "r", 0, "Record a part")
+        command("tracks", "Toggle Tracks", "t", 0, "Tracks")
+        command("inspector", "Track Controls", "i", 0, "Inspector")
+        command("arrangement", "Arrangement", "1", 0, "")
+        command("piano", "Piano Roll", "2", 0, "")
+        command("mixer", "Mixer", "3", 0, "")
+        command("editor", "Toggle Editor", "e", 0, "Editor")
+        command("expand", "Expand Editor", "e", SHIFT, "Expand editor")
+        command("escape", "Close All Panels", "Esc", 0, "Cancel, clear selection or close panels")
+        command("immersive", "Immersive Stage", "f", 0, "Immersive view")
+        command("projection", "Open Projection Window", "p", CMD | SHIFT, "Open a projection window")
+    ]
+}
+
+priv fn shortcut(item: Command) -> str {
+    let labels: Vec<str> = []
+    if (item.mods & CTRL) != 0 { labels.push("⌃") }
+    if (item.mods & ALT) != 0 { labels.push("⌥") }
+    if (item.mods & SHIFT) != 0 { labels.push("⇧") }
+    if (item.mods & CMD) != 0 { labels.push("⌘") }
+    labels.push(if item.key.len() == 1 { std.text.ascii_upper_str(item.key) } else { item.key.clone() })
+    std.text.join(labels, "")
+}
+
+priv fn command_tip(ui: Interface, id: str) -> str {
+    for entry in ui.commands {
+        if entry.id == id { return "${entry.hint} (${shortcut(entry)})" }
+    }
+    ""
+}
+
+priv fn pressed(items: [Command], key: str, modifiers: u64) -> str {
+    let flags = modifiers & (CMD | SHIFT | ALT | CTRL)
+    if flags == CMD && key == "0" { return "tracks" }
+    let found = ""
+    for item in items {
+        if item.key != key { continue }
+        if item.mods == flags { return item.id.clone() }
+        if (flags & (CMD | CTRL)) != 0 { continue }
+        if item.mods == (flags & SHIFT) { return item.id.clone() }
+        if item.mods == 0 { found = item.id.clone() }
+    }
+    found
+}

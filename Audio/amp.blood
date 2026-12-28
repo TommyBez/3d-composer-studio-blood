@@ -1,0 +1,387 @@
+namespace audio
+
+// The amplifier and speaker shared by all the voices of an electric guitar.
+// Distortion must act on the sum of the strings, never on one at a time:
+// a power chord is made of the tones that its notes create together.
+// Two chains of all-pass sections whose sum rejects the upper half of the band
+// by 70 dB. The same filter goes up and down between two rates.
+@derive(Copy)
+priv struct Halfband {
+    // Inputs and outputs of the sections of each chain.
+    state: [[f32; 3]; 2]
+    last: f32
+}
+
+priv const POLES: [[f32; 2]; 2] = [[0.079866426, 0.5453536], [0.28382935, 0.8344119]]
+
+priv fn Halfband.new() -> Halfband {
+    Halfband {
+        state: [[0.0; 3]; 2],
+        last: 0.0,
+    }
+}
+
+priv fn Halfband.chain(mut amp: Halfband, side: u64, input: f32) -> f32 {
+    let x = input
+    let state = amp.state[side]
+    let items = POLES[side]
+    for i in 0..items.len() {
+        let a = items[i]
+        let y = state[i] + a * (x - state[i + 1])
+        state[i] = x
+        x = y
+    }
+    state[2] = x
+    amp.state[side] = state
+    x
+}
+
+priv fn Halfband.up(mut amp: Halfband, x: f32) -> [f32; 2] {
+    [amp.chain(0, x), amp.chain(1, x)]
+}
+
+priv fn Halfband.down(mut amp: Halfband, x: [f32; 2]) -> f32 {
+    let late = amp.chain(1, x[0])
+    let out = 0.5 * (amp.chain(0, x[1]) + amp.last)
+    amp.last = late
+    out
+}
+
+// The character of each channel of the amplifier.
+@derive(Copy)
+priv struct AmpTone {
+    drive: f32
+    // Gain between the two tubes, their asymmetry and the final level.
+    second: f32
+    bias: f32
+    level: f32
+    accent: f32
+    // What reaches the first tube: bass, middle and treble around a centre.
+    tone: [f32; 3]
+    center: f32
+    // Level under which the hiss and the last remains of a note close down.
+    floor: f32
+    // Resonance of the box, scoop, presence and top of the speaker.
+    box_level: f32
+    scoop: f32
+    presence: f32
+    top: f32
+    chorus: f32
+}
+
+@derive(Copy)
+pub struct Amp {
+    sound: Option<Sound>
+    voicing: AmpTone
+    rate: f32
+    // Gain and volume move smoothly from one note to the next.
+    drive: f32
+    volume: f32
+    target: [f32; 2]
+    change: f32
+    depth: f32
+    follow: f32
+    attack: f32
+    recover: f32
+    input: Filter
+    tone: Filter
+    up: [Halfband; 2]
+    down: [Halfband; 2]
+    coupling: [f32; 2]
+    coupling_change: f32
+    plate: f32
+    plate_change: f32
+    cone: Filter
+    middle: Filter
+    top: [Bank; 2]
+    // A short line for the room around the speaker and for the chorus.
+    line: [f32; 4096]
+    cursor: u64
+    swing: f32
+    // Samples of digital silence before the speaker is considered still.
+    quiet: u32
+}
+
+priv const LINE: u64 = 4096
+
+pub fn Amp.new(rate: f32) -> Amp needs { Math } {
+    let flat = Filter.new(1000.0, 0.7, rate)
+    let bank = Bank.new([flat; 4])
+    let amp = Amp {
+        sound: .None,
+        voicing: amp_tone(Sound.Clean),
+        rate,
+        drive: 0.0,
+        volume: 0.0,
+        target: [0.0; 2],
+        change: 1.0 - pole(0.012, rate),
+        depth: 0.0,
+        follow: 0.0,
+        attack: 1.0 - pole(0.0008, rate),
+        recover: 1.0 - pole(0.03, rate),
+        input: flat,
+        tone: flat,
+        up: [Halfband.new(), Halfband.new()],
+        down: [Halfband.new(), Halfband.new()],
+        coupling: [0.0; 2],
+        coupling_change: 1.0 - Math.exp((-TAU * 24.0 / (4.0 * rate))),
+        plate: 0.0,
+        plate_change: 1.0 - Math.exp((-TAU * 7200.0 / (4.0 * rate))),
+        cone: flat,
+        middle: flat,
+        top: [bank; 2],
+        line: [0.0; 4096],
+        cursor: 0,
+        swing: 0.0,
+        quiet: 4294967295u32,
+    }
+    amp.clear()
+    amp
+}
+
+pub fn Amp.reset(mut amp: Amp) {
+    amp.sound = .None
+    amp.quiet = 4294967295u32
+    amp.cursor = 0
+    amp.swing = 0.0
+}
+
+pub fn Amp.select(mut amp: Amp, n: Note) needs { Math } {
+    if !(n.sound is .Clean | .Muted | .Crunch | .Distortion) {
+        amp.sound = .None
+        return
+    }
+    if amp.sound != .Some(n.sound) {
+        amp.sound = .Some(n.sound)
+        amp.voicing = amp_tone(n.sound)
+        amp.clear()
+        amp.quiet = 4294967295u32
+    }
+    // The touch of the player is also the hand on the gain knob.
+    // The tubes level every stroke: the volume gives back some of it. A
+    // clean channel gets louder with its gain, and has to be turned down.
+    let gain = Math.exp2((3.2 * (n.touch - 0.5)))
+    let v = amp.voicing
+    amp.target = [
+        v.drive * gain,
+        v.level * (1.0 + v.accent * (n.v - 0.8)) / (if v.floor > 0.0 { 1.0 } else { gain }),
+    ]
+    amp.depth = n.motion
+    if amp.quiet == 4294967295u32 {
+        amp.drive = amp.target[0]
+        amp.volume = amp.target[1]
+    }
+}
+
+priv fn Amp.clear(mut amp: Amp) needs { Math } {
+    let v = amp.voicing
+    amp.input = Filter.new(82.0, 0.7, amp.rate)
+    amp.tone = Filter.new(v.center, 0.55, amp.rate)
+    amp.cone = Filter.new(104.0, 1.25, amp.rate)
+    amp.middle = Filter.new(470.0, 0.8, amp.rate)
+    // Two microphones hear a slightly different cone.
+    let (near, far) = (v.top, v.top * 0.91)
+    amp.top = [
+        Bank.new([
+            Filter.new(near, 0.58, amp.rate),
+            Filter.new(far, 0.58, amp.rate),
+            Filter.new(2650.0, 1.1, amp.rate),
+            Filter.new(2350.0, 1.1, amp.rate),
+        ]),
+        Bank.new([
+            Filter.new(near, 1.25, amp.rate),
+            Filter.new(far, 1.25, amp.rate),
+            Filter.new(near, 1.25, amp.rate),
+            Filter.new(far, 1.25, amp.rate),
+        ]),
+    ]
+    amp.up = [Halfband.new(), Halfband.new()]
+    amp.down = [Halfband.new(), Halfband.new()]
+    amp.coupling = [0.0; 2]
+    amp.plate = 0.0
+    amp.follow = 0.0
+    amp.line = [0.0; 4096]
+}
+
+pub fn Amp.render(mut amp: Amp, mut left: [f32], mut right: [f32]) needs { Math } {
+    let sound = match amp.sound { .Some(s) => s, .None => return }
+    let tubes = (sound is .Crunch | .Distortion)
+    for i in 0..left.len() {
+        let x = 0.5 * (left[i] + right[i])
+        if x != 0.0 {
+            amp.quiet = 0
+        } else if amp.quiet.to_f32() > 0.3 * amp.rate {
+            // Counted in samples, so that it falls on the same one
+            // whatever the size of the blocks.
+            if amp.quiet != 4294967295u32 {
+                amp.clear()
+                amp.quiet = 4294967295u32
+            }
+            continue
+        } else {
+            amp.quiet += 1
+        }
+        amp.drive += amp.change * (amp.target[0] - amp.drive)
+        amp.volume += amp.change * (amp.target[1] - amp.volume)
+        let played = if tubes { amp.tubes(x) } else { amp.warm(x) }
+        let stereo = amp.speaker(played)
+        left[i] = stereo.0
+        right[i] = stereo.1
+    }
+}
+
+// What the preamplifier receives: no rumble, and the middle of the guitar
+// in front, so that the bass does not turn to mud when it is clipped.
+priv fn Amp.front(mut amp: Amp, input: f32) -> f32 {
+    // Too small to be heard, enough to keep the filters out of the
+    // slow range of the processor while they fall silent.
+    let (_, _, x) = amp.input.tick(input + 1e-20)
+    let (low, band, high) = amp.tone.tick(x)
+    let tone = amp.voicing.tone
+    tone[0] * low + tone[1] * band + tone[2] * high
+}
+
+// An amplifier that is barely asked to work.
+priv fn Amp.warm(mut amp: Amp, input: f32) -> f32 {
+    let x = amp.front(input) * amp.drive
+    let bias = amp.voicing.bias
+    let y = saturate(x + bias) - saturate(bias)
+    amp.coupling[0] += 4.0 * amp.coupling_change * (y - amp.coupling[0])
+    (y - amp.coupling[0]) * amp.volume
+}
+
+// Two tubes in series at four times the rate. The first one clips a side
+// of the wave more than the other, the capacitor after it recentres what
+// is left, and the second one squares it.
+priv fn Amp.tubes(mut amp: Amp, input: f32) -> f32 {
+    let size = input.abs()
+    let speed = if size > amp.follow {
+        amp.attack
+    } else {
+        amp.recover
+    }
+    amp.follow += speed * (size - amp.follow)
+    let open = square((amp.follow / amp.voicing.floor))
+    let gate = open / (1.0 + open)
+    let x = amp.front(input) * amp.drive
+    let (bias, second) = (amp.voicing.bias, amp.voicing.second)
+    let rest = [saturate(bias), saturate(-0.6 * bias)]
+    let pairs = amp.up[0].up(x)
+    for x in mut pairs {
+        let four = amp.up[1].up(x)
+        for x in mut four {
+            let y = saturate(x + bias) - rest[0]
+            amp.coupling[0] += amp.coupling_change * (y - amp.coupling[0])
+            amp.plate += amp.plate_change * (y - amp.coupling[0] - amp.plate)
+            x = saturate(second * amp.plate - 0.6 * bias) - rest[1]
+        }
+        x = amp.down[1].down(four)
+    }
+    let y = amp.down[0].down(pairs)
+    amp.coupling[1] += 4.0 * amp.coupling_change * (y - amp.coupling[1])
+    (y - amp.coupling[1]) * gate * amp.volume
+}
+
+// A paper cone in a wooden box: nothing under its resonance, a hollow
+// middle, a bite, and a steep end to the treble.
+priv fn Amp.speaker(mut amp: Amp, input: f32) -> (f32, f32) {
+    let v = amp.voicing
+    let (_, bump, x) = amp.cone.tick(input)
+    let x = x + v.box_level * bump
+    let (_, hollow, _) = amp.middle.tick(x)
+    let x = x - v.scoop * hollow
+    let (low, band, _) = amp.top[0].tick(splat(x))
+    let edge = v.presence
+    let bright = quad([
+        lane(low, 0) + edge * lane(band, 2),
+        lane(low, 1) + edge * lane(band, 3),
+        0.0,
+        0.0,
+    ])
+    let out = amp.top[1].tick(bright).0
+    let (near, far) = (lane(out, 0), lane(out, 1))
+    amp.line[amp.cursor] = 0.5 * (near + far)
+    // Reflections of the room, or the two moving taps of a chorus.
+    let swing = step(mut amp.swing, 0.62 / amp.rate)
+    let sweep = 0.0021 * v.chorus * amp.depth
+    let a = amp.tap(0.0083 + sweep * sine(swing))
+    let b = amp.tap(0.0127 - sweep * sine(swing + 0.25))
+    amp.cursor = (amp.cursor + 1) % LINE
+    let wet = (0.12 + 0.34 * v.chorus) * (0.3 + 1.4 * amp.depth)
+    let dry = 1.0 - 0.3 * wet
+    (dry * near + wet * a, dry * far + wet * b)
+}
+
+priv fn Amp.tap(amp: Amp, seconds: f32) -> f32 {
+    let at = (seconds * amp.rate).min(LINE.to_f32() - 2.0)
+    let whole = at.to_u64()
+    let part = at - whole.to_f32()
+    let i = amp.cursor + LINE - whole
+    let current = amp.line[i % LINE]
+    current + part * (amp.line[(i - 1) % LINE] - current)
+}
+
+priv fn amp_tone(sound: Sound) -> AmpTone {
+    match sound {
+        Sound.Distortion => AmpTone {
+            drive: 62.0,
+            second: 5.2,
+            bias: 0.32,
+            level: 0.0515,
+            accent: 0.75,
+            tone: [0.42, 1.6, 1.0],
+            center: 820.0,
+            floor: 0.0026,
+            box_level: 0.75,
+            scoop: 0.5,
+            presence: 0.75,
+            top: 4700.0,
+            chorus: 0.0,
+        },
+        Sound.Crunch => AmpTone {
+            drive: 10.5,
+            second: 1.7,
+            bias: 0.42,
+            level: 0.0665,
+            accent: 0.45,
+            tone: [0.6, 1.3, 1.05],
+            center: 700.0,
+            floor: 0.0012,
+            box_level: 0.55,
+            scoop: 0.22,
+            presence: 0.7,
+            top: 4900.0,
+            chorus: 0.0,
+        },
+        Sound.Muted => AmpTone {
+            drive: 1.5,
+            second: 1.0,
+            bias: 0.12,
+            level: 0.9,
+            accent: 0.0,
+            tone: [0.8, 1.0, 1.0],
+            center: 700.0,
+            floor: 0.0,
+            box_level: 0.35,
+            scoop: 0.15,
+            presence: 0.5,
+            top: 5200.0,
+            chorus: 0.0,
+        },
+        _ => AmpTone {
+            drive: 1.2,
+            second: 1.0,
+            bias: 0.1,
+            level: 0.9,
+            accent: 0.0,
+            tone: [0.85, 1.0, 1.1],
+            center: 700.0,
+            floor: 0.0,
+            box_level: 0.3,
+            scoop: 0.3,
+            presence: 0.6,
+            top: 6400.0,
+            chorus: 1.0,
+        },
+    }
+}

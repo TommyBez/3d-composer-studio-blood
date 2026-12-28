@@ -1,0 +1,32 @@
+namespace orbita
+
+// An inbox owns immutable Foundation objects between threads. The studio
+// consumes them under its own pool and is the only writer to the document.
+// The real-time render callback never touches this lock.
+priv fn enqueue(inbox: Obj, event: Obj) needs { Mac } {
+    let _ = Mac.enter(inbox)
+    inbox.add(event)
+    let _ = Mac.leave(inbox)
+}
+
+priv fn dequeue(inbox: Obj) -> Obj needs { Mac } {
+    let _ = Mac.enter(inbox)
+    let value = inbox.get(c"firstObject").keep()
+    if !value.nil() { inbox.set_int(c"removeObjectAtIndex:", 0) }
+    let _ = Mac.leave(inbox)
+    value.auto()
+}
+
+priv fn notice(kind: str, token: u64) -> Obj needs { Mac } {
+    let event = dict()
+    event.set("kind", ns(kind))
+    event.set("token", number(token))
+    event
+}
+pub fn Obj.as_int(obj: Obj) -> u64 needs { Mac } { obj.word(c"unsignedIntegerValue") }
+pub fn Obj.token(obj: Obj) -> u64 needs { Mac } { obj.item("token").as_int() }
+pub fn Obj.kind(obj: Obj) -> str needs { Mac } { obj.item("kind").text() }
+
+priv fn install(cls_obj: Obj, name: std.ffi.CStr, address: u64, types: std.ffi.CStr) needs { Mac } {
+    assert address != 0 && Mac.method(cls_obj, sel(name), address, types)
+}

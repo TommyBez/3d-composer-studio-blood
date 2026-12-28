@@ -1,0 +1,100 @@
+namespace audio
+
+priv fn reference_note(id: u32, pitch: u32, mode: u32) -> (Note, f32) needs { Math } {
+    let curve = Gesture {}
+    let sound = SOUNDS[id.to_u64()]
+    if mode == 1 {
+        curve.push(2.0, 97.0)
+        curve.push(117.0, 53.0)
+        curve.push(-44.0, 118.0)
+        return (Note.new(sound, pitch, RATE, 0.64, 0.05, 0.0, -2.0, 3245, 0.61, 0.87, 0.79, curve), 0.23)
+    }
+    if mode == 2 {
+        return (Note.new(sound, pitch, 44100.0, 0.91, 0.13, 0.17, 0.0, 987654321, 0.27, 0.31, 0.28, curve), 0.6)
+    }
+    (Note.new(sound, pitch, RATE, 0.8, 0.34, 0.0, 0.0, 714, 0.5, 0.5, 0.5, curve), 0.5)
+}
+
+// FNV-1a on isolated voices before shared effects, left then right in blocks of 512.
+// Captured on arm64 from 3d-composer-studio-desktop at 8fc5a9b.
+// Every instrument has a separate fingerprint so a regression stays local.
+priv const INSTRUMENT_AUDIO: [u64; 142] = [
+    0x539ac8896910f103, 0xebd6030451319d57, 0x1a6249b482c7b1bc, 0xecc6943176ecd179,
+    0x49fac7ef00c738c2, 0x2da8f80b98027dc6, 0x5e4d4f11b75a8cc9, 0xaf472ba13307c67d,
+    0x05eef7ef9da353ac, 0x17ba44b6aeec7a72, 0xd26daa55dc131d30, 0xf2ce0cc95bfd4ed0,
+    0x60aba33296e70155, 0x094f782c5dbecb41, 0x2591e55c74c28639, 0x4968020e9bbcbd1c,
+    0xd8927135572b99dd, 0x8d79708cdd232592, 0xa6f43adfa5ea20e2, 0x3d6f00f2c2d9a125,
+    0xd46f868df571d2df, 0xc2afe26a6966668b, 0x56ed03c54f2a38b1, 0x0b93dde740aa8936,
+    0x09d885e43f462105, 0x21cf50856da4a8ac, 0x7a6ed4ec27daafc9, 0x00d2c3a415cf6176,
+    0x4ee36507c7df7594, 0x9b4cf871cb024a71, 0x627fc4b7e70cc9e3, 0xc6c8acc423fa948b,
+    0x51140a72a9e4a67b, 0x645d07ebd720e20d, 0x4f7193aaa7c18f65, 0x82471e00c2479973,
+    0x67029688fef49b89, 0x13f967f8ae8aaf96, 0x59f2148f2de7f3f0, 0xaa6cd1e0f83b364a,
+    0x85ac1f6c2eefe250, 0x75ddf2b2e60acb63, 0xc8f36cb28e8befcd, 0xe5b9876bbc1c2751,
+    0x748eec83fdca1055, 0x983d839df906a91a, 0xe83af3838490f159, 0xfc7bec601bd69a7d,
+    0xf74fd9d6e9587642, 0x004d82ca754f1aed, 0x9639118ee5aa8a48, 0xd891505d04468925,
+    0xb79c16d03a71052e, 0x6f1c17dc3249b083, 0x84a949d8aa859a69, 0xe2b531f1b74f5653,
+    0x6d816602e0ad6355, 0xcfb903d777b67140, 0x105f119438f71a29, 0x87c6cb2264b465c2,
+    0x39eb77cc8ea76cce, 0xf91915115e952705, 0x4ab9131aa97dc322, 0x68d3e29fd23cb3ee,
+    0x1784dde0a472eb72, 0x7189de995a30fa9f, 0xc1e330e9ebb2f8c4, 0x260abb66b2ed3a87,
+    0x9958b334bcf839d9, 0x8da0a674bab01025, 0xb64efb109fde8a25, 0xd61d58a120fe21ad,
+    0x6aec6606051c77a9, 0xf27c8fad62dd0749, 0x817be09f3a6a734b, 0xd701b544e51eb3f0,
+    0x1f0dd0b480a2001d, 0xfdf74d85f88abd0a, 0x8895d498093f2080, 0x8158991e24d1c9b1,
+    0x34b3b879c80382a5, 0x275890f9f941f65c, 0x17782c1813095f71, 0xae8f4c106d6dc6c7,
+    0xf63715e02bb79aab, 0xdc2e88a022e09958, 0xda5ed8803ed75c78, 0xecd7528df72da1ab,
+    0x95ca2a4c795f6a68, 0xd9182abb7de0c356, 0xf9c40b0772f0483d, 0xef901158ed945870,
+    0x4c0add22f7dd67c5, 0xe74bc9f30d8728d7, 0x3d762675a5ba2575, 0xaea78d49f1edec38,
+    0x3e1adce2629f196e, 0x340f95535207d51b, 0x57ac67daedad64dd, 0xbffb9c20acb5faaa,
+    0x4ed7e55fce9c3469, 0x800bce40157f4ee3, 0x337c0a75b13569f7, 0x2256ba332b943d87,
+    0x8ef67f1e662269b9, 0x18f8856b3e3fcefb, 0x236f39f188f28371, 0x50cb9c5ec94a84c1,
+    0x74c0efff74596fd8, 0x1546660b97a89073, 0x52dc8a114b36545a, 0x94b8cf679995a3fa,
+    0xe6f683b1c25f31aa, 0xba6d98d3f576f026, 0x49cabcb6abdf0236, 0x6aedb3118894bd33,
+    0xd9ce03042685dafb, 0x1080dae888ebf44f, 0xa842b6303cac3fae, 0x196e25b72676f397,
+    0x2d5169ac27125a43, 0xf524cb8c5e58ec48, 0xa174140e6b36b887, 0xf2c2c9f12edd36f1,
+    0x2553b1aed7e5c85e, 0xaba32c588070ece6, 0x61ed8134aaa61675, 0x18f30c970d75cb38,
+    0x575b5a7ab1b0e21c, 0x2a983f8305a84628, 0xb0888bde58b56550, 0x8f0100e15d3d041d,
+    0x4288c156996698f1, 0xef3c7c1740ac609b, 0x5b7176f0c4e6d2a8, 0xaa708a56427e0609,
+    0xb8a373d22c110ae5, 0x92f451132807ff5f, 0x448af72366c9c692, 0xdc818ea511275278,
+    0xff05fabc52c548b8, 0x9266878683bf8106,
+]
+
+@overflow(wrap)
+priv fn fingerprint(mut hash: u64, values: [f32]) {
+    for x in values { hash = (hash ^ x.to_bits().to_u64()) * 1099511628211 }
+}
+
+priv fn check_register(id: u32, pitch: u32, mut hash: u64) needs { Math } {
+    for mode in 0..3u32 {
+        let (n, attack) = reference_note(id, pitch, mode)
+        let v = Voice.new(n, attack)
+        for i in 0..8u64 {
+            let left = [0.0f32; 512]
+            let right = left
+            v.process(mut left, mut right)
+            fingerprint(mut hash, left)
+            fingerprint(mut hash, right)
+        }
+    }
+}
+
+test "all 142 instruments with expression, release and mid-note resume match the reference audio" {
+    provide { Math } {
+        for id in 0..SOUNDS.len() {
+            let sound = SOUNDS[id]
+            let hash = 14695981039346656037u64
+            if sound.is_kit() {
+                for key in [36u32,37,38,39,41,42,44,45,46,48,49,51,53,56] { check_register(id.to_u32(), key, mut hash) }
+            } else if sound.within(.Congas, .Taiko) {
+                for key in strokes(sound) {
+                    if key != 255 { check_register(id.to_u32(), key, mut hash) }
+                }
+            } else if sound is .Tambourine | .Shaker {
+                check_register(id.to_u32(), if sound is .Tambourine { 54 } else { 70 }, mut hash)
+            } else if sound is .Analog | .Electric | .Sub {
+                for key in [28u32,38,53] { check_register(id.to_u32(), key, mut hash) }
+            } else {
+                for key in [49u32,66,79,91] { check_register(id.to_u32(), key, mut hash) }
+            }
+            assert hash == INSTRUMENT_AUDIO[id]
+        }
+    }
+}

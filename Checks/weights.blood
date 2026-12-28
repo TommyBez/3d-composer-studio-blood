@@ -1,0 +1,63 @@
+namespace checks
+
+// The two pinned model packages contain contiguous little-endian FP32
+// tensors. Tiny tensors are embedded directly in the model description.
+// Check the *entire* input pair before using the offsets from that revision.
+// The application needs only the numbers, in layer order.
+priv fn pinned_data(file: str, digest: str) -> Vec<u8> needs { std.sys.Fs } fails { Issue } {
+    let bytes = read(file)?
+    require(std.enc.hex_32(std.crypto.sha256(bytes)) == digest,"Unexpected model revision in $file.")?
+    move bytes
+}
+
+priv fn parameters(weights: [u8], count: u64) -> Vec<Vec<u8>> fails { Issue } {
+    let header = std.bytes.Reader.new(weights)
+    require((header.u32_le() ?? 0).to_u64() == count && (header.u32_le() ?? 0) == 2,"Invalid weights header.")?
+    let offset = 64u64
+    let blobs: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        require(offset+64 <= weights.len(),"Missing model tensor.")?
+        let r = std.bytes.Reader.new(weights[offset..offset+64])
+        let magic = r.u32_le() ?? 0
+        let format = r.u32_le() ?? 0
+        let bytes = r.u64_le() ?? 0
+        let start = r.u64_le() ?? 0
+        require(magic == 0xdeadbeef && format == 2 && start == offset+64 && bytes > 0 &&
+                bytes%4 == 0 && bytes <= weights.len()-start,"Invalid FP32 tensor.")?
+        blobs.push(weights[start..start+bytes].to_vec())
+        offset = ((start+bytes+63)/64)*64
+    }
+    move blobs
+}
+
+priv fn network_weights(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Issue } {
+    let root = "Resources/Models/$name.mlpackage/Data/com.apple.CoreML"
+    let output: Vec<u8> = []
+    if name == "Silero" {
+        let model = pinned_data("$root/model.mlmodel","64de7327e84bef6bcb39ba2bcd316a1bd01f45ba5d96e4ac0b222345aaa3cee8")?
+        let data = pinned_data("$root/weights/weight.bin","3fe9e5eb58431ed22c005faf0e8ada14ab13691c86f8575ec8545b04f89bd561")?
+        for tensor in parameters(data,14)? { output.push_bytes(tensor) }
+        output.push_bytes(model[10993..10997]) // final classifier bias
+    } else if name == "SwiftF0" {
+        let model = pinned_data("$root/model.mlmodel","d962baf8a028a1762e27d8889ae911d1affa67bfcf9f641728f28de75b88059a")?
+        let data = pinned_data("$root/weights/weight.bin","adb2859b1356d34688535d83f5d56f59ee1b836bebe42f4746c66b4eef0df260")?
+        let blobs = parameters(data,31)?
+        for i in 0..blobs.len() {
+            output.push_bytes(blobs[i])
+            if i == 26 { output.push_bytes(model[18884..18900]) } // pitch reduction bias
+            if i == 27 { output.push_bytes(model[20182..20198]) } // summary bias
+        }
+        output.push_bytes(model[24144..24148]) // confidence bias
+        output.push_bytes(model[25274..25290]) // pitch classifier
+        output.push_bytes(model[25400..25404])
+    } else { fail .Message("Unknown model $name.") }
+    move output
+}
+
+priv fn prepare_weights(root: str) needs { std.sys.Fs } fails { Issue } {
+    folder(root)?
+    for name in MODELS {
+        let data = network_weights(name)?
+        if (try std.sys.Fs.write_atomic("$root/$name.f32",data)).is_err() { fail .Message("Cannot prepare $name.") }
+    }
+}

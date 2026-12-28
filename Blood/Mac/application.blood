@@ -1,0 +1,89 @@
+namespace orbita
+
+priv fn ui_message(mut ui: Interface, mut st: Studio, event: Obj) needs { Desktop, std.Unsafe } fails { Problem } {
+    match event.kind() {
+        "quit" => {
+            end_field(mut ui,mut st,true)?
+            if can_quit(mut st) { ui.running = false }
+        }
+        "closeProjection" => if !ui.projection.window.nil() {
+            close_display(mut ui.projection)
+            ui.projection = Display {}
+        }
+        "pointerOut" => {
+            clear_hover(mut ui)
+            if ui.drag.target.action.is_empty() { pointer_cursor(ui) }
+        }
+        "accessible" => apply_accessible(mut ui,mut st,event)?
+        "action" => {
+            let item = Target { action: event.item("command").text(), id: event.item("target").text(),
+                                index: event.item("index").as_int() }
+            activate(mut ui,mut st,item,false,false)
+        }
+        "document" => {
+            end_field(mut ui,mut st,true)?
+            dismiss(mut ui)
+            open_url(mut st,event.item("url"),"")
+        }
+        "open" => if still_current(st,event) {
+            let changed = st.book.revision != event.item("revision").as_int()
+            let replace = !changed || can_replace(mut st)
+            complete_read(mut st,event,replace)?
+            if replace { dismiss(mut ui) }
+        }
+        _ => handle_session_event(mut st,event)
+    }
+}
+
+priv fn handle_inbox(mut ui: Interface, mut st: Studio) needs { Desktop, std.Unsafe } {
+    for _ in 0..256 {
+        let event = dequeue(st.inbox)
+        if event.nil() { break }
+        if (try ui_message(mut ui,mut st,event)) is .Err(err) { action_error(mut ui,mut st,err) }
+        if !ui.running { break }
+    }
+}
+
+priv fn run_iteration(mut ui: Interface, mut st: Studio, wait: f64) needs { Desktop, std.Unsafe } fails { Problem } {
+    let frame = Mac.pool()
+    defer Mac.pop(frame)
+    let a = app()
+    let event = next_event(a,wait)
+    send_event(mut ui,mut st,event)
+    handle_inbox(mut ui,mut st)
+    if !ui.running { return }
+    let now = AppKit.now()
+    if now-ui.last_tick >= 1.0/60.0 || ui.revision != st.book.revision {
+        ui.last_tick = now
+        studio_tick(mut st,Mac.now())
+    }
+    display_frame(mut ui,st,now)?
+    a.send(c"updateWindows")
+}
+
+priv fn launch_interface(mut st: Studio) -> Interface needs { Desktop, std.Unsafe } fails { Problem } {
+    let delegate = app_delegate(st.inbox,st.testing)
+    install_menu(delegate,commands())
+    app().send(c"finishLaunching")
+    let ui = open_ui(st,delegate)?
+    present_window(ui.main,st.testing)
+    ui
+}
+
+priv fn run_studio(root: Obj) needs { Desktop, std.Unsafe } fails { Problem } {
+    let st = new_studio(root,web_session(),false)?
+    defer release_studio(mut st)
+    let a = app()
+    defer a.put(c"setDelegate:",Obj {})
+    let ui = launch_interface(mut st)?
+    defer close_ui(mut ui)
+    boot(mut st)?
+    display_frame(mut ui,st,AppKit.now())?
+    while ui.running {
+        if (try run_iteration(mut ui,mut st,0.016)) is .Err(err) {
+            // Keep the project available even if a presentation fails.
+            show(mut st,explanation(err),true)
+        }
+    }
+}
+

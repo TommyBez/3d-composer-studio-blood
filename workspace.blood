@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: ["Blood", "Audio", "PCM", "Vendor/objc", "Vendor/flac", "Vocal", "Lab", "Checks", "Lighting", "Neural", "Factory"]
+}

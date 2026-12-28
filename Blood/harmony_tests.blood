@@ -1,0 +1,29 @@
+namespace orbita
+
+test "enharmonic octaves, numeric pitches and slash chords" {
+    assert parse_pitch("C♭4")? == 59
+    assert parse_pitch("c#4")? == 61
+    assert parse_pitch("127")? == 127
+    assert (try parse_pitch("G#9")).is_err()
+    assert parse_pitch("C-1")? == 0
+    assert chord_name(parse_chord("B♭Δ9/F")?, 2) == "Cmaj9/G"
+    assert chord_name(parse_chord("F6/9")?, 0) == "F69"
+    assert chord_name(parse_chord("Dbø7")?, 0) == "C#m7b5"
+    assert chord_name(parse_chord("CM7")?, 0) == "Cmaj7"
+    assert parse_chord("Em7(add11)")?.intervals.len() == 5
+    assert (try parse_chord("D/")).is_err()
+    assert (try parse_chord("H7")).is_err()
+}
+
+test "smooth voicing and nearest-degree reharmonization" {
+    let from = parse_chord("C")?
+    let to = parse_chord("Dm7")?
+    let start = voice(from, [])
+    assert start.len() == 3
+    assert voice(to, start).len() == 4
+    assert adapt(60, from, to) == 62
+    assert adapt(64, from, to) == 65
+    assert adapt(67, from, to) == 69
+    assert adapt(61, from, to) == 63
+    assert adapt(127, from, to) == 127
+}

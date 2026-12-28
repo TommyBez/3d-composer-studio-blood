@@ -1,0 +1,100 @@
+namespace orbita
+
+// Starting playback can be delayed by instrument loading and by a vocal
+// render. A canceled request must never restart the transport on completion.
+@repr(C) @derive(Copy)
+pub struct Transport { pub playing: bool = false, pub pending: bool = false }
+
+@repr(C) @derive(Copy)
+pub struct PlaybackRequest { pub requested: bool, pub ready: bool }
+
+pub fn play(state: Transport, input: PlaybackRequest) -> Transport {
+    if state.playing || (!input.requested && !state.pending) { return state }
+    Transport { playing: input.ready, pending: !input.ready }
+}
+
+@repr(C) @derive(Copy)
+pub struct Location { pub beat: f64, pub frame: i64 }
+
+pub fn seek(beat: f64, span: f64, frames_per_beat: f64) -> Location {
+    let value = beat.clamp(0.0, (span - 0.0001).max(0.0))
+    Location { beat: value, frame: (value * frames_per_beat).round().to_i64() }
+}
+
+pub fn tap_tempo(now: f64, mut taps: [f64]) -> f64 {
+    if taps.len() < 2 || now <= 0.0 || !now.is_finite() { return 0.0 }
+    let last = taps.len() - 1
+    let reset = now - taps[last] > 2.05 || now <= taps[last]
+    for i in 0..last { taps[i] = if reset { 0.0 } else { taps[i + 1] } }
+    taps[last] = now
+    for i in 0..last {
+        if taps[i] > 0.0 {
+            return ((last - i).to_f64() * 60.0 / (now - taps[i])).round().clamp(30.0, 260.0)
+        }
+    }
+    0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct CountIn {
+    pub bar_frames: i64, pub correction: i64, pub beat: f64, pub numerator: i64
+    pub remaining: i64, pub ready: bool = false
+    pub anchored: bool = false, pub target: f64 = 0.0
+}
+
+pub fn count_in(beat: f64, numerator: i64, correction_ms: f64, latency: i64) -> CountIn {
+    let bar_frames = (beat * numerator.to_f64()).round().to_i64()
+    let correction = (correction_ms.clamp(-250.0, 250.0) * 48.0).round().to_i64()
+    CountIn { bar_frames, correction, beat, numerator, remaining: std.num.max(0, bar_frames + latency + correction) }
+}
+
+pub fn beats_left(clock: CountIn) -> i64 {
+    if clock.beat <= 0.0 { return 0 }
+    std.num.min(clock.numerator, (clock.remaining.to_f64() / clock.beat).ceil().to_i64())
+}
+
+// Host timestamps are seconds on a common monotonic clock. Fall back to
+// counting frames whenever a device route change invalidates the anchor.
+pub fn skip_count(mut clock: CountIn, frames: i64, input: f64, output: f64, latency: i64) -> i64 {
+    if clock.ready { return 0 }
+    if input.is_finite() {
+        if !clock.anchored && output.is_finite() {
+            let anchor = output + (clock.bar_frames + latency + clock.correction).to_f64() / RATE
+            if ((anchor - input) * RATE - clock.remaining.to_f64()).abs() < RATE {
+                clock.anchored = true
+                clock.target = anchor
+            }
+        }
+        if clock.anchored {
+            let remaining = (clock.target - input) * RATE
+            if (remaining - clock.remaining.to_f64()).abs() < RATE {
+                clock.remaining = remaining.round().max(0.0).to_i64()
+            } else { clock.anchored = false }
+        }
+    }
+    let count = std.num.min(std.num.max(frames, 0), clock.remaining)
+    clock.remaining -= count
+    clock.ready = clock.remaining == 0
+    count
+}
+
+// A 448 ms history in 32 ms bins independent of microphone packet size.
+@repr(C) @derive(Copy)
+pub struct InputMeter { pub remaining: u32 = 1536, pub peak: f32 = 0.0 }
+
+pub fn meter_input(mut state: InputMeter, samples: [f32], mut peaks: [f32]) -> bool {
+    if peaks.is_empty() { return false }
+    if state.remaining == 0 { state = InputMeter {} }
+    let changed = false
+    for s in samples {
+        state.peak = state.peak.max(s.abs())
+        state.remaining -= 1
+        if state.remaining == 0 {
+            for j in 1u64..peaks.len() { peaks[j - 1] = peaks[j] }
+            peaks[peaks.len() - 1] = state.peak
+            state = InputMeter {}
+            changed = true
+        }
+    }
+    changed
+}

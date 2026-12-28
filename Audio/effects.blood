@@ -1,0 +1,101 @@
+namespace audio
+
+// Stereo strips share three accumulators. The detector writes its gain
+// curve before any channel is summed, regardless of track order.
+@derive(Copy)
+pub struct Bus {
+    dry: [[f32; 2]; 512] = [[0.0; 2]; 512]
+    room: [[f32; 2]; 512] = [[0.0; 2]; 512]
+    echo: [[f32; 2]; 512] = [[0.0; 2]; 512]
+    reduction: [f32; 512] = [1.0; 512]
+}
+
+@derive(Copy)
+pub struct StripFX {
+    gain: [f32; 2] = [0.0; 2], lo: [f32; 2] = [0.0; 2]
+    mid: [f32; 2] = [0.0; 2], dc: [f32; 2] = [0.0; 2]
+    state: [[f32; 6]; 2] = [[0.0; 6]; 2]
+    phase: f32 = 0.0, spin: f32 = 0.0
+    rotor: [[f32; 2]; 256] = [[0.0; 2]; 256], at: u64 = 0
+    initialized: bool = false, tone: f32 = 0.0
+    shelves: [f32; 2] = [0.0; 2], send: [f32; 2] = [0.0; 2]
+}
+
+priv fn StripFX.filter(mut fx: StripFX, left: f32, right: f32, s: Strip) -> [f32; 2] {
+    let mid = (left + right) * 0.5
+    let side = (left - right) * 0.5 * s.width
+    let x = [mid + side, mid - side]
+    let wobble: f32 = if s.phaser > 0.0 { step(mut fx.phase, 0.225 / RATE) } else { 0.0 }
+    let rotation: f32 = if s.rotary > 0.0 {
+        fx.rotor[fx.at] = x
+        step(mut fx.spin, (0.6 + 6.1 * s.rotary * s.rotary) / RATE)
+    } else { 0.0 }
+    for i in 0..2u64 {
+        let u = x[i]
+        fx.dc[i] += 0.0030 * (u - fx.dc[i])
+        u -= fx.dc[i]
+        fx.lo[i] += 0.024 * (u - fx.lo[i])
+        fx.mid[i] += 0.374 * (u - fx.mid[i])
+        u += fx.lo[i] * fx.shelves[0] + (u - fx.mid[i]) * (fx.shelves[1] + fx.tone)
+        if s.drive > 0.0 {
+            let t = u * (1.0 + s.drive * 8.0)
+            u = t / (1.0 + 0.34 * t * t) / (1.0 + 2.8 * s.drive)
+        }
+        if s.phaser > 0.0 {
+            let coefficient = 0.65 + 0.29 * sine(wobble + i.to_f32() * 0.19)
+            let filtered = u
+            for z in mut fx.state[i] {
+                let y = z - coefficient * filtered
+                z = filtered + coefficient * y
+                filtered = y
+            }
+            u += s.phaser * (filtered - u) * 0.46
+        }
+        if s.rotary > 0.0 {
+            let angle = rotation + i.to_f32() * 0.395
+            let delay = 71.0 + 32.0 * sine(angle)
+            let index = (fx.at + 256 - delay.to_u64()) & 255
+            let a = fx.rotor[index][i]
+            let b = fx.rotor[(index + 255) & 255][i]
+            let horn = (a + (b - a) * delay.fract()) * (1.0 + 0.48 * sine(angle + 0.25))
+            u += s.rotary * (horn - u) * 0.77
+        }
+        x[i] = u
+    }
+    fx.at = (fx.at + 1) & 255
+    x
+}
+
+pub fn StripFX.mix(mut fx: StripFX, strip: Strip, l: [f32], r: [f32], mut bus: Bus, duck: f32) -> f32 needs { Math } {
+    let theta = strip.pan * TAU * 0.25
+    let amp = strip.level * 1.4142135623730951
+    let gains = [amp * Math.cos(theta), amp * Math.sin(theta)]
+    let tone = (strip.tone - 0.5) * 1.76
+    let eq = [Math.pow(2.0, strip.low / 6.0) - 1.0, Math.pow(2.0, strip.high / 6.0) - 1.0]
+    let send = [strip.reverb * 0.66, strip.delay * 0.72]
+    if !fx.initialized {
+        fx.gain = gains
+        fx.shelves = eq
+        fx.tone = tone
+        fx.send = send
+        fx.initialized = true
+    }
+    let peak = 0.0f32
+    for i in 0..l.len() {
+        fx.tone += 0.003 * (tone - fx.tone)
+        let xy = fx.filter(l[i], r[i], strip)
+        for c in 0..2u64 {
+            fx.shelves[c] += 0.003 * (eq[c] - fx.shelves[c])
+            fx.send[c] += 0.003 * (send[c] - fx.send[c])
+            fx.gain[c] += 0.005 * (gains[c] - fx.gain[c])
+        }
+        for c in 0..2u64 {
+            let y = xy[c] * fx.gain[c] * (1.0 - duck * (1.0 - bus.reduction[i]))
+            bus.dry[i][c] += y
+            bus.room[i][c] += y * fx.send[0]
+            bus.echo[i][c] += y * fx.send[1]
+            peak = peak.max(y.abs())
+        }
+    }
+    peak
+}

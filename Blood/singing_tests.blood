@@ -1,0 +1,60 @@
+namespace orbita
+
+test "a quiet gap separates syllables, while a brief slide stays in the bend curve" {
+    let a = Evidence { pitch: 60.2, confidence: 0.9, energy: 0.3, db: -10.0 }
+    let frames = Vec.filled(22, a)
+    frames[5].pitch = 60.8
+    frames[11].confidence = 0.1
+    let notes = phrasing(frames, 0.5)
+    assert notes.len() == 2
+    assert notes[0].midi == 60.2
+    assert notes[1].start == 0.192
+    assert notes[0].level == 0.6
+    let curve = notes[0].expression.clone() ?? []
+    assert curve.len() == 11
+    assert curve[5].cents == 36
+    assert curve[5].pressure == 113
+    assert phrasing(frames[..3], 0.5).is_empty()
+}
+
+test "syllables survive grid collisions and harmony remains opt-in" {
+    let first = Tone { start: 0.0, end: 0.25, midi: 61.1, level: 1.0, expression: .Some([NEUTRAL, NEUTRAL]) }
+    let second = Tone { start: 0.02, end: 0.5, midi: 64.0, level: 0.5 }
+    let p = Performance { tones: [move first, move second], chords: ["C"], bpm: 120.0, bar: 4.0,
+        mode: "melody", offset: 0.0, quantize: 0.25, follow: false }
+    let line = transcribe(p)?
+    assert line.len() == 2
+    assert line[0].pitch == 61
+    assert line[0].expression.is_some()
+    assert line[0].at + line[0].length <= line[1].at
+    p.follow = true
+    assert transcribe(p)?[0].pitch == 60
+    p.mode = "bass"
+    assert transcribe(p)?[0].pitch == 36
+    p.mode = "rhythm"
+    let chords = transcribe(p)?
+    assert chords.len() == 6
+    assert chords[2].velocity > chords[0].velocity
+    p.offset = 4.0
+    assert transcribe(p)?.is_empty()
+}
+
+test "percussive syllables, silence and abrupt unsupported pitch jumps" {
+    provide { MacMath } {
+        let samples = Vec.filled(48000, 0.0f32)
+        let accents = Vec.filled(16, Accent { start: 0.0, end: 0.0, level: 0.0 })
+        assert vocal_envelope(samples, mut accents).count == 0
+        for i in 2400u64..4800 { samples[i] = 0.75 }
+        for i in 28800u64..31200 { samples[i] = 0.375 }
+        let env = vocal_envelope(samples, mut accents)
+        assert env.count == 2
+        assert env.peak == 0.75
+        assert accents[1].level == 0.5
+        let guide = [PitchFrame { hz: 220.0, confidence: 0.95 }, PitchFrame { hz: 440.0, confidence: 0.1 }]
+        let f0 = [440.0f64, 221.0, 800.0, 440.0]
+        refine(guide, mut f0)
+        assert f0[0] == 220.0
+        assert f0[1] == 221.0
+        assert f0[3] == 0.0
+    }
+}

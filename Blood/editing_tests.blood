@@ -1,0 +1,79 @@
+namespace orbita
+
+priv fn test_catalog() -> Vec<Instrument> {
+    [
+        Instrument { id: "piano", name: "Grand piano", family: "Keyboards", gm: 0, range: .Some([21, 108]), hits: .None }
+        Instrument { id: "organ", name: "Organ", family: "Keyboards", gm: 16, range: .Some([36, 96]), hits: .None }
+        Instrument { id: "live", name: "Drums", family: "Drum kits", gm: 0, range: .None, hits: .Some([49, 42, 38, 36]) }
+    ]
+}
+
+priv fn request(move lines: Vec<str>) -> Request {
+    Request { session: Score {}, voices: Map.new(), selected: "", selection: [], changes: move lines }
+}
+
+test "composer changes are one transaction with an ordered transport plan" {
+    let input = request([
+        "title Serata", "meter 7/8", "bpm 111", "chords Dm7 G13 Dm7 A7b9",
+        "track keys piano", "part keys 0:*:4@90", "track keys organ", "rotary keys 76", "phaser keys 42",
+        "play", "record melody"
+    ])
+    let edited = transact(move input, test_catalog())?
+    assert edited.session.title == "Serata"
+    assert edited.session.bpm == 111.0
+    assert beats(edited.session) == 14.0
+    assert edited.session.tracks[0].notes.len() == 19
+    assert edited.session.tracks[0].rotary == 0.76
+    assert edited.session.tracks[0].name == "Organ"
+    assert edited.actions[0].kind == "play"
+    assert edited.actions[1].mode == "melody"
+}
+
+test "reject the whole proposal on a damaged last line or conflicting actions" {
+    let catalog = test_catalog()
+    for lines in [
+        ["bpm 98", "level missing 10"],
+        ["bpm 98", "chords Dm7 x"],
+        ["bpm 98", "meter 9/0"],
+        ["record melody", "hum rhythm"],
+        ["play", "undo"],
+        ["track keys piano", "part keys 0:*:4@128"],
+        ["track /bad piano", "play"],
+        ["track keys piano", "gesture keys vibrato selected"]
+    ] {
+        assert (try transact(request([line.clone() for line in lines]), catalog)).is_err()
+    }
+}
+
+test "selected IDs, audio parts and percussion survive a key change" {
+    let input = request(["key D", "velocity keys 91 selected", "gesture keys slide selected", "vocal choir"])
+    let catalog = test_catalog()
+    let keys = channel("keys", catalog[0], 0)
+    keys.notes.push(Note { id: "keep", at: 0.0, pitch: 60, length: 1.0, velocity: 62 })
+    keys.notes.push(Note { id: "change", at: 2.0, pitch: 65, length: 0.5, velocity: 82 })
+    let drums = channel("drums", catalog[2], 1)
+    drums.notes.push(placed(1.0, 38, 0.1, 80))
+    input.session.tracks = [move keys, move drums, channel("v", catalog[0], 2)]
+    input.voices.insert("v", "original")
+    input.selected = "keys"
+    input.selection = ["change"]
+    let result = transact(move input, catalog)?
+    assert result.session.tracks[1].notes[0].pitch == 38
+    assert result.voices.get("v")? == "choir"
+    assert result.session.tracks[0].notes[0].velocity == 62
+    assert result.session.tracks[0].notes[1].velocity == 91
+    assert result.session.tracks[0].notes[1].pitch == 67
+    assert result.session.tracks[0].notes[1].expression.is_some()
+}
+
+test "composer context omits the dry source and local recording metadata" {
+    let q = request(["track keys piano", "part keys 0:C4:4@80"])
+    let draft = transact(move q, test_catalog())?
+    assert draft.session.tracks[0].notes.len() == 4
+    let song = draft.session
+    let voice = channel("vox", test_catalog()[0], 1)
+    voice.take = .Some(Recording { id: "local-clip-only", bpm: 104.0, style: "natural", peaks: [0.55f32] })
+    song.tracks.push(move voice)
+    let message = composer_message(edit_request(song, "keys", [], []), "", "Add bass", "Rules")
+    assert !message.contains("local-clip-only") && !message.contains("sourceBPM") && !message.contains("peaks")
+}

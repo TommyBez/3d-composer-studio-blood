@@ -1,0 +1,132 @@
+namespace orbita
+
+priv fn inspection_resources() -> Obj needs { Mac } fails { Problem } {
+    let own = bundle()
+    if own.get(c"bundleIdentifier").text() != "studio.orbita.blood.verification" {
+        fail .Notice("Run this check only in the isolated verification bundle.")
+    }
+    let root = own.get(c"resourceURL")
+    for item in ["Composer.txt","Stage.metal","Studio/Bank.json","Models/Silero.f32","Models/SwiftF0.f32"] {
+        if !has_file(root.child(item)) { fail .Notice("Missing resource $item.") }
+    }
+    root
+}
+
+priv fn profile_workspace(mut ui: Interface, mut st: Studio, mode: str) needs { Desktop, FrameMonitor, std.Unsafe } fails { Problem } {
+    let first = ui.main.frame
+    let start_position = audio.position(st.equipment.player.device)
+    let observer = frame_monitor()
+    ui.main.renderer.observer = observer
+    defer { ui.main.renderer.observer = Obj {} }
+    let wait: Vec<f64> = []
+    let encode: Vec<f64> = []
+    let tasks: Vec<f64> = []
+    let gaps: Vec<f64> = []
+    let start = AppKit.now()
+    let last = start
+    let deadline = start+1.35
+    while AppKit.now() < deadline {
+        let before = ui.main.frame
+        let now = AppKit.now()
+        run_iteration(mut ui,mut st,0.008)?
+        if st.banner.error { fail .Notice(st.banner.text.clone()) }
+        let end = AppKit.now()
+        if ui.main.frame == before {
+            tasks.push((end-now)*1000.0)
+            continue
+        }
+        gaps.push((end-last)*1000.0)
+        wait.push(ui.main.wait_ms)
+        encode.push(ui.main.encode_ms)
+        tasks.push((end-now)*1000.0-ui.main.wait_ms-ui.main.encode_ms)
+        last = end
+    }
+    let elapsed = AppKit.now()-start
+    let frames = ui.main.frame-first
+    let position = audio.position(st.equipment.player.device)
+    if !st.equipment.transport.playing || position == start_position || frames < 10 {
+        fail .Notice("The live audio and 3D view must both advance in $mode.")
+    }
+    report("$mode   $frames frames   ${fixed_decimal(frames.to_f64()/elapsed,1)} fps   audio $start_position to $position")
+    let surface = ui.main.renderer.frame
+    report("  ${surface.width} × ${surface.height}   ${ui.main.screen_hz} Hz")
+    timing_report("  frame intervals",mut gaps)
+    timing_report("  event wait and controls",mut tasks)
+    timing_report("  next drawable",mut wait)
+    timing_report("  encode and submit",mut encode)
+    frame_statistics(observer)
+}
+
+priv fn window_lab() needs { Desktop, FrameMonitor, std.Unsafe } fails { Problem } {
+    let root = inspection_resources()?
+    let st = new_studio(root,Obj {},true)?
+    defer release_studio(mut st)
+    let a = app()
+    defer a.put(c"setDelegate:",Obj {})
+    let ui = launch_interface(mut st)?
+    defer close_ui(mut ui)
+    let home = bundle().get(c"bundleURL").parent().child("test-${uuid()}")
+    folder_at(home,false)?
+    defer discard_stage(home)
+    st.jobs.recovery.url.replace(home.child("Session.orbita"))
+    boot(mut st)?
+    // Ask to start before the worker has finished loading the sample bank.
+    player_action(mut st,"toggle")?
+    player_action(mut st,"toggle")?
+    if active(st) { fail .Notice("Could not cancel pending playback.") }
+    player_action(mut st,"play")?
+    let initial = st.library.examples[0].song.clone()
+    load_book(mut st,initial,Obj {},Obj {},true,false)?
+    if active(st) { fail .Notice("Opening a project did not cancel pending playback.") }
+    locate(mut st,4.0)
+    player_action(mut st,"play")?
+    if !st.equipment.transport.pending { fail .Notice("The early play request was lost.") }
+    let end = Mac.now()+25.0
+    while st.equipment.loading && Mac.now() < end { run_iteration(mut ui,mut st,0.008)? }
+    if st.banner.error { fail .Notice(st.banner.text.clone()) }
+    if !available(st.equipment) { fail .Notice("The app did not finish loading the bank.") }
+    let device = st.equipment.player.device
+    let requested = seek(4.0,beats(st.book.song),frames_per_beat(st.book.song)).frame.to_u32()
+    // AVAudioEngine starts asynchronously. A pending seek reads as its
+    // requested frame until the first callback consumes it.
+    let until = Mac.now()+1.0
+    while audio.position(device) <= requested && Mac.now() < until { run_iteration(mut ui,mut st,0.008)? }
+    if !st.equipment.transport.playing || !audio.playing(device) || audio.position(device) <= requested {
+        fail .Notice("Playback failed at startup. Requested $requested, got ${audio.position(device)}.")
+    }
+    if ui.tiles[TILE_TOP].targets.len() != 16 || st.library.examples.len() != 86 ||
+        st.library.catalog.items.len() != 142 { fail .Notice("Incomplete studio.") }
+    let detector = new_detector(st.library.root.child("Models"))?
+    let silence = detect_speech(mut detector,Vec.filled(1536,0.0f32))?
+    let model = tracker_at(root)?
+    let frames = track_pitch(model,Vec.filled(4096,0.0f32))?
+    if silence.len() != 1 || silence[0].probability >= 0.55 || frames.len() != 16 || frames[0].confidence != 0.0 {
+        fail .Notice("Invalid local inference.")
+    }
+    report("Signed bundle launched with working voice models, playback and native menus.")
+    profile_workspace(mut ui,mut st,"Stage")?
+    for action in ["tracks","inspector","piano"] { run_command(mut ui,mut st,action) }
+    profile_workspace(mut ui,mut st,"Piano")?
+    if !ui.grid.piano || !ui.layout.list.valid() || !ui.layout.controls.valid() { fail .Notice("Incomplete edit view.") }
+    let many = stacked(st.book.song,64)
+    load_book(mut st,many,Obj {},Obj {},false,false)?
+    run_command(mut ui,mut st,"mixer")
+    player_action(mut st,"play")?
+    profile_workspace(mut ui,mut st,"Mixer 64")?
+    player_action(mut st,"stop")?
+    let save = home.child("Test.orbita")
+    save_book(mut st,save)?
+    if open_project(save,st.library.catalog.items)?.song != many { fail .Notice("Large project changed on save.") }
+    run_command(mut ui,mut st,"collapse")
+    run_command(mut ui,mut st,"projection")
+    display_frame(mut ui,st,AppKit.now())?
+    if ui.projection.window.nil() || ui.projection.frame == 0 { fail .Notice("Projection did not render.") }
+    let _ = ui.delegate.query(c"windowShouldClose:",ui.projection.window)
+    handle_inbox(mut ui,mut st)
+    if !ui.projection.window.nil() || !ui.running { fail .Notice("Closing projection also closed the studio.") }
+    let quit = sel(c"applicationShouldTerminate:")
+    let _ = AppKit.reply(imp(ui.delegate,quit),ui.delegate,quit,a)
+    handle_inbox(mut ui,mut st)
+    if ui.running || !has_file(st.jobs.recovery.url) { fail .Notice("Could not preserve the last edit on quit.") }
+    report("64-track project, projection, quit and recovery passed.")
+}

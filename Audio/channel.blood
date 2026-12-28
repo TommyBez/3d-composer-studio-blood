@@ -1,0 +1,215 @@
+namespace audio
+
+// The renderer reorders slot indices on a score change. Delay lines, playing
+// notes and sample positions stay in the same slot until the channel closes.
+@derive(Copy)
+pub struct Channel {
+    voices: std.ffi.MutPtr<Voice>, count: u64 = 0
+    board: std.ffi.MutPtr<Board>, amp: std.ffi.MutPtr<Amp>
+    wood: bool = false, electric: bool = false
+    rotary: Rotary, sampler: Sampler, effects: StripFX = StripFX {}
+    identity: u32 = 0, sound: u32 = 0, pcm: bool = false, initialized: bool = false
+    last_gate: u32 = 0, last_pitch: u32 = 0, awake: u32 = 0
+}
+
+pub fn Channel.new() -> Channel needs { Math, Heap, std.Unsafe } {
+    Channel {
+        voices: reserve<Voice>(POLYPHONY), sampler: Sampler.new()
+        board: owned(Board.new(RATE)), amp: owned(Amp.new(RATE)), rotary: Rotary.new(RATE)
+    }
+}
+
+pub fn Channel.close(c: Channel) needs { Heap } {
+    dispose(c.voices)
+    dispose(c.board)
+    dispose(c.amp)
+    c.sampler.close()
+}
+
+pub fn Channel.clear(mut c: Channel) needs { Math, std.Unsafe } {
+    c.count = 0
+    let amp = c.amp.read()
+    amp.reset()
+    c.amp.write(amp)
+    let body = c.board.read()
+    body.reset()
+    c.board.write(body)
+    c.wood = false
+    c.electric = false
+    c.rotary = Rotary.new(RATE)
+    c.sampler.reset()
+    c.effects = StripFX {}
+    c.last_gate = 0
+    c.awake = 0
+    c.initialized = false
+}
+
+priv fn Channel.choke(c: Channel, key: Option<u32>) needs { Math, std.Unsafe } {
+    for i in 0..c.count {
+        let v = c.voices.read_at(i)
+        if key is .None || key == .Some(v.midi) {
+            v.choke(RATE)
+            c.voices.write_at(i, v)
+        }
+    }
+}
+
+pub fn Channel.release(c: Channel, key: Option<u32>) needs { Math, std.Unsafe } {
+    c.choke(key)
+    c.sampler.stop(key, key is .None)
+}
+
+priv fn Channel.add(mut c: Channel, note: Note, attack: f32) needs { Math, std.Unsafe } {
+    if note.sound.damps(note.midi) is .Some(open) { c.choke(.Some(open)) }
+    c.wood = board_gain(note.sound) != 0.0
+    if c.wood {
+        let b = c.board.read()
+        b.select(note.sound, note.length)
+        c.board.write(b)
+    }
+    let electric = note.sound is .Clean | .Muted | .Crunch | .Distortion
+    if electric || c.electric {
+        let amp = c.amp.read()
+        amp.select(note)
+        c.amp.write(amp)
+    }
+    c.electric = electric
+    c.rotary.select(note)
+    let next = c.count
+    if c.count == POLYPHONY {
+        // Steal the shortest remaining tail. Equal times keep onset order.
+        next = 0
+        let shortest = 0xffffffffu32
+        for i in 0..c.count {
+            let time = c.voices.read_at(i).remaining
+            if time < shortest {
+                shortest = time
+                next = i
+            }
+        }
+    } else { c.count += 1 }
+    c.voices.write_at(next, Voice.new(note, attack))
+}
+
+pub fn Channel.trigger(mut c: Channel, bank: Library, s: Strip, e: Event, skip: u32,
+                       points: std.ffi.MutPtr<Pressure>) needs { Math, std.Unsafe } {
+    // The active envelope outlives its originating score snapshot.
+    let curve = Gesture {}
+    let elapsed = skip.to_f32() / RATE
+    let gate = e.length.saturating_sub(skip).to_f32() / RATE
+    if e.point_count > 1 {
+        for i in 0..e.point_count.to_u64() {
+            let point = points.read_at(e.point_start.to_u64() + i)
+            curve.push(point.cents.to_f32(), point.pressure.to_f32())
+        }
+        curve.start(elapsed, gate, RATE)
+    }
+    if c.sampler.start(bank, s, e, skip, curve) { return }
+    let sound = SOUNDS[s.sound.to_u64()]
+    let slides = sound is .Analog | .Lead | .Flute | .Theremin | .Acid
+    let legato = slides && c.last_gate > 0 && distance(c.last_gate, e.frame) < 1000 && distance(c.last_pitch, e.pitch) <= 7
+    let glide: f32 = if legato { c.last_pitch.to_f32() - e.pitch.to_f32() } else { 0.0 }
+    let note = Note.new(sound, e.pitch, RATE, e.velocity, gate, elapsed, glide, e.seed, s.release, s.touch, s.motion, curve)
+    c.add(note, s.attack)
+    c.awake = std.num.max(c.awake, e.length.saturating_sub(skip).saturating_add(96000))
+    c.last_gate = e.frame + e.length
+    c.last_pitch = e.pitch
+}
+
+// The caller starts each segment with silence. All voice slots have their
+// own 32-frame look-ahead, even when two onsets are a single sample apart.
+pub fn Channel.render(mut c: Channel, mut l: [f32], mut r: [f32]) needs { Math, std.Unsafe } {
+    if l.len() == 0 { return }
+    if c.count != 0 || c.awake > 0 {
+        let kept = 0u64
+        for i in 0..c.count {
+            let v = c.voices.read_at(i)
+            v.process(mut l, mut r)
+            if v.remaining > 0 {
+                c.voices.write_at(kept, v)
+                kept += 1
+            }
+        }
+        c.count = kept
+        if c.wood {
+            let b = c.board.read()
+            b.render(mut l, mut r)
+            c.board.write(b)
+        }
+        if c.electric {
+            let amp = c.amp.read()
+            amp.render(mut l, mut r)
+            c.amp.write(amp)
+        }
+        c.rotary.render(mut l, mut r)
+        c.awake = c.awake.saturating_sub(l.len().to_u32())
+    }
+    c.sampler.render(mut l, mut r)
+}
+
+pub fn Part.first(part: Part, frame: u32) -> u64 needs { std.Unsafe } {
+    let lo = 0u64
+    let hi = part.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if part.events.read_at(mid).frame < frame { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn play_clip(clip: Clip, at: u32, mut l: [f32], mut r: [f32]) needs { std.Unsafe } {
+    let source = at.saturating_sub(clip.start).to_u64()
+    let offset = clip.start.saturating_sub(at).to_u64()
+    if source >= clip.length.to_u64() || offset >= l.len() { return }
+    let read = std.num.min(l.len() - offset, clip.length.to_u64() - source)
+    let right = if clip.right.is_null() { clip.left } else { clip.right }
+    for i in 0..read {
+        l[offset+i] = clip.left.read_at(source+i)
+        r[offset+i] = right.read_at(source+i)
+    }
+}
+
+pub fn Channel.play(mut c: Channel, bank: Library, part: Part, at: u32, n: u64, resume: bool,
+                    duck: f32, mut bus: Bus) -> f32 needs { Math, std.Unsafe } {
+    let s = part.strip
+    let replaced = !c.initialized || s.identity != c.identity || s.sound != c.sound || s.samples() != c.pcm
+    if replaced {
+        if c.initialized && s.identity != c.identity { c.clear() } else { c.release(.None) }
+        c.identity = s.identity
+        c.sound = s.sound
+        c.pcm = s.samples()
+        c.initialized = true
+    }
+    let l = [0.0f32; 512]
+    let r = l
+    if !part.clip.is_null() {
+        play_clip(part.clip.read(), at, mut l[..n], mut r[..n])
+    } else {
+        let first = part.first(at)
+        if (resume || replaced) && at > 0 && !SOUNDS[s.sound.to_u64()].is_kit() {
+            for j in 0..std.num.min(first, 96) {
+                let e = part.events.read_at(first - 1 - j)
+                if e.frame + e.length > at { c.trigger(bank, s, e, at - e.frame, part.points) }
+            }
+        }
+        let start = 0u64
+        for j in first..part.count {
+            let event = part.events.read_at(j)
+            let offset = (event.frame - at).to_u64()
+            if offset >= n { break }
+            c.render(mut l[start..offset], mut r[start..offset])
+            c.trigger(bank, s, event, 0, part.points)
+            start = offset
+        }
+        c.render(mut l[start..n], mut r[start..n])
+    }
+    let pump: f32 = if (s.flags & 2) != 0 { 0.0 } else if (s.flags & 4) != 0 { duck } else { duck * 0.52 }
+    c.effects.mix(s, l[..n], r[..n], mut bus, pump)
+}
+
+pub fn Channel.tail(mut c: Channel, strip: Strip, count: u64, mut bus: Bus) needs { Math, std.Unsafe } {
+    let l = [0.0f32; 512]
+    let r = l
+    c.render(mut l[..count], mut r[..count])
+    let _ = c.effects.mix(strip, l[..count], r[..count], mut bus, 0.0)
+}

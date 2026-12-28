@@ -1,0 +1,71 @@
+namespace orbita
+
+priv fn test_resources() -> Obj needs { Mac } { file_url(".build/Runtime") }
+
+test "Silero in Blood accepts irregular native packets and does not open on silence" {
+    provide { std.Unsafe } {
+        provide { Mac, MacMath } {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let d = new_detector(test_resources().child("Models"))?
+            let pending = detect_speech(mut d, Vec.filled(127, 0.0f32))?
+            assert pending.is_empty()
+            let frames = detect_speech(mut d, Vec.filled(1536 * 5 - 127, 0.0f32))?
+            assert frames.len() == 5 && d.pending.is_empty()
+            for f in frames { assert f.probability < 0.55 }
+        }
+    }
+}
+
+test "stream resampling, lead-in, hysteresis, endpoint and timeout" {
+    provide { MacMath } {
+        let taps = voice_filter()
+        let input = [((i % 7).to_f32() - 3.0) / 3.0 for i in 0..14399u64]
+        let one = history()
+        let several = history()
+        let all = speech_bytes(input, taps, mut one)
+        let encoded = speech_bytes(input[..12], taps, mut several)
+        encoded.push_bytes(speech_bytes(input[12..2003], taps, mut several))
+        encoded.push_bytes(speech_bytes(input[2003..], taps, mut several))
+        assert all == encoded && one == several && all.len() == 9600
+    }
+    let gate = SpeechGate {}
+    let block = Vec.filled(VAD_FRAME, 0.0f32)
+    let timed_out = false
+    for i in 0..375u64 {
+        let p = gate_voice(mut gate, block, 0.1, false)
+        if p.timed_out { assert i == 374; timed_out = true }
+    }
+    assert timed_out && gate.pcm.len() <= 48000
+    assert finish_phrase(mut gate).is_empty()
+    for _ in 0..12u64 { let _ = gate_voice(mut gate, block, 0.1, true) }
+    assert !gate_voice(mut gate, block, 0.6, true).opening
+    let start = gate_voice(mut gate, block, 0.6, true)
+    assert start.opening && start.data.len() == 14400 + 3072
+    assert gate_voice(mut gate, block, 0.4, true).data.len() == VAD_FRAME
+    for i in 0..17u64 { assert gate_voice(mut gate, block, 0.15, true).finished == (i == 16) }
+    assert finish_phrase(mut gate).len() == 14400 + 20 * VAD_FRAME
+}
+
+test "SwiftF0 in Blood measures a sustained pitch at 48 kHz" {
+    provide { std.Unsafe } {
+        provide { Mac, MacMath } {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let filters = contents(test_resources().child("Models/Filters.bin")).bytes()
+            let model = tracker(test_resources().child("Models"), filters)?
+            let pcm = Vec.filled(48000, 0.0f32)
+            for i in 0..pcm.len() {
+                let x = 6.283185307179586 * 220.0 * i.to_f64() / 48000.0
+                pcm[i] = (0.25 * MacMath.sin(x) + 0.11 * MacMath.sin(2.0 * x) + 0.05 * MacMath.sin(3.0 * x)).to_f32()
+            }
+            let signal = resample_voice(pcm)?
+            assert signal.len() == 16000
+            let frames = track_pitch(model, signal)?
+            assert frames.len() == 62
+            let matched = 0u64
+            for f in frames { if (f.hz - 220.0).abs() < 5.0 { matched += 1 } }
+            assert matched >= 50
+        }
+    }
+}

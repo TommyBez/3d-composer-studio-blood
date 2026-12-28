@@ -1,0 +1,87 @@
+namespace checks
+
+// Spell the CPU reference intrinsics using GPU instructions. Numeric values
+// and the order of operations come exclusively from the Lighting functions.
+priv fn device_call(name: str, args: Vec<str>) -> str {
+    let count = args.len()
+    let a = if count > 0 { args[0].clone() } else { "" }
+    let b = if count > 1 { args[1].clone() } else { "" }
+    if count == 1 {
+        match name {
+            "x" | "y" | "r" | "g" | "b" | "xy" | "zw" | "xyz" => return "($a).$name"
+            "alpha" => return "($a).w"
+            "opacity" => return "float(($a).w)"
+            "half_rgb" => return "($a).rgb"
+            "rgb" => return "float3(($a).rgb)"
+            "dimensions" => return "float2($a.get_width(), $a.get_height())"
+            "peak" => return "max(($a).x, max(($a).y, ($a).z))"
+            _ => {}
+        }
+    }
+    if count == 2 {
+        match name {
+            "sample" => return "$a.sample(linearSample, $b)"
+            "rgba" => return "half4(half3($a), half($b))"
+            "pow3" => return "pow($a, float3($b))"
+            "max3" => return "max($a, float3($b))"
+            _ => {}
+        }
+    }
+    if count == 3 && name == "choose" { return "(($a) ? (${args[1]}) : (${args[2]}))" }
+    let op = match name {
+        "v2" => "float2"
+        "v3" => "float3"
+        "v4" | "clip_at" => "float4"
+        "h" => "half"
+        "h3" => "half3"
+        "pixel" => "half4"
+        "real" => "float"
+        "mix3" => "mix"
+        "fract2" | "fract3" => "fract"
+        "floor2" => "floor"
+        "sqrt3" => "sqrt"
+        "dot2" | "dot3" => "dot"
+        "unit2" | "unit3" => "normalize"
+        "clamp3" | "limit" => "clamp"
+        "ramp" => "smoothstep"
+        "fast_sin" => "fast::sin"
+        _ => name.clone()
+    }
+    "$op(${std.text.join(args,", ")})"
+}
+
+priv fn number_or_word(word: str) -> str {
+    let bytes: [u8] = word
+    if !bytes.is_empty() && std.text.is_ascii_digit(bytes[0]) &&
+        (word.ends_with("f32") || word.ends_with("u32")) {
+        return word[..word.len()-2].clone()
+    }
+    word.clone()
+}
+
+// Grouping and calls are recursive. The scalar and vector operator subset
+// shares precedence with Metal, including explicitly grouped bit shifts.
+priv fn shader_expression(mut s: Shader) -> str fails { Issue } {
+    let words: Vec<str> = []
+    while s.at < s.tokens.len() {
+        let next = peek(s)
+        if next == ")" || next == "," || next == ";" || next == "{" || next == "}" { break }
+        let word = take_word(mut s)?
+        if word == "(" {
+            let group = shader_expression(mut s)?
+            expect(mut s,")")?
+            words.push("($group)")
+        } else if accept(mut s,"(") {
+            let args: Vec<str> = []
+            while !accept(mut s,")") {
+                args.push(shader_expression(mut s)?)
+                if !accept(mut s,",") { expect(mut s,")")?; break }
+            }
+            words.push(device_call(word,args))
+        } else {
+            words.push(number_or_word(word))
+        }
+    }
+    require(!words.is_empty(),"Missing shader expression in ${s.file}.")?
+    std.text.join(words," ")
+}

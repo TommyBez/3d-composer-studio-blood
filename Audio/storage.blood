@@ -1,0 +1,59 @@
+namespace audio
+
+// Opaque handles own their backing storage. Allocations, copies of the song
+// and destruction run on the host. A render pass only visits existing slots.
+pub extern service Heap {
+    fn allocate(count: u64, stride: u64) -> u64 = "calloc"
+    fn release(ptr: u64) = "free"
+    fn pcm(dest: u64, @ptr samples: [f32], bytes: u64) -> u64 = "memcpy"
+    fn bytes(dest: u64, @ptr samples: [u8], bytes: u64) -> u64 = "memcpy"
+}
+
+priv fn reserve<T: std.Copy>(count: u64) -> std.ffi.MutPtr<T> needs { Heap, std.Unsafe } {
+    let addr = Heap.allocate(count, std.mem.size_of<T>())
+    assert addr != 0 || count == 0
+    std.ffi.MutPtr.from_raw<T>(addr)
+}
+
+priv fn owned<T: std.Copy>(move value: T) -> std.ffi.MutPtr<T> needs { Heap, std.Unsafe } {
+    let slot = reserve<T>(1)
+    slot.write(move value)
+    slot
+}
+
+priv fn dispose<T>(slot: std.ffi.MutPtr<T>) needs { Heap } {
+    Heap.release(slot.raw())
+}
+
+// Darwin's compiler runtime operates on the aligned words held across
+// callbacks. Atomic<T> itself cannot cross the flat C ABI by reference.
+pub extern service Words {
+    fn load(address: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn store(address: u64, value: u64, order: i32) = "__atomic_store_8"
+    fn swap(address: u64, value: u64, order: i32) -> u64 = "__atomic_exchange_8"
+    fn add(address: u64, delta: u64, order: i32) -> u64 = "__atomic_fetch_add_8"
+}
+
+priv const RELAXED: i32 = 0
+priv const ACQUIRE: i32 = 2
+priv const RELEASE: i32 = 3
+priv const ACQ_REL: i32 = 4
+
+// The payload is immutable once published. Only host code changes its
+// reference count, so copying a score in the audio callback is unnecessary.
+@repr(C) @derive(Copy)
+pub struct Owners { word: std.ffi.MutPtr<u64> }
+pub fn Owners.new() -> Owners needs { Heap, std.Unsafe } {
+    Owners { word: owned(1u64) }
+}
+pub fn Owners.unique(refs: Owners) -> bool needs { Words } {
+    Words.load(refs.word.raw(), ACQUIRE) == 1
+}
+pub fn Owners.retain(refs: Owners) needs { Words } {
+    let _ = Words.add(refs.word.raw(), 1, RELAXED)
+}
+pub fn Owners.last(refs: Owners) -> bool needs { Words, Heap } {
+    if Words.add(refs.word.raw(), 0xffffffffffffffff, ACQ_REL) != 1 { return false }
+    dispose(refs.word)
+    true
+}

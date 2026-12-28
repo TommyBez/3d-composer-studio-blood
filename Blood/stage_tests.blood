@@ -1,0 +1,40 @@
+namespace orbita
+
+priv fn test_note() -> Body { Body { at: 0.0, duration: 1.0, offset: 0.0, velocity: 0.8, seed: 0.33, pitch: 60 } }
+priv fn test_pick() -> Pick { Pick { angle: 0.0, spin: 0.0, distance: 1.0, near: 1.2, half_length: 0.05, size: 0.2, channel: 0, pitch: 60, bar: 1 } }
+test "animated geometry and picks share the clock, note ID and perspective" {
+    provide { MacMath } {
+        let notes: [Body; 1] = [test_note()]
+        let o = orbit("Keyboards", false, 0, 1, mut notes)
+        let c = Camera { beat: 0.0, time: 0.0, length: 16.0, bar: 4.0, roll: 0.0, focus: 1.0,
+            r: 1.0, g: 0.5, b: 0.2, halo: false, channel: 5, count: 1 }
+        let vertices: [Instance; 2] = [blank_vertex(), blank_vertex()]
+        let hits: [Pick; 2] = [test_pick(), test_pick()]
+        let batch = stage_project(o, c, notes, mut vertices, mut hits)
+        assert batch.instances == 2
+        assert batch.hits == 1
+        assert batch.light > 0.9
+        assert vertices[0].z < vertices[1].z
+        assert hits[0].channel == 5
+        assert hits[0].bar == 1
+        let z = vertices[0].z
+        let phase = hits[0].angle + hits[0].spin * z.ln()
+        let x = phase.cos() * hits[0].distance / z * 0.65 + 0.1
+        let y = phase.sin() * hits[0].distance / z * 1.35 - 0.2
+        assert stage_pick(hits[..1], x, y, 0.65, 1.35, 0.1, -0.2) == 0
+        assert stage_pick(hits[..1], -0.7, -0.4, 0.65, 1.35, 0.1, -0.2) == -1
+    }
+}
+
+test "nearer notes occlude further notes and audio peaks respect the loop end" {
+    provide { MacMath } {
+        let first = test_pick()
+        let near = Pick { near: 1.1, ..first }
+        assert stage_pick([first, near], 0.85, 0.0, 1.0, 1.0, 0.0, 0.0) == 1
+        let events: [Body; 3] = [test_note(), test_note(), test_note()]
+        let n = stage_waveform([0.0, 1.0, 0.8], 3.0, 2.0, 4.0, mut events)
+        assert n == 2
+        assert events[0].at == 2.0
+        assert events[1].velocity == 1.0
+    }
+}

@@ -1,0 +1,240 @@
+namespace orbita
+
+priv const TILE_TOP: u64 = 0
+priv const TILE_LEFT: u64 = 1
+priv const TILE_RIGHT: u64 = 2
+priv const TILE_LOWER: u64 = 3
+priv const TILE_HEAD: u64 = 4
+priv const TILE_SKY: u64 = 5
+priv const TILE_PROMPT: u64 = 6
+priv const TILE_FEEDBACK: u64 = 7
+priv const TILE_PANEL: u64 = 8
+priv const TILE_HINT: u64 = 9
+priv const TILE_COUNT: u64 = 10
+
+priv struct Layout {
+    area: Box = Box {}
+    rail: f64 = 0.0
+    top: Box = Box {}
+    list: Box = Box {}
+    stage: Box = Box {}
+    controls: Box = Box {}
+    editor: Box = Box {}
+    composer: Box = Box {}
+}
+
+priv fn layout_for(w: Workspace, width: f64, height: f64) -> Layout {
+    let area = rect(0.0,0.0,width,height)
+    let rail = (width * 0.19).clamp(230.0,280.0).round()
+    let immersive = w.immersive
+    let top = if immersive { 0.0f64 } else { 66.0f64 }
+    let left = if w.tracks && !immersive { rail + 1.0 } else { 0.0 }
+    let right = if w.inspector && !immersive { 251.0f64 } else { 0.0f64 }
+    let center = width-left-right
+    let lower = if !w.editor || immersive { 0.0f64 } else if w.hide_stage { height-top }
+                else { w.height.clamp(195.0,(height*0.62).max(205.0)).round() }
+    let stage = rect(left,top,center,(height-top-lower).max(0.0))
+    let command_width = (center-48.0).clamp(300.0,556.0)
+    Layout {
+        area, rail, stage, top: rect(0.0,0.0,width,top)
+        list: rect(0.0,top,left,height-top)
+        editor: rect(left,height-lower,center,lower)
+        controls: rect(width-right,top,right,height-top)
+        composer: rect((stage.cx()-command_width/2.0).round(),stage.bottom()-73.0,command_width,54.0)
+    }
+}
+
+priv struct Target {
+    action: str = ""
+    id: str = ""
+    index: u64 = 0
+    tip: str = ""
+    box: Box = Box {}
+    low: f64 = 0.0
+    high: f64 = 1.0
+    value: f64 = 0.0
+    vertical: bool = false
+    key: str = ""
+    reset: f64 = 0.0
+    step: f64 = 0.01
+    thumb: f64 = 8.0
+    rail: Box = Box {}
+}
+
+priv struct Tile {
+    layer: Obj = Obj {}
+    bounds: Box = Box {}
+    targets: Vec<Target> = []
+    meters: Vec<LevelMeter> = []
+    // Borrowed from the layer's retained accessibility elements.
+    controls: Vec<Obj> = []
+    parent_height: f64 = 0.0
+    dirty: bool = true
+}
+
+priv struct Drag {
+    target: Target = Target {}
+    start: XY = XY {}
+    point: XY = XY {}
+    stamp: str = ""
+    moved: bool = false
+    shift: bool = false
+    alt: bool = false
+    original: Vec<Note> = []
+    initial: Set<str> = Set.new()
+    pitches: Vec<i32> = []
+    pitch: i32 = -1
+    resize: bool = false
+    lens: Lens = Lens {}
+    base: f64 = 0.0
+}
+
+priv struct Field {
+    kind: str = ""
+    native: Obj = Obj {}
+    id: str = ""
+    box: Box = Box {}
+    last: str = ""
+}
+
+priv struct Panel {
+    kind: str = ""
+    id: str = ""
+    title: str = ""
+    box: Box = Box {}
+    origin: Box = Box {}
+    group: str = ""
+    choice: str = ""
+    index: u64 = 0
+    scroll: f64 = 0.0
+    scroll_group: f64 = 0.0
+    text: str = ""
+    alternate: bool = false
+    follow: bool = true
+    repeat_parts: bool = true
+    message: str = ""
+    source: str = ""
+    names: Vec<str> = []
+    identifiers: Vec<str> = []
+    items: Vec<u64> = []
+    groups: Vec<str> = []
+    local_key: bool = false
+    stored_key: bool = false
+    duration: f64 = 0.0
+    seconds: f64 = 0.0
+    ink: u32 = LIME
+    points: Vec<Point> = []
+    pressure: bool = false
+    options: DeliveryOptions = DeliveryOptions {}
+}
+
+priv struct Scrolls {
+    list: f64 = 0.0
+    controls: f64 = 0.0
+    arrangement: f64 = 0.0
+    indicator_tile: u64 = TILE_LOWER
+    indicators_until: f64 = 0.0
+    piano: f64 = 0.0
+    horizontal: f64 = 0.0
+    mixer: f64 = 0.0
+    channel: str = ""
+    tab: str = ""
+}
+
+priv struct Interface {
+    delegate: Obj
+    commands: Vec<Command> = []
+    main: Display
+    projection: Display = Display {}
+    layout: Layout = Layout {}
+    grid: PianoGrid = PianoGrid {}
+    previewing: bool = false
+    cache: Obj
+    tiles: Vec<Tile> = []
+    field: Field = Field {}
+    lens: Lens = Lens {}
+    focus: bool = false
+    hover: Option<StageHit> = .None
+    mouse: XY = XY { x: -1.0, y: -1.0 }
+    mouse_at: f64 = 0.0
+    scrolled: bool = false
+    highlighted: Target = Target {}
+    drag: Drag = Drag {}
+    panel: Panel = Panel {}
+    scroll: Scrolls = Scrolls {}
+    revision: u64 = 0
+    refresh: u64 = 0
+    generation: u64 = 0
+    last_tick: f64 = 0.0
+    last_draw: f64 = 0.0
+    running: bool = true
+    frame_due: bool = true
+    access_dirty: bool = true
+    dirty: bool = true
+}
+
+priv fn hit(mut list: Vec<Target>, box: Box, action: str, tip: str) {
+    list.push(Target { box, action: action.clone(), tip: tip.clone() })
+}
+
+priv fn specify(mut list: Vec<Target>, box: Box, action: str, id: str, index: u64, tip: str) {
+    list.push(Target { box, action: action.clone(), id: id.clone(), index, tip: tip.clone() })
+}
+
+priv fn target_at(ui: Interface, p: XY) -> Target {
+    let index = ui.tiles.len()
+    while index > 0 {
+        index -= 1
+        if index < TILE_PANEL && !ui.panel.kind.is_empty() { break }
+        let tile = ui.tiles[index]
+        if !tile.bounds.contains(p) { continue }
+        let k = tile.targets.len()
+        while k > 0 {
+            k -= 1
+            if tile.targets[k].box.contains(p) { return tile.targets[k].clone() }
+        }
+    }
+    if !ui.panel.kind.is_empty() { return Target { action: "dismiss" } }
+    if ui.layout.stage.contains(p) { return Target { action: "stage", box: ui.layout.stage } }
+    Target {}
+}
+
+priv fn invalidate(mut ui: Interface, index: u64) {
+    if index < ui.tiles.len() { ui.tiles[index].dirty = true }
+}
+
+priv fn invalidate_all(mut ui: Interface) {
+    for tile in mut ui.tiles { tile.dirty = true }
+    ui.dirty = true
+}
+
+priv fn same_control(a: Target, b: Target) -> bool {
+    a.action == b.action && a.key == b.key && a.id == b.id && a.index == b.index && a.low == b.low && a.high == b.high
+}
+
+priv fn clear_hover(mut ui: Interface) {
+    for tile in mut ui.tiles {
+        if tile.bounds.contains(ui.mouse) { tile.dirty = true }
+    }
+    ui.mouse = xy(-1.0,-1.0)
+    ui.scrolled = false
+    ui.hover = .None
+    ui.highlighted = Target {}
+    invalidate(mut ui,TILE_HINT)
+    invalidate(mut ui,TILE_SKY)
+}
+
+priv fn change_hover(mut ui: Interface, p: XY) needs { MacMath, AppKit } {
+    let current = target_at(ui, p)
+    if !same_control(current,ui.highlighted) || current.box != ui.highlighted.box || current.tip != ui.highlighted.tip {
+        ui.mouse_at = AppKit.now()
+        ui.highlighted = current.clone()
+        invalidate(mut ui, TILE_HINT)
+        for tile in mut ui.tiles {
+            if tile.bounds.contains(p) || tile.bounds.contains(ui.mouse) { tile.dirty = true }
+        }
+    }
+    let note: Option<StageHit> = if current.action == "stage" { stage_hit(ui.main, p) } else { .None }
+    if ui.hover != note { ui.hover = move note; invalidate(mut ui, TILE_SKY) }
+    ui.mouse = p
+}

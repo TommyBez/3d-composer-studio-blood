@@ -1,0 +1,117 @@
+namespace pcm
+
+@derive(Copy)
+priv struct Section { start: u64 = 0, end: u64 = 0 }
+
+// The enclosing RIFF / FORM length includes padding. A subchunk's own
+// length excludes the pad byte. Never read a partial header or treat
+// trailing metadata as samples.
+priv fn sections(file: [u8], wave: bool) -> (Section,Section) fails { Error } {
+    let n = if wave { std.bytes.load_u32_le(file,4) } else { std.bytes.load_u32_be(file,4) }
+    let end = n.to_u64()+8
+    if end > file.len() || end < 12 { fail .Malformed }
+    let fmt = Section {}
+    let payload = Section {}
+    let pos = 12u64
+    while pos < end {
+        if end-pos < 8 { fail .Malformed }
+        let length = if wave { std.bytes.load_u32_le(file,pos+4) } else { std.bytes.load_u32_be(file,pos+4) }
+        let chunk = Section { start: pos+8, end: pos+8+length.to_u64() }
+        if chunk.end > end { fail .Malformed }
+        if std.bytes.starts_with(file[pos..end],if wave { "fmt " } else { "COMM" }) {
+            if fmt.start != 0 { fail .Malformed }
+            fmt = chunk
+        } else if std.bytes.starts_with(file[pos..end],if wave { "data" } else { "SSND" }) {
+            if payload.start != 0 { fail .Unsupported }
+            payload = chunk
+        }
+        pos = chunk.end+(length.to_u64()&1)
+    }
+    if fmt.start == 0 || payload.start == 0 { fail .Malformed }
+    (fmt,payload)
+}
+
+priv fn wave_layout(fmt: [u8]) -> Layout fails { Error } {
+    if fmt.len() < 16 { fail .Malformed }
+    let tag = std.bytes.load_u16_le(fmt,0)
+    let channels = std.bytes.load_u16_le(fmt,2).to_u64()
+    let rate = std.bytes.load_u32_le(fmt,4).to_u64()
+    let stride = std.bytes.load_u16_le(fmt,12).to_u64()
+    let bits = std.bytes.load_u16_le(fmt,14).to_u64()
+    if tag == 0xfffe {
+        // WAVEFORMATEXTENSIBLE with the standard PCM or float subtype GUID.
+        if fmt.len() < 40 || std.bytes.load_u16_le(fmt,16) < 22 { fail .Malformed }
+        if std.bytes.load_u16_le(fmt,18).to_u64() > bits { fail .Malformed }
+        if std.bytes.load_u16_le(fmt,26) != 0 || std.bytes.load_u32_be(fmt,28) != 0x00001000 ||
+           std.bytes.load_u64_be(fmt,32) != 0x800000aa00389b71 { fail .Unsupported }
+        tag = std.bytes.load_u16_le(fmt,24)
+    }
+    if (tag != 1 && tag != 3) || bits%8 != 0 || bits > 64 { fail .Unsupported }
+    if bits == 0 || channels*(bits/8) != stride { fail .Malformed }
+    Layout { rate, channels, width: bits/8, little: true, floating: tag == 3, unsigned: bits == 8 }
+}
+
+// AIFF records its sample rate as an 80-bit extended value with an
+// explicit integer bit. Defer fractional rates to the platform converter.
+priv fn sample_rate(comm: [u8]) -> u64 fails { Error } {
+    let exponent = std.bytes.load_u16_be(comm,8).to_u64()
+    let mantissa = std.bytes.load_u64_be(comm,10)
+    if exponent < 16383 || exponent > 16401 || mantissa >> 63 != 1 { fail .Unsupported }
+    let shift = 63-(exponent-16383)
+    let rate = mantissa >> shift
+    if rate << shift != mantissa { fail .Unsupported }
+    rate
+}
+
+priv fn aiff(comm: [u8], sound: [u8], compressed: bool) -> Sound fails { Error } {
+    if comm.len() < 18 || sound.len() < 8 || (compressed && comm.len() < 22) { fail .Malformed }
+    let channels = std.bytes.load_u16_be(comm,0).to_u64()
+    let frames = std.bytes.load_u32_be(comm,2).to_u64()
+    let bits = std.bytes.load_u16_be(comm,6).to_u64()
+    let rate = sample_rate(comm)?
+    if bits == 0 || bits > 64 || bits%8 != 0 { fail .Unsupported }
+    let little = false
+    let floating = false
+    if compressed {
+        let kind = comm[18..22]
+        little = std.bytes.eq(kind,"sowt")
+        floating = std.bytes.eq(kind,"fl32") || std.bytes.eq(kind,"FL32") ||
+                   std.bytes.eq(kind,"fl64") || std.bytes.eq(kind,"FL64")
+        if !little && !floating && !std.bytes.eq(kind,"twos") && !std.bytes.eq(kind,"NONE") { fail .Unsupported }
+    }
+    let layout = Layout { rate, channels, width: bits/8, little, floating }
+    if frames > max_frames(layout)? { fail .TooLong }
+    let start = 8+std.bytes.load_u32_be(sound,0).to_u64()
+    let end = start+frames*channels*layout.width
+    if end > sound.len() { fail .Malformed }
+    unpack(sound[start..end],layout)?
+}
+
+priv fn lossless(file: [u8]) -> Sound fails { Error } {
+    let .Ok(info) = try flac.probe(file) else { fail .Malformed }
+    let fmt = info.format
+    let depth = fmt.bits_per_sample.to_u64()
+    if depth%8 != 0 { fail .Unsupported }
+    let layout = Layout { rate: fmt.sample_rate.to_u64(), channels: fmt.channels.to_u64(), width: depth/8, little: true }
+    let limit = max_frames(layout)?
+    if info.samples_per_channel > limit { fail .TooLong }
+    let data: Vec<u8> = []
+    let .Ok(_) = try flac.decode_into(file,limit*layout.channels*layout.width,mut data) else { fail .Malformed }
+    unpack(data,layout)?
+}
+
+pub fn decode(file: [u8]) -> Sound fails { Error } {
+    if std.bytes.starts_with(file,"fLaC") { return lossless(file)? }
+    if file.len() < 12 { fail .Unsupported }
+    if std.bytes.starts_with(file,"RIFF") && std.bytes.starts_with(file[8..],"WAVE") {
+        let (fmt,raw) = sections(file,true)?
+        return unpack(file[raw.start..raw.end],wave_layout(file[fmt.start..fmt.end])?)?
+    }
+    if std.bytes.starts_with(file,"FORM") {
+        let compressed = std.bytes.starts_with(file[8..],"AIFC")
+        if !compressed && !std.bytes.starts_with(file[8..],"AIFF") { fail .Unsupported }
+        let (fmt,raw) = sections(file,false)?
+        return aiff(file[fmt.start..fmt.end],file[raw.start..raw.end],compressed)?
+    }
+    fail .Unsupported
+}

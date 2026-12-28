@@ -1,0 +1,621 @@
+namespace audio
+
+// Single, double and free reeds. The bore decides which partials exist, the
+// holes where they stop, and the reed how nasal the voice is: its resonances
+// stay in place while the melody moves.
+priv const REED: Voicing = Voicing {
+    level: SOLO,
+    rise: 0.011,
+    tail: 0.17,
+    phase: 0.02,
+    speak: 0.032,
+    direct: 0.6,
+    ..WIND
+}
+
+// A conical tube overblows at the octave and has every partial. The size of
+// the horn moves the resonances; growl, breath and a scoop are the player's.
+priv const SAX: Voicing = Voicing {
+    rise: 0.012,
+    tail: 0.2,
+    bright: (0.05, 1.1),
+    speak: 0.042,
+    accent: (0.4, 0.06),
+    hold: (0.88, 0.25),
+    scoop: (-48.0, 0.03),
+    slide: 0.022,
+    sway: (3.5, 0.08),
+    swell: 0.24,
+    growl: 0.55,
+    vibrato: Vibrato {
+        speed: 5.1,
+        cents: 15.0,
+        tremolo: 0.1,
+        shimmer: 0.16,
+        delay: 0.2,
+        grow: 0.4,
+    },
+    air: Air {
+        level: 0.032,
+        burst: 4.0,
+        fade: 0.03,
+        puff: 1.0,
+        pulse: 0.6,
+        ..WIND.air
+    },
+    direct: 0.35,
+    ..REED
+}
+
+priv fn even(k: f32) -> bool {
+    k.to_u64() % 2 == 0
+}
+
+// Few resonances: the other four are never computed.
+priv fn four(body: [(f32, f32, f32, f32); 4]) -> [(f32, f32, f32, f32); 8] {
+    [body[0], body[1], body[2], body[3], NONE, NONE, NONE, NONE]
+}
+
+priv fn reeds_voicing(n: Note) -> Voicing needs { Math } {
+    match n.sound {
+        // A cylinder closed by the reed: the even partials are missing in the
+        // low register, and come back in the upper one and above the holes.
+        .Clarinet => Voicing {
+            rise: 0.017,
+            speak: 0.045,
+            bright: (0.03, 0.95),
+            accent: (0.12, 0.05),
+            hold: (0.95, 0.3),
+            scoop: (-8.0, 0.02),
+            slide: 0.012,
+            swell: 0.3,
+            vibrato: Vibrato {
+                speed: 4.6,
+                cents: 2.5,
+                tremolo: 0.05,
+                shimmer: 0.06,
+                delay: 0.3,
+                grow: 0.5,
+            },
+            air: Air {
+                level: 0.013,
+                burst: 3.0,
+                ..REED.air
+            },
+            direct: 0.9,
+            body: four([
+                (1450.0, 3.0, 0.35, 0.12),
+                (3100.0, 3.5, 0.3, -0.15),
+                (240.0, 2.0, 0.15, -0.08),
+                (720.0, 3.0, 0.12, 0.1),
+            ]),
+            ..REED
+        },
+        // A narrow cone and two small blades. The fundamental is weaker than
+        // the partials around 1 and 3 kHz.
+        .Oboe => Voicing {
+            rise: 0.009,
+            speak: 0.025,
+            bright: (0.2, 1.0),
+            scoop: (-12.0, 0.014),
+            slide: 0.012,
+            swell: 0.26,
+            vibrato: Vibrato {
+                speed: 5.5,
+                cents: 9.0,
+                tremolo: 0.14,
+                shimmer: 0.18,
+                delay: 0.16,
+                grow: 0.35,
+            },
+            direct: 0.42,
+            body: four([
+                (1080.0, 3.2, 1.0, 0.08),
+                (2950.0, 4.5, -0.9, -0.12),
+                (4700.0, 4.0, 0.3, 0.12),
+                (560.0, 3.0, 0.2, -0.06),
+            ]),
+            ..REED
+        },
+        // An oboe a fifth lower with a bulb for a bell: darker and closed.
+        .Englishhorn => Voicing {
+            rise: 0.015,
+            tail: 0.2,
+            speak: 0.042,
+            bright: (0.1, 0.9),
+            scoop: (-16.0, 0.02),
+            slide: 0.014,
+            swell: 0.3,
+            vibrato: Vibrato {
+                speed: 5.1,
+                cents: 9.0,
+                tremolo: 0.13,
+                shimmer: 0.15,
+                delay: 0.18,
+                grow: 0.4,
+            },
+            direct: 0.42,
+            body: four([
+                (640.0, 5.0, 0.8, -0.1),
+                (950.0, 4.0, 1.0, 0.1),
+                (2350.0, 4.5, -0.5, -0.12),
+                (3700.0, 4.0, 0.15, 0.1),
+            ]),
+            ..REED
+        },
+        // Two and a half metres of folded wood that always say "o", whatever
+        // the note. The low ones have almost no fundamental.
+        .Bassoon => Voicing {
+            rise: 0.013,
+            tail: 0.22,
+            speak: 0.04,
+            bright: (0.12, 0.95),
+            accent: (0.3, 0.05),
+            hold: (0.86, 0.2),
+            scoop: (-18.0, 0.018),
+            slide: 0.014,
+            vibrato: Vibrato {
+                speed: 4.9,
+                cents: 8.0,
+                tremolo: 0.1,
+                shimmer: 0.12,
+                delay: 0.25,
+                grow: 0.45,
+            },
+            air: Air {
+                level: 0.014,
+                pulse: 0.7,
+                ..REED.air
+            },
+            direct: 0.42,
+            body: four([
+                (470.0, 4.0, 1.1, 0.08),
+                (1180.0, 4.5, -0.7, -0.12),
+                (2100.0, 4.5, 0.25, 0.12),
+                (230.0, 2.5, 0.15, 0.0),
+            ]),
+            ..REED
+        },
+        .Soprano => Voicing {
+            growl: 0.35,
+            body: four([
+                (1330.0, 3.0, 0.7, 0.08),
+                (2850.0, 3.5, 0.6, -0.12),
+                (740.0, 3.0, 0.35, -0.06),
+                (4600.0, 4.0, 0.25, 0.12),
+            ]),
+            ..SAX
+        },
+        .Alto => Voicing {
+            body: four([
+                (820.0, 3.2, 0.8, 0.08),
+                (1560.0, 3.5, 0.55, -0.12),
+                (3250.0, 3.5, 0.5, 0.14),
+                (430.0, 3.0, 0.35, -0.06),
+            ]),
+            ..SAX
+        },
+        // The breath is audible under the low notes, the reed over the high.
+        .Tenor => Voicing {
+            rise: 0.015,
+            tail: 0.23,
+            speak: 0.052,
+            scoop: (-66.0, 0.038),
+            slide: 0.03,
+            growl: 0.75,
+            vibrato: Vibrato {
+                speed: 4.8,
+                cents: 18.0,
+                tremolo: 0.12,
+                shimmer: 0.18,
+                delay: 0.22,
+                grow: 0.45,
+            },
+            air: Air {
+                level: 0.055,
+                burst: 3.5,
+                fade: 0.04,
+                puff: 1.3,
+                bands: [
+                    (520.0, 0.8, 0.6),
+                    (1500.0, 0.9, 0.8),
+                    (3400.0, 0.9, 0.6),
+                    (6500.0, 0.9, 0.3),
+                ],
+                ..SAX.air
+            },
+            body: four([
+                (560.0, 3.2, 0.8, 0.07),
+                (1180.0, 3.5, 0.6, -0.12),
+                (2650.0, 3.5, 0.5, 0.14),
+                (300.0, 3.0, 0.35, -0.05),
+            ]),
+            ..SAX
+        },
+        .Baritone => Voicing {
+            level: SOLO * 1.1,
+            rise: 0.014,
+            tail: 0.22,
+            speak: 0.05,
+            accent: (0.5, 0.07),
+            hold: (0.8, 0.22),
+            scoop: (-44.0, 0.034),
+            growl: 0.6,
+            vibrato: Vibrato {
+                speed: 4.6,
+                cents: 10.0,
+                tremolo: 0.08,
+                shimmer: 0.12,
+                delay: 0.28,
+                grow: 0.45,
+            },
+            air: Air {
+                level: 0.036,
+                pulse: 0.9,
+                bands: [
+                    (380.0, 0.8, 0.6),
+                    (1100.0, 0.9, 0.8),
+                    (2600.0, 0.9, 0.6),
+                    (5500.0, 0.9, 0.3),
+                ],
+                ..SAX.air
+            },
+            body: four([
+                (355.0, 3.2, 0.8, 0.05),
+                (860.0, 3.5, 0.7, -0.1),
+                (1950.0, 3.5, 0.5, 0.14),
+                (190.0, 3.0, 0.3, 0.0),
+            ]),
+            ..SAX
+        },
+        // Apricot wood and a very wide reed: a cylinder, but played so softly
+        // that it sings with a closed mouth. Every note is bent into place.
+        .Duduk => Voicing {
+            rise: 0.034,
+            tail: 0.3,
+            speak: 0.09,
+            bright: (0.0, 0.8),
+            accent: (0.1, 0.06),
+            hold: (0.96, 0.4),
+            scoop: (-85.0, 0.06),
+            slide: 0.095,
+            sway: (5.0, 0.1),
+            swell: 0.42,
+            vibrato: Vibrato {
+                speed: 4.7,
+                cents: 27.0,
+                tremolo: 0.16,
+                shimmer: 0.24,
+                delay: 0.26,
+                grow: 0.7,
+            },
+            air: Air {
+                level: 0.045,
+                burst: 2.5,
+                fade: 0.06,
+                puff: 1.2,
+                pulse: 0.5,
+                bands: [
+                    (480.0, 1.0, 0.9),
+                    (1150.0, 1.1, 0.8),
+                    (2600.0, 0.9, 0.4),
+                    (5000.0, 0.9, 0.15),
+                ],
+            },
+            direct: 0.45,
+            body: four([
+                (480.0, 3.5, 0.9, 0.06),
+                (1120.0, 4.5, 0.6, -0.1),
+                (2500.0, 4.0, 0.15, 0.1),
+                (260.0, 3.0, 0.3, -0.04),
+            ]),
+            ..REED
+        },
+        // The bag never stops: no dynamics and no tongue. A grace note cuts
+        // each one, and a second reed beats slowly against the first.
+        .Bagpipe => Voicing {
+            level: SOLO * 0.92,
+            rise: 0.004,
+            tail: 0.09,
+            speak: 0.008,
+            bright: (0.55, 1.05),
+            accent: (0.0, 0.05),
+            hold: (1.0, 0.3),
+            scoop: (0.0, 0.02),
+            grace: 5.0,
+            slide: 0.006,
+            sway: (1.6, 0.025),
+            swell: 0.0,
+            vibrato: Vibrato {
+                speed: 5.6,
+                cents: 3.0,
+                tremolo: 0.03,
+                shimmer: 0.08,
+                delay: 0.3,
+                grow: 0.4,
+            },
+            parts: [(1.0, 0.0, 1.0, 0.0, 0.0), (1.0, 4.5, 0.6, 0.0, 0.0), EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART],
+            air: Air {
+                level: 0.016,
+                burst: 0.0,
+                puff: 0.0,
+                pulse: 0.8,
+                ..REED.air
+            },
+            direct: 0.4,
+            body: four([
+                (930.0, 4.0, 0.8, 0.1),
+                (1750.0, 4.5, 1.0, -0.14),
+                (3300.0, 4.5, -0.8, 0.16),
+                (5400.0, 4.0, 0.3, -0.12),
+            ]),
+            ..REED
+        },
+        // Draw reeds bent from below, and two hands that open and close in
+        // front of them: the vibrato is of colour more than of pitch.
+        .Harmonica => Voicing {
+            rise: 0.012,
+            tail: 0.15,
+            speak: 0.03,
+            bright: (0.2, 1.1),
+            accent: (0.35, 0.05),
+            hold: (0.9, 0.25),
+            scoop: (-92.0, 0.042),
+            slide: 0.05,
+            sway: (3.0, 0.09),
+            swell: 0.26,
+            growl: 0.3,
+            vibrato: Vibrato {
+                speed: 5.4,
+                cents: 11.0,
+                tremolo: 0.26,
+                shimmer: 0.42,
+                delay: 0.12,
+                grow: 0.35,
+            },
+            air: Air {
+                level: 0.045,
+                burst: 3.0,
+                fade: 0.035,
+                puff: 1.0,
+                pulse: 0.8,
+                ..REED.air
+            },
+            direct: 0.4,
+            body: four([
+                (1250.0, 2.6, 0.8, 0.08),
+                (2350.0, 3.2, 0.9, -0.12),
+                (3900.0, 3.5, 0.4, 0.14),
+                (620.0, 3.0, 0.35, -0.06),
+            ]),
+            ..REED
+        },
+        // One plate of reeds in a plastic box, blown through a short pipe.
+        .Melodica => Voicing {
+            level: ENSEMBLE * 1.2,
+            rise: 0.014,
+            tail: 0.12,
+            speak: 0.036,
+            bright: (0.15, 0.85),
+            accent: (0.15, 0.04),
+            hold: (0.94, 0.3),
+            scoop: (-26.0, 0.02),
+            slide: 0.004,
+            swell: 0.12,
+            vibrato: Vibrato {
+                speed: 4.9,
+                cents: 3.0,
+                tremolo: 0.17,
+                shimmer: 0.14,
+                delay: 0.25,
+                grow: 0.45,
+            },
+            air: Air {
+                level: 0.02,
+                burst: 5.0,
+                fade: 0.012,
+                ..REED.air
+            },
+            direct: 0.55,
+            body: four([
+                (780.0, 5.0, 0.7, 0.05),
+                (1650.0, 6.0, 0.6, -0.1),
+                (2900.0, 6.0, -0.5, 0.12),
+                (430.0, 5.0, 0.4, -0.05),
+            ]),
+            ..REED
+        },
+        // Three reeds for a key: one in tune, one sharp for the musette, one
+        // an octave below. Their beating is wider for the higher notes.
+        .Accordion => Voicing {
+            level: ENSEMBLE,
+            rise: 0.013,
+            tail: 0.14,
+            speak: 0.028,
+            bright: (0.2, 0.95),
+            accent: (0.16, 0.05),
+            hold: (0.94, 0.3),
+            scoop: (-7.0, 0.02),
+            slide: 0.004,
+            swell: 0.2,
+            sway: (1.2, 0.045),
+            cast: Cast.Section,
+            parts: [
+                (1.0, 0.0, 1.0, -0.3, 0.0),
+                (1.0, 12.5, 0.8, 0.45, 0.0),
+                (0.5, 1.5, 0.4, 0.0, 0.004), EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART],
+            vibrato: Vibrato {
+                speed: 4.4,
+                cents: 0.8,
+                tremolo: 0.07,
+                shimmer: 0.06,
+                delay: 0.3,
+                grow: 0.5,
+            },
+            air: Air {
+                level: 0.014,
+                burst: 9.0,
+                fade: 0.009,
+                puff: 1.5,
+                ..REED.air
+            },
+            direct: 0.55,
+            body: four([
+                (640.0, 3.5, 0.45, 0.0),
+                (1350.0, 3.5, 0.5, 0.0),
+                (2700.0, 4.0, -0.5, 0.0),
+                (4300.0, 4.0, 0.25, 0.0),
+            ]),
+            ..REED
+        },
+        // Two reeds exactly an octave apart, on zinc plates in a square box:
+        // dry, sharp at the attack, then carried by the bellows.
+        _ => Voicing {
+            level: ENSEMBLE * 1.1,
+            rise: 0.005,
+            tail: 0.12,
+            speak: 0.014,
+            bright: (0.08, 1.0),
+            accent: (0.65, 0.06),
+            hold: (0.7, 0.16),
+            scoop: (-5.0, 0.02),
+            slide: 0.004,
+            swell: 0.42,
+            sway: (1.0, 0.05),
+            cast: Cast.Section,
+            parts: [(1.0, 0.0, 1.0, -0.22, 0.0), (2.0, 0.0, 0.42, 0.3, 0.0), EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART, EMPTY_PART],
+            vibrato: Vibrato {
+                speed: 5.0,
+                cents: 0.8,
+                tremolo: 0.06,
+                shimmer: 0.1,
+                delay: 0.3,
+                grow: 0.5,
+            },
+            air: Air {
+                level: 0.012,
+                burst: 14.0,
+                fade: 0.007,
+                puff: 1.5,
+                ..REED.air
+            },
+            direct: 0.45,
+            body: four([
+                (510.0, 4.0, 0.75, 0.0),
+                (980.0, 4.5, 0.7, 0.0),
+                (2150.0, 4.5, -0.5, 0.0),
+                (3400.0, 4.0, 0.2, 0.0),
+            ]),
+            ..REED
+        },
+    }
+}
+
+priv fn reeds_source(sound: Sound, k: f32, f: f32, hz: f32) -> [f32; 2] needs { Math } {
+    match sound {
+        .Clarinet => {
+            let upper = 1.0 - knee(hz, 390.0, 7.0)
+            let hollow = if even(k) {
+                let near = mix(0.03, 0.3, upper)
+                near + (0.62 - near) * (1.0 - Math.exp((-f / 2600.0)))
+            } else {
+                1.0
+            }
+            [
+                hollow * Math.pow(k, -0.8) * knee(f, 850.0, 2.8),
+                hollow * Math.pow(k, -0.35) * knee(f, 1650.0, 2.7),
+            ]
+        },
+        .Oboe => {
+            let low = 0.34 + 0.66 * (1.0 - knee(f, 760.0, 3.0))
+            [
+                low * knee(f, 1200.0, 3.4),
+                low * knee(f, 2700.0, 3.6) * hump(f, 1100.0, 0.4, 0.5),
+            ]
+        },
+        .Englishhorn => {
+            let low = 0.45 + 0.55 * (1.0 - knee(f, 560.0, 3.0))
+            [
+                low * knee(f, 820.0, 3.2),
+                low * knee(f, 1700.0, 3.3) * hump(f, 900.0, 0.45, 0.45),
+            ]
+        },
+        .Bassoon => {
+            let low = 0.2 + 0.8 * (1.0 - knee(f, 330.0, 2.6))
+            [
+                low * knee(f, 480.0, 2.8),
+                low * knee(f, 1150.0, 2.7) * hump(f, 480.0, 0.35, 0.8),
+            ]
+        },
+        .Soprano => {
+            let low = 0.7 + 0.3 * (1.0 - knee(f, 700.0, 2.0))
+            let soft = mix(1.7, 2.6, knee(hz, 500.0, 2.0))
+            [low * knee(f, 1300.0, soft + 0.6), low * knee(f, 3100.0, 3.0)]
+        },
+        .Alto => {
+            let low = 0.6 + 0.4 * (1.0 - knee(f, 480.0, 2.0))
+            [
+                low * knee(f, 850.0, 2.7),
+                low * knee(f, 2300.0, 2.6) * hump(f, 1700.0, 0.5, 0.4),
+            ]
+        },
+        .Tenor => {
+            let low = 0.55 + 0.45 * (1.0 - knee(f, 330.0, 2.0))
+            [
+                low * knee(f, 600.0, 2.4),
+                low * knee(f, 1700.0, 2.4) * hump(f, 1250.0, 0.5, 0.35),
+            ]
+        },
+        .Baritone => {
+            let low = 0.4 + 0.6 * (1.0 - knee(f, 210.0, 2.0))
+            [
+                low * knee(f, 430.0, 2.2),
+                low * knee(f, 1350.0, 2.2) * hump(f, 850.0, 0.6, 0.45),
+            ]
+        },
+        .Duduk => {
+            let hollow = if even(k) { 0.4 } else { 1.0 }
+            [
+                hollow * Math.pow(k, -0.7) * knee(f, 620.0, 3.0),
+                hollow * Math.pow(k, -0.25) * knee(f, 1150.0, 3.0),
+            ]
+        },
+        .Bagpipe => {
+            let low = 0.24 + 0.76 * (1.0 - knee(f, 950.0, 3.0))
+            [
+                low * knee(f, 2600.0, 2.8),
+                low * knee(f, 4600.0, 3.0) * (if even(k) { 1.15 } else { 1.0 }),
+            ]
+        },
+        .Harmonica => {
+            let hollow = if even(k) { 0.72 } else { 1.0 }
+            let low = 0.5 + 0.5 * (1.0 - knee(f, 800.0, 2.0))
+            [
+                hollow * low * knee(f, 1700.0, 2.4),
+                hollow * low * knee(f, 3700.0, 2.6),
+            ]
+        },
+        .Melodica => {
+            let hollow = if even(k) { 0.5 } else { 1.0 }
+            [
+                hollow * Math.pow(k, -0.4) * knee(f, 1500.0, 2.4),
+                hollow * Math.pow(k, -0.1) * knee(f, 2900.0, 2.6),
+            ]
+        },
+        .Accordion => {
+            let low = 0.6 + 0.4 * (1.0 - knee(f, 600.0, 2.0))
+            [
+                low * Math.pow(k, -0.35) * knee(f, 1900.0, 2.4),
+                low * Math.pow(k, -0.1) * knee(f, 3700.0, 2.7),
+            ]
+        },
+        .Bandoneon => {
+            let low = 0.45 + 0.55 * (1.0 - knee(f, 420.0, 2.0))
+            [
+                low * Math.pow(k, -0.4) * knee(f, 1100.0, 2.4),
+                low * Math.pow(k, -0.15) * knee(f, 2500.0, 2.5),
+            ]
+        },
+        _ => [1.0 / (k * k), 1.0 / k],
+    }
+}

@@ -1,0 +1,177 @@
+namespace orbita
+
+priv fn frames_per_beat(song: Score) -> f64 { 60.0 * RATE / song.bpm }
+priv fn frame_count(song: Score) -> u32 { (beats(song) * frames_per_beat(song)).round().to_u32() }
+priv fn meter_name(m: Meter) -> str { "${m.numerator}/${m.denominator}" }
+priv fn pitch_name(pitch: i64) -> str { "${spelling(pc(pitch))}${pitch / 12 - 1}" }
+priv fn has_solo(s: Score) -> bool {
+    for t in s.tracks { if t.solo { return true } }
+    false
+}
+priv fn next_id(s: Score, prefix: str) -> str {
+    let n = 1u64
+    while track_index(s, "$prefix$n").is_some() { n += 1 }
+    "$prefix$n"
+}
+
+priv fn is_uuid(bytes: [u8]) -> bool {
+    if bytes.len() != 36 { return false }
+    for i in 0..36u64 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if bytes[i] != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn identify(mut s: Score) needs { Mac } {
+    for t in mut s.tracks {
+        let pool = Mac.pool()
+        for note in mut t.notes {
+            if note.id.is_empty() { note.id = uuid() }
+        }
+        Mac.pop(pool)
+    }
+}
+
+priv fn style_name(style: str) -> str {
+    match style {
+        "original" => "Original"
+        "natural" => "Tuned"
+        "bright" => "Higher voice"
+        "deep" => "Lower voice"
+        "choir" => "Choir"
+        _ => ""
+    }
+}
+
+priv fn valid_expression(note: Note) -> bool {
+    if note.expression is .Some(curve) {
+        if curve.len() < 2 || curve.len() > 64 { return false }
+        for p in curve {
+            if p.cents < -200 || p.cents > 200 || p.pressure < 0 || p.pressure > 140 { return false }
+        }
+    }
+    true
+}
+
+priv fn between(n: f64, low: f64, high: f64) -> bool { low <= n && n <= high }
+priv fn normalized(values: [f64]) -> bool {
+    for n in values { if !between(n, 0.0, 1.0) { return false } }
+    true
+}
+
+priv fn valid_track(t: Track, span: f64, catalog: [Instrument]) -> bool {
+    if !valid_id(t.id) || t.name.is_empty() || std.text.grapheme_count(t.name) > 128 ||
+        (try instrument(catalog, t.sound)).is_err() || t.color < 0 || t.color > 255 ||
+        !normalized([t.level, t.pan, t.tone, t.reverb, t.delay, t.attack, t.release, t.touch, t.motion,
+                     t.rotary, t.phaser, t.drive]) || !between(t.low, -12.0, 12.0) ||
+        !between(t.high, -12.0, 12.0) || !between(t.width, 0.0, 2.0) || t.notes.len() > PART_LIMIT {
+        return false
+    }
+    let ids: Set<str> = Set.new()
+    for note in t.notes {
+        if !is_uuid(note.id) || !valid_note(note.at, note.length, note.pitch, note.velocity, span) ||
+            !valid_expression(note) || ids.contains(note.id) { return false }
+        let _ = ids.insert(note.id.clone())
+    }
+    true
+}
+
+priv fn valid_take(t: Track) -> bool {
+    if t.take is .Some(clip) {
+        if !t.notes.is_empty() || !is_uuid(clip.id) || style_name(clip.style).is_empty() ||
+            !between(clip.trim ?? 0.0, -36.0, 24.0) || !between(clip.bpm, 30.0, 260.0) ||
+            !between(clip.start, 0.0, 4096.0) || clip.peaks.len() > 2048 { return false }
+        for v in clip.peaks { if !(0.0 <= v && v <= 8.0) { return false } }
+    }
+    true
+}
+
+priv fn validate(s: Score, catalog: [Instrument]) fails { Problem } {
+    if s.title.is_empty() || std.text.grapheme_count(s.title) > 160 || !between(s.bpm, 30.0, 260.0) ||
+        (try meter(meter_name(s.meter))).is_err() || s.chords.is_empty() || s.chords.len() > BAR_LIMIT ||
+        s.tracks.len() > TRACK_LIMIT || (s.swing_grid != 8 && s.swing_grid != 16) ||
+        !normalized([s.swing, s.humanize, s.duck, s.master]) {
+        fail .Notice("Check tempo, time signature and loop length.")
+    }
+    for name in s.chords {
+        if (try parse_chord(name)) is .Err(e) { fail .Notice(reason(e)) }
+    }
+    let ids: Set<str> = Set.new()
+    let count = 0u64
+    let span = beats(s)
+    for t in s.tracks {
+        count += t.notes.len()
+        if count > NOTE_LIMIT || ids.contains(t.id) || !valid_track(t, span, catalog) {
+            fail .Notice("Invalid instrument, notes or mix on ${limit_text(t.name, 60)}.")
+        }
+        let _ = ids.insert(t.id.clone())
+        if !valid_take(t) { fail .Notice("The audio recording is damaged.") }
+    }
+}
+
+priv fn same_timing(a: Score, b: Score) -> bool {
+    a.bpm == b.bpm && a.meter == b.meter && a.chords.len() == b.chords.len() &&
+    a.swing == b.swing && a.swing_grid == b.swing_grid && a.humanize == b.humanize
+}
+
+priv fn resize_song(mut s: Score, count: u64, repeat_music: bool) fails { Problem } {
+    if count < 1 || count > BAR_LIMIT || s.chords.is_empty() || count == s.chords.len() { return }
+    let before = beats(s)
+    let labels = [s.chords[i % s.chords.len()].clone() for i in 0..count]
+    s.chords = move labels
+    let limit = beats(s)
+    let count_notes = 0u64
+    for t in mut s.tracks {
+        t.notes.retain { n => n.at < limit }
+        count_notes += t.notes.len()
+        if !repeat_music || before >= limit || t.notes.is_empty() { continue }
+        let original = t.notes.len()
+        let offset = before
+        while offset < limit {
+            for i in 0..original {
+                if t.notes[i].at + offset >= limit { continue }
+                if t.notes.len() >= PART_LIMIT || count_notes >= NOTE_LIMIT { fail .Notice(reason(.TooLong)) }
+                let n = t.notes[i].clone()
+                n.at += offset
+                n.id = ""
+                t.notes.push(move n)
+                count_notes += 1
+            }
+            offset += before
+        }
+    }
+}
+
+priv fn shift_song(mut s: Score, n: i64, catalog: [Instrument]) {
+    for t in mut s.tracks {
+        if t.take.is_some() { continue }
+        if (try instrument(catalog, t.sound)) is .Ok(p) && p.range.is_some() {
+            for note in mut t.notes { note.pitch = std.num.clamp(note.pitch + n, 0, 127) }
+        }
+    }
+    for name in mut s.chords {
+        if (try parse_chord(name)) is .Ok(chord) { name = chord_name(chord, n) }
+    }
+}
+
+priv fn set_harmony(mut s: Score, bar: u64, text: str, follow: bool, catalog: [Instrument]) fails { Problem } {
+    if bar >= s.chords.len() { fail .Notice("Choose an existing bar.") }
+    let .Ok(old) = try parse_chord(s.chords[bar]) else { fail .Notice(reason(.Chord(s.chords[bar].clone()))) }
+    let .Ok(next) = try parse_chord(text) else { fail .Notice(reason(.Chord(text.clone()))) }
+    let name = chord_name(next, 0)
+    if s.chords[bar] == name { return }
+    s.chords[bar] = move name
+    if !follow { return }
+    let span = bar_span(s.meter)
+    let start = span * bar.to_f64()
+    for t in mut s.tracks {
+        if t.take.is_some() { continue }
+        if (try instrument(catalog, t.sound)) is .Ok(p) && p.range.is_some() {
+            for note in mut t.notes {
+                if note.at >= start && note.at < start + span { note.pitch = adapt(note.pitch, old, next) }
+            }
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace orbita
+
+// Only the explicitly selected, separately signed lab may run this scenario.
+// The process has no document types, microphone, recovery file or MIDI input.
+// Do not pass keys on a command line or log response bodies.
+priv fn lab_credential() -> str needs { Mac } fails { Problem } {
+    if development_key() is .Some(k) { return k.clone() }
+    let file = contents(file_url(".env.local"))
+    if !file.nil() && file.word(c"length") < 65536 && key_in_file(file.bytes()) is .Some(k) { return k.clone() }
+    fail .Notice("Provide an AI Gateway key in the environment or .env.local for this test.")
+}
+
+priv fn finish_request(mut st: Studio, key: str) needs { StudioServices, std.Unsafe } fails { Problem } {
+    let end = Mac.now()+160.0
+    while Mac.now() < end {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let event = dequeue(st.inbox)
+        if !event.nil() { session_event(mut st,event)? }
+        schedule_score(mut st)?
+        let now = Mac.now()
+        monitor(mut st,now)?
+        check_speech(st.ai,now)?
+        if voice_ready(st.ai) {
+            let status = dispatch_voice(mut st.ai,st.book,st.library.rules,key)?
+            if !status.is_empty() { fail .Notice(status.clone()) }
+        }
+        if !composing(st.ai) && st.ai.voices.is_empty() && !st.equipment.loading && !st.equipment.transport.pending { return }
+        if event.nil() { cls(c"NSThread").set_float(c"sleepForTimeInterval:",0.004) }
+    }
+    fail .Notice("No complete reply arrived before the timeout.")
+}
+
+priv fn composer_check(mut st: Studio, key: str, move speech: Vec<f32>) needs { StudioServices, std.Unsafe } fails { Problem } {
+    if !st.testing || !st.jobs.recovery.url.nil() || speech.len() < 48000 || speech.len() > 480000 {
+        fail .Notice("Expected a fresh studio and a short generated phrase.")
+    }
+    load_book(mut st,Score {},Obj {},Obj {},false,false)?
+    load_instruments(mut st)
+    finish_request(mut st,key)?
+    if !available(st.equipment) { fail .Notice("No audio output for the new score.") }
+    let prompt = "Crea due battute in 4/4 a 122 BPM, prima Dm7 e poi G7. Aggiungi soltanto un pianoforte a coda, con un accordo sul primo e sul terzo movimento di ciascuna battuta."
+    compose(mut st.ai,st.book,st.library.rules,prompt,key,[])?
+    finish_request(mut st,key)?
+    let first = st.book.song.clone()
+    if first.tracks.len() != 1 || first.bpm != 122.0 || first.chords != ["Dm7","G7"] || first.meter != (Meter {}) {
+        fail .Notice("Unexpected tempo, meter, harmony or track count.")
+    }
+    let notes = first.tracks[0].notes
+    let second = false
+    for n in notes { if n.at >= 4.0 { second = true } }
+    if !second || notes.len() < 8 || first.tracks[0].sound != "piano" { fail .Notice("Expected two playable bars of piano.") }
+    report("Text composition passed $COMPOSER 122 BPM Dm7 G7 ${notes.len()} notes.")
+    let change = "Change this piano to an organ with a rotary speaker and a subtle phaser. Keep all notes exactly as written."
+    compose(mut st.ai,st.book,st.library.rules,change,key,[])?
+    finish_request(mut st,key)?
+    let changed = st.book.song.clone()
+    if changed.tracks.len() != 1 { fail .Notice("The instrument edit changed the track count.") }
+    let t = changed.tracks[0]
+    if t.id != first.tracks[0].id || (t.sound != "organ" && t.sound != "gospel") ||
+        t.rotary <= 0.0 || t.phaser <= 0.0 || t.notes != notes { fail .Notice("Expected an organ and unchanged note IDs.") }
+    let device = st.equipment.player.device
+    let limit = Mac.now()+1.0
+    while audio.position(device) == 0 && Mac.now() < limit { cls(c"NSThread").set_float(c"sleepForTimeInterval:",0.004) }
+    if !audio.playing(device) || audio.position(device) == 0 { fail .Notice("The score did not play.") }
+    report("Contextual instrument edit passed ${t.sound} rotary ${t.rotary} phaser ${t.phaser} audio frame ${audio.position(device)}.")
+    let pcm = Vec.filled(12000,0.0f32)
+    pcm.append_move(move speech)
+    pcm.append_move(Vec.filled(48000,0.0f32))
+    st.mic = RecordingState { mode: "command", detector: new_detector(st.library.root.child("Models"))?, credential: key.clone() }
+    let offset = 0u64
+    while offset < pcm.len() && listening(st) {
+        let stop = std.num.min(offset+960,pcm.len())
+        receive_input(mut st,pcm[offset..stop],std.f64.NAN)?
+        offset = stop
+    }
+    if listening(st) || st.ai.voices.len() != 1 { fail .Notice("The speech detector missed the utterance.") }
+    finish_request(mut st,key)?
+    let expected = changed.clone()
+    expected.bpm = 132.0
+    if st.book.song != expected { fail .Notice("Expected only the tempo to change to 132 BPM.") }
+    player_action(mut st,"undo")?
+    if st.book.song != changed { fail .Notice("Undo did not restore the instrument edit.") }
+    player_action(mut st,"redo")?
+    let catalog = st.library.catalog.items
+    let bytes = encode_project(st.book.song,st.book.media,.None,catalog)?
+    if st.book.song != expected || decode_project(move bytes,"",catalog)?.song != expected {
+        fail .Notice("The voice edit did not survive redo or project reopening.")
+    }
+    report("Streaming voice command, tempo 132, undo, redo and project round trip passed.")
+}
+
+priv fn gateway_lab() needs { Desktop, std.Unsafe } fails { Problem } {
+    let root = inspection_resources()?
+    let sample = bundle().get(c"bundleURL").parent().child("command.aiff")
+    regular_asset(sample)?
+    let speech = mono_input(sample)?
+    let key = lab_credential()?
+    let st = new_studio(root,web_session(),true)?
+    defer release_studio(mut st)
+    composer_check(mut st,key,move speech)?
+}

@@ -1,0 +1,112 @@
+namespace orbita
+
+priv const REGULAR: f64 = 0.0
+priv const MEDIUM: f64 = 0.23
+priv const SEMI: f64 = 0.30
+priv const BOLD: f64 = 0.40
+
+priv fn typeface(size: f64, weight: f64, mono: bool) -> Obj needs { Paint } {
+    let a = cls(c"NSFont")
+    let name = if mono { c"monospacedSystemFontOfSize:weight:" } else { c"systemFontOfSize:weight:" }
+    let s = sel(name)
+    Graphics.font(imp(a, s), a, s, size, weight)
+}
+
+priv fn text_attributes(c: Canvas, size: f64, weight: f64, rgb: u32, mono: bool) -> Obj needs { Paint } {
+    let key = "t/$size/$weight/$rgb/$mono"
+    let existing = c.cache.item(key)
+    if !existing.nil() { return existing }
+    let attrs = dict()
+    attrs.set("NSFont", typeface(size, weight, mono))
+    attrs.set("NSColor", color(rgb, 1.0))
+    c.cache.set(key, attrs)
+    attrs
+}
+
+priv fn measure_string(value: Obj, attrs: Obj) -> XY needs { Paint } {
+    let s = sel(c"sizeWithAttributes:")
+    Graphics.measure(imp(value, s), value, s, attrs)
+}
+
+priv fn text_width(c: Canvas, text: str, size: f64, weight: f64) -> f64 needs { Paint } {
+    measure_string(ns(text), text_attributes(c, size, weight, BRIGHT, false)).x
+}
+
+// Labels remain valid Unicode even when a track was named with combined
+// accents, non-Latin characters or emoji in a different sequencer.
+priv fn fit_text(value: Obj, attrs: Obj, width: f64) -> Obj needs { Paint } {
+    let count = value.word(c"length")
+    if count == 0 { return value }
+    let string = value.text()
+    let lo = 0u64
+    let hi = std.num.min(520u64, std.text.grapheme_count(string))
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let prefix = limit_text(string, mid)
+        if measure_string(ns("$prefix…"), attrs).x > width { hi = mid - 1 } else { lo = mid }
+    }
+    let keep = limit_text(string, lo)
+    ns("$keep…")
+}
+
+priv fn draw_label(c: Canvas, text: str, b: Box, size: f64, weight: f64, rgb: u32, mono: bool, align: i32)
+    needs { Paint } {
+    if text.is_empty() || b.w < 1.0 || b.h <= 0.0 { return }
+    let attrs = text_attributes(c, size, weight, rgb, mono)
+    let value = ns(text)
+    let extent = measure_string(value, attrs)
+    if extent.x > b.w + 0.7 {
+        value = fit_text(value, attrs, b.w)
+        extent = measure_string(value, attrs)
+    }
+    let x = if align < 0 { b.x } else if align > 0 { b.right() - extent.x } else { b.cx() - extent.x * 0.5 }
+    let y = ((b.cy() - extent.y * 0.5) * c.scale).round() / c.scale
+    let s = sel(c"drawAtPoint:withAttributes:")
+    Graphics.text(imp(value, s), value, s, xy(x, y), attrs)
+}
+
+priv fn label(c: Canvas, text: str, b: Box, size: f64, weight: f64, rgb: u32) needs { Paint } {
+    draw_label(c, text, b, size, weight, rgb, false, -1)
+}
+priv fn centered(c: Canvas, text: str, b: Box, size: f64, weight: f64, rgb: u32) needs { Paint } {
+    draw_label(c, text, b, size, weight, rgb, false, 0)
+}
+priv fn right_label(c: Canvas, text: str, b: Box, size: f64, weight: f64, rgb: u32) needs { Paint } {
+    draw_label(c, text, b, size, weight, rgb, false, 1)
+}
+priv fn digits(c: Canvas, text: str, b: Box, size: f64, weight: f64, rgb: u32, align: i32) needs { Paint } {
+    draw_label(c, text, b, size, weight, rgb, true, align)
+}
+
+priv fn symbol_image(c: Canvas, name: str, size: f64, weight: f64, rgb: u32) -> Obj needs { Paint } {
+    let key = "s/$name/$size/$weight/$rgb"
+    let saved = c.cache.item(key)
+    if !saved.nil() { return saved }
+    let image = cls(c"NSImage").two(c"imageWithSystemSymbolName:accessibilityDescription:", ns(name), Obj {})
+    if image.nil() { return image }
+    let a = cls(c"NSImageSymbolConfiguration")
+    let method = sel(c"configurationWithPointSize:weight:")
+    let metrics = Graphics.font(imp(a, method), a, method, size, weight)
+    let colors = a.one(c"configurationWithPaletteColors:", objects([color(rgb, 1.0)]))
+    let config = metrics.one(c"configurationByApplyingConfiguration:", colors)
+    let symbol = image.one(c"imageWithSymbolConfiguration:", config)
+    c.cache.set(key, symbol)
+    symbol
+}
+
+priv fn symbol(c: Canvas, name: str, b: Box, size: f64, weight: f64, rgb: u32) needs { Paint } {
+    if name.is_empty() { return }
+    let image = symbol_image(c, name, size, weight, rgb)
+    if image.nil() { return }
+    let extent = image.pair(c"size")
+    let scale = (b.w / extent.x).min(b.h / extent.y).min(1.0)
+    let w = extent.x * scale
+    let h = extent.y * scale
+    let x = ((b.cx() - w * 0.5) * c.scale).round() / c.scale
+    let y = ((b.cy() - h * 0.5) * c.scale).round() / c.scale
+    image.set_box(c"drawInRect:", rect(x, y, w, h))
+}
+
+priv fn icon(c: Canvas, name: str, b: Box, size: f64, rgb: u32) needs { Paint } {
+    symbol(c, name, b, size, MEDIUM, rgb)
+}

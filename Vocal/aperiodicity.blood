@@ -1,0 +1,126 @@
+namespace vocal
+
+// WORLD D4C, M. Morise (see LICENSE.txt). The 48 kHz analysis uses five
+// 3 kHz bands and one independent noise sequence per time partition.
+priv fn segment(x: [f64], time: f64, hz: f64, hann: bool, ratio: f64,
+                mut noise: Noise) -> Vec<f64> needs { World } {
+    let half = (ratio * FS / hz / 2.0).round().to_u64()
+    let count = half * 2 + 1
+    let origin = (time * FS + 0.001).round().to_i64() - half.to_i64()
+    let window = zeros(count)
+    let values = zeros(count)
+    let sum = 0.0f64
+    let weight = 0.0f64
+    for i in 0..count {
+        let angle = PI * ((2.0 * (i.to_f64() - half.to_f64()) / ratio) / FS) * hz
+        let w = if hann { 0.5 * World.cos(angle) + 0.5 }
+            else { std.f64.fma(0.08, World.cos(angle * 2.0), 0.42 + 0.5 * World.cos(angle)) }
+        window[i] = w
+        values[i] = std.f64.fma(x[index(origin + i.to_i64(), x.len())], w, normal(mut noise) * 1.0e-6)
+        sum += values[i]
+        weight += w
+    }
+    let correction = sum / weight
+    for i in 0..count { values[i] = std.f64.fma(-window[i], correction, values[i]) }
+    values
+}
+
+priv fn voicing_ratio(x: [f64], time: f64, hz: f64, mut p: Transform,
+                      mut rng: Noise) -> f64 needs { World } {
+    if hz == 0.0 { return 0.0 }
+    let samples = segment(x, time, hz.max(40.0), false, 3.0, mut rng)
+    let spectrum = bins(p.n)
+    forward(mut p, samples, mut spectrum)
+    let lo = (100.0 * p.n.to_f64() / FS).ceil().to_u64()
+    let mid = (4000.0 * p.n.to_f64() / FS).ceil().to_u64()
+    let hi = (7900.0 * p.n.to_f64() / FS).ceil().to_u64()
+    let total = 0.0f64
+    let voiced = 0.0f64
+    for i in lo + 1..hi + 1 {
+        total += power(spectrum[i])
+        if i == mid { voiced = total }
+    }
+    if total > 0.0 { voiced / total } else { 0.0 }
+}
+
+priv fn centroid(x: [f64], time: f64, hz: f64, mut p: Transform, mut rng: Noise) -> Vec<f64> needs { World } {
+    let wave = segment(x, time, hz, false, 4.0, mut rng)
+    let total = 0.0f64
+    for v in wave { total = std.f64.fma(v, v, total) }
+    let norm = total.sqrt()
+    for v in mut wave { v /= norm }
+    let base = bins(p.n)
+    let weighted = bins(p.n)
+    forward(mut p, wave, mut base)
+    for i in 0..wave.len() { wave[i] *= (i + 1).to_f64() }
+    forward(mut p, wave, mut weighted)
+    [std.f64.fma(weighted[i].re, base[i].re, base[i].im * weighted[i].im) for i in 0..BINS]
+}
+
+priv fn group_delay(x: [f64], time: f64, hz: f64, mut p: Transform, mut rng: Noise) -> Vec<f64> needs { World } {
+    let earlier = centroid(x, time - 0.25 / hz, hz, mut p, mut rng)
+    let later = centroid(x, time + 0.25 / hz, hz, mut p, mut rng)
+    let center = [earlier[i] + later[i] for i in 0..BINS]
+    dc_correction(mut center, hz, p.n)
+    let wave = segment(x, time, hz, true, 4.0, mut rng)
+    let spectrum = bins(p.n)
+    forward(mut p, wave, mut spectrum)
+    let energy = [power(v) for v in spectrum]
+    dc_correction(mut energy, hz, p.n)
+    let temp = zeros(BINS)
+    smooth(energy, hz, p.n, mut temp)
+    for i in 0..BINS { center[i] /= temp[i] }
+    smooth(center, hz / 2.0, p.n, mut temp)
+    smooth(temp, hz, p.n, mut center)
+    for i in 0..BINS { temp[i] -= center[i] }
+    temp
+}
+
+priv fn coarse_bands(delay: [f64], window: [f64], mut p: Transform, hz: f64) -> Vec<f64> needs { World } {
+    let boundary = (p.n.to_f64() * 8.0 / window.len().to_f64()).round().to_u64()
+    let half = window.len() / 2
+    let bands = zeros(7)
+    bands[0] = -60.0
+    bands[6] = -GUARD
+    let wave = zeros(window.len())
+    let spectrum = bins(p.n)
+    let powers = zeros(BINS)
+    for i in 1..6u64 {
+        let start = 256 * i - half
+        for j in 0..window.len() { wave[j] = delay[start + j] * window[j] }
+        forward(mut p, wave, mut spectrum)
+        for j in 0..BINS { powers[j] = power(spectrum[j]) }
+        std.slice.sort_f64(mut powers)
+        for j in 1..BINS { powers[j] += powers[j - 1] }
+        let ratio = powers[p.n / 2 - boundary - 1] / powers[p.n / 2]
+        bands[i] = (10.0 * World.log10(ratio) + (hz - 100.0) / 50.0).min(0.0)
+    }
+    bands
+}
+
+priv fn aperiodicity(x: [f64], source: [f64], tiles: u64, mut out: [f64]) needs { World } {
+    let p = transform(LENGTH)
+    let window = nuttall(513)
+    let axis: [f64; 7] = [0.0, 3000.0, 6000.0, 9000.0, 12000.0, 15000.0, 24000.0]
+    let frequencies = [i.to_f64() * FS / LENGTH.to_f64() for i in 0..BINS]
+    let ratios = zeros(source.len())
+    for batch in 0..tiles {
+        let rng = Noise {}
+        let first = source.len() * batch / tiles
+        let end = source.len() * (batch + 1) / tiles
+        for i in first..end {
+            ratios[i] = voicing_ratio(x, i.to_f64() * 5.0 / 1000.0, source[i], mut p, mut rng)
+        }
+        for i in first..end {
+            if source[i] == 0.0 || ratios[i] <= 0.85 {
+                for j in 0..BINS { out[i * BINS + j] = 1.0 - GUARD }
+                continue
+            }
+            let hz = source[i].max(47.0)
+            let delay = group_delay(x, i.to_f64() * 5.0 / 1000.0, hz, mut p, mut rng)
+            let bands = coarse_bands(delay, window, mut p, hz)
+            interpolate(axis, bands, frequencies, mut out[i * BINS..(i + 1) * BINS])
+            for j in i * BINS..(i + 1) * BINS { out[j] = World.pow(10.0, out[j] / 20.0) }
+        }
+    }
+}

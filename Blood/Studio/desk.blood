@@ -1,0 +1,158 @@
+namespace orbita
+
+priv fn load_instruments(mut st: Studio) needs { Engine, std.Unsafe } {
+    if available(st.equipment) || st.equipment.loading { return }
+    let item = work_item(mut st, "instruments", false)
+    st.equipment.loading = true
+    start_work(st.inbox, item)
+}
+
+priv fn move_cursor(mut st: Studio, location: f64) needs { audio.Words, std.Unsafe } {
+    let spot = seek(location, beats(st.book.song), frames_per_beat(st.book.song))
+    st.book.position = spot.beat
+    if available(st.equipment) { audio.seek(st.equipment.player.device, spot.frame.to_u32()) }
+    st.refresh += 1
+}
+
+priv fn release_keys(mut st: Studio) needs { Mac, audio.Words, std.Unsafe } {
+    if (try lift_keys(mut st.equipment.keys, mut st.book, st.equipment.player, true, st.library.catalog.items)) is .Err(e) {
+        show(mut st, explanation(e), true)
+    }
+}
+
+priv fn halt(mut st: Studio) needs { Mac, audio.Words, std.Unsafe } {
+    release_keys(mut st)
+    if available(st.equipment) { audio.play(st.equipment.player.device, false) }
+    st.equipment.transport = Transport {}
+    st.book.record_midi = false
+    st.refresh += 1
+}
+
+priv fn tap(mut st: Studio) needs { Mac } fails { Problem } {
+    let tempo = tap_tempo(Mac.now(), mut st.equipment.taps)
+    if tempo <= 0.0 { return }
+    let s = st.book.song.clone()
+    s.bpm = tempo
+    commit_change(mut st.book, move s, "tap tempo", "bpm", st.library.catalog.items)?
+}
+
+priv fn start_transport(mut st: Studio, requested: bool) needs { Engine, std.Unsafe } fails { Problem } {
+    if st.equipment.transport.playing { return }
+    let ready = available(st.equipment) && st.equipment.clip_job.nil() && st.equipment.revision == st.book.revision
+    let next = play(st.equipment.transport, PlaybackRequest { requested, ready })
+    if next.playing {
+        if (try start_playback(st.equipment.output, st.testing)) is .Err(e) {
+            st.equipment.transport = Transport {}
+            fail .Notice(explanation(e))
+        }
+        audio.play(st.equipment.player.device, true)
+    } else if next.pending && requested { load_instruments(mut st) }
+    st.equipment.transport = next
+    st.refresh += 1
+}
+
+priv fn publish(mut st: Studio, clips: Obj) needs { Engine, std.Unsafe } fails { Problem } {
+    if !available(st.equipment) { return }
+    if (try publish_parts(mut st.equipment.player, st.book.song, st.library.catalog.items, clips, st.book.parts_revision)) is .Err(e) {
+        halt(mut st)
+        fail .Notice(explanation(e))
+    }
+    start_transport(mut st, false)?
+}
+
+priv fn attach_player(mut st: Studio, item: Obj) needs { Engine, std.Unsafe } fails { Problem } {
+    st.equipment.loading = false
+    if (try job_error(item)) is .Err(e) {
+        st.equipment.transport.pending = false
+        fail .Notice(explanation(e))
+    }
+    if available(st.equipment) { return }
+    let holder = item.item("bank")
+    let player = open_player(raw_bank(holder))?
+    let .Ok(output) = try playback(player) else {
+        close_player(mut player)
+        st.equipment.transport.pending = false
+        fail .Notice("Could not create an audio output.")
+    }
+    st.equipment.bank.replace(holder)
+    st.equipment.output.replace(output)
+    audio.looping(player.device, st.equipment.repeat)
+    audio.metronome(player.device, st.equipment.click)
+    st.equipment.player = move player
+    let position = st.book.position
+    move_cursor(mut st, position)
+    st.equipment.revision = 0
+    schedule_score(mut st)?
+    start_playback(output, st.testing)?
+}
+
+priv fn schedule_score(mut st: Studio) needs { Engine, std.Unsafe } fails { Problem } {
+    if st.equipment.revision == st.book.revision { return }
+    st.equipment.revision = st.book.revision
+    let signatures = clip_map(st.book.song, st.book.media)
+    if signatures == st.equipment.signatures {
+        supersede(mut st.equipment.clip_job)
+        st.equipment.preparing = Map.new()
+        let clips = st.equipment.clips
+        publish(mut st, clips)?
+        return
+    }
+    if !st.equipment.clip_job.nil() && st.equipment.preparing == signatures { return }
+    supersede(mut st.equipment.clip_job)
+    let cached = cached_clips(signatures, st.equipment.signatures, st.equipment.clips)
+    if cached.count() == signatures.len() {
+        st.equipment.clips.replace(cached)
+        st.equipment.signatures = move signatures
+        st.equipment.preparing = Map.new()
+        publish(mut st, cached)?
+        return
+    }
+    let item = work_item(mut st, "clips", true)
+    item.set("cache", cached)
+    st.equipment.preparing = move signatures
+    st.equipment.clip_job.replace(item.item("status"))
+    start_work(st.inbox, item)
+}
+
+priv fn complete_clips(mut st: Studio, event: Obj) needs { Engine, std.Unsafe } fails { Problem } {
+    if event.item("status") != st.equipment.clip_job || event.item("generation").as_int() != st.jobs.generation { return }
+    st.equipment.clip_job.clear()
+    let ready = std.mem.replace(mut st.equipment.preparing, Map.new())
+    if (try job_error(event)) is .Err(e) {
+        st.equipment.transport.pending = false
+        let usable = cached_clips(ready, st.equipment.signatures, st.equipment.clips)
+        publish(mut st, usable)?
+        fail .Notice(explanation(e))
+    }
+    let clips = event.item("clips")
+    st.equipment.clips.replace(clips)
+    st.equipment.signatures = move ready
+    publish(mut st, clips)?
+}
+
+priv fn monitor(mut st: Studio, now: f64) needs { Engine, std.Unsafe } fails { Problem } {
+    if !available(st.equipment) { return }
+    let device = st.equipment.player.device
+    audio.collect_retired(device)
+    release_preview(mut st.equipment.keys, st.equipment.player, now)
+    if st.equipment.transport.playing {
+        if !audio.playing(device) {
+            halt(mut st)
+            st.book.position = 0.0
+        } else { st.book.position = audio.position(device).to_f64() / frames_per_beat(st.book.song) }
+    }
+    for i in 0..66u64 {
+        let v = (st.equipment.levels[i] * 0.868).max(audio.meter(device, i.to_u32()))
+        st.equipment.levels[i] = if v < 0.0001 { 0.0f32 } else { v }
+    }
+    if now - st.equipment.last_route_check > 1.0 {
+        st.equipment.last_route_check = now
+        if !st.equipment.output.flag(c"isRunning") {
+            if (try start_playback(st.equipment.output, st.testing)) is .Err(e) {
+                halt(mut st)
+                st.equipment.last_route_check = now + 5.0
+                fail .Notice(explanation(e))
+            }
+        }
+    }
+}

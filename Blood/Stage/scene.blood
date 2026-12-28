@@ -1,0 +1,159 @@
+namespace orbita
+
+priv const PALETTE: [u32; 16] = [
+    0xff7e6c, 0x4cdaff, 0xffb64b, 0x61e5ae, 0xad92ff, 0xffe979, 0x7fa2ff, 0xf780ce,
+    0xd5fb6b, 0x45e5dd, 0xff8fad, 0xc594fa, 0x81ceff, 0xffa870, 0x9fe59b, 0xa6bdf0
+]
+priv const SKIES: [str; 4] = ["Nebula", "Polar night", "Solar flare", "Halo"]
+
+priv fn tint(index: i64) -> u32 { PALETTE[std.num.max(0i64, index).to_u64() % 16] }
+
+@derive(Copy, Eq, std.Json)
+priv struct Lens {
+    zoom: f32 = 1.0, roll: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0
+    motion: f32 = 1.0, glow: f32 = 1.0, mode: u64 = 0, rings: bool = true
+}
+
+@derive(Eq)
+priv struct StageHit { id: str, pitch: i32, bar: u32 }
+
+priv struct OrbitPart {
+    path: Orbit = Orbit { angle: 0.0, scale: 0.0, gate: 0.0, family: 0 }
+    events: Vec<Body> = []
+}
+
+priv struct Scene {
+    previous: Score = Score {}
+    prepared: Vec<OrbitPart> = []
+    active: Vec<u64> = []
+    revision: u64 = 0
+    parts_revision: u64 = 0
+    span: f32 = 1.0
+    beat_unit: f32 = 1.0
+    bar: f32 = 4.0
+    picks: Vec<Pick> = []
+    vertices: Vec<Instance> = []
+    hits: u64 = 0
+    light: f32 = 0.0
+    beat: f32 = 0.0
+    sx: f32 = 1.0, sy: f32 = 1.0, ox: f32 = 0.0, oy: f32 = 0.0
+}
+
+priv fn take_beats(take: Recording, media: Obj) -> f64 needs { Mac } {
+    (media.item(take.id).word(c"length") / 4).to_f64() * take.bpm / (60.0 * RATE)
+}
+
+priv fn make_orbit(song: Score, index: u64, media: Obj, catalog: [Instrument]) -> OrbitPart needs { Mac, MacMath } {
+    let t = song.tracks[index]
+    let events: Vec<Body> = []
+    let family = "Audio"
+    let expressive = false
+    if t.take is .Some(clip) {
+        let empty = Body { at: 0.0, duration: 0.0, offset: 0.0, velocity: 0.0, seed: 0.0, pitch: -1 }
+        events = Vec.filled(clip.peaks.len(), empty)
+        let duration = take_beats(clip, media).to_f32()
+        let n = stage_waveform(clip.peaks, duration, clip.start.to_f32(), beats(song).to_f32(), mut events)
+        events.truncate(n)
+    } else {
+        if (try instrument(catalog, t.sound)) is .Ok(sound) { family = sound.family.clone() }
+        let frames = frames_per_beat(song).to_f32()
+        let order = playing_order(song, t, family == "Drum kits") ?? []
+        events.reserve(order.len())
+        for event in order {
+            let note = t.notes[event.index.to_u64()]
+            if note.expression.is_some() { expressive = true }
+            events.push(Body {
+                at: event.frame.to_f32() / frames, duration: event.length.to_f32() / frames, offset: 0.0
+                velocity: event.velocity, seed: (event.seed & 4095).to_f32() / 4096.0, pitch: note.pitch.to_i32()
+            })
+        }
+    }
+    let path = orbit(family, expressive, index.to_u32(), song.tracks.len().to_u32(), mut events)
+    OrbitPart { path, events: move events }
+}
+
+priv fn sync_scene(mut scene: Scene, book: Book, catalog: [Instrument]) needs { Mac, MacMath } {
+    if scene.parts_revision == book.parts_revision && scene.revision != 0 {
+        active_parts(mut scene, book.song, book.revision)
+        return
+    }
+    update_scene(mut scene, book.song, book.media, catalog, book.revision)
+    scene.parts_revision = book.parts_revision
+}
+
+priv fn active_parts(mut scene: Scene, song: Score, revision: u64) {
+    scene.active.clear()
+    let solo = has_solo(song)
+    for i in 0..song.tracks.len() {
+        let t = song.tracks[i]
+        if !t.mute && (!solo || t.solo) && t.level > 0.0 { scene.active.push(i) }
+    }
+    scene.revision = revision
+    scene.hits = 0
+}
+
+priv fn update_scene(mut scene: Scene, song: Score, media: Obj, catalog: [Instrument], revision: u64) needs { Mac, MacMath } {
+    if scene.vertices.is_empty() {
+        let empty = Pick { angle: 0.0, spin: 0.0, distance: 0.0, near: 0.0, half_length: 0.0, size: 0.0, channel: 0, pitch: -1, bar: 0 }
+        scene.vertices = Vec.filled(STAGE_LIMIT, blank_vertex())
+        scene.picks = Vec.filled(STAGE_LIMIT, empty)
+    }
+    let reuse = same_timing(scene.previous, song) && song.tracks.len() == scene.prepared.len()
+    if !reuse { scene.prepared = [OrbitPart {} for _ in 0..song.tracks.len()] }
+    for i in 0..song.tracks.len() {
+        let t = song.tracks[i]
+        let same = false
+        if reuse {
+            let old = scene.previous.tracks[i]
+            same = old.id == t.id && old.sound == t.sound && old.notes == t.notes && old.take == t.take
+        }
+        if !same { scene.prepared[i] = make_orbit(song, i, media, catalog) }
+    }
+    scene.span = beats(song).to_f32()
+    scene.beat_unit = 4.0 / song.meter.denominator.to_f32()
+    scene.bar = bar_span(song.meter).to_f32()
+    scene.parts_revision = 0
+    scene.previous = song.clone()
+    active_parts(mut scene, song, revision)
+}
+
+priv fn find_hit(scene: Scene, x: f64, y: f64) -> Option<StageHit> needs { MacMath } {
+    let index = stage_pick(scene.picks[..scene.hits], x.to_f32(), y.to_f32(), scene.sx, scene.sy, scene.ox, scene.oy)
+    if index < 0 { return .None }
+    let pick = scene.picks[index.to_u64()]
+    let i = scene.active[pick.channel.to_u64()]
+    .Some(StageHit { id: scene.previous.tracks[i].id.clone(), pitch: pick.pitch, bar: pick.bar })
+}
+
+priv fn populate(mut scene: Scene, beat: f32, time: f32, lens: Lens, focus: str, interactive: bool, sx: f32, sy: f32)
+    -> u64 needs { MacMath } {
+    let full = beat - (beat / scene.span).trunc() * scene.span
+    scene.beat = full / scene.beat_unit
+    scene.sx = sx
+    scene.sy = sy
+    scene.ox = lens.x
+    scene.oy = lens.y
+    scene.light = 0.0
+    scene.hits = 0
+    let count = 0u64
+    for i in 0..scene.active.len() {
+        let index = scene.active[i]
+        let part = scene.prepared[index]
+        if part.events.is_empty() { continue }
+        let t = scene.previous.tracks[index]
+        let c = tint(t.color)
+        let camera = Camera {
+            beat: full, time: time * lens.motion, length: scene.span, bar: scene.bar, roll: lens.roll,
+            focus: if focus.is_empty() { 1.0f32 } else if focus == t.id { 1.24f32 } else { 0.73f32 }
+            r: (c >> 16).to_f32() / 255.0, g: ((c >> 8) & 255).to_f32() / 255.0, b: (c & 255).to_f32() / 255.0
+            halo: lens.mode == 3, channel: i.to_u32(), count: scene.active.len().to_u32()
+        }
+        let limit = if interactive { STAGE_LIMIT } else { 0u64 }
+        let batch = stage_project(part.path, camera, part.events, mut scene.vertices.slice_mut(count, STAGE_LIMIT),
+                                  mut scene.picks.slice_mut(scene.hits, limit))
+        count += batch.instances.to_u64()
+        scene.hits += batch.hits.to_u64()
+        scene.light = scene.light.max(batch.light)
+    }
+    count
+}

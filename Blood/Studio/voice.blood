@@ -1,0 +1,128 @@
+namespace orbita
+
+priv struct Prepared {
+    left: Vec<f32>
+    right: Vec<f32> = []
+    start: u64 = 0
+}
+
+priv fn contour_for(pcm: [f32], model: Tracker) -> Vec<f64>
+    needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let guide = track_pitch(model, resample_voice(pcm)?)?
+    let f0 = dry_pitch(pcm)?
+    refine(guide, mut f0)
+    f0
+}
+
+priv fn voice_segment(pcm: [f32], model: Tracker, take: Recording, seconds: f64, bar: f64, chords: [Chord])
+    -> vocal.Lines needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let f0 = contour_for(pcm, model)?
+    let plan = Tuning { seconds, start: take.start, bpm: take.bpm, bar, harmony: 4 }
+    let first = Vec.filled(f0.len(), 0.0f64)
+    let formant = adjusted(f0, plan, chords, take.style, mut first)
+    if take.style == "natural" { return vocal.Lines { lead: vocal.tune(pcm, f0, first) } }
+    let second: Vec<f64> = []
+    let shift = 1.0f32
+    if take.style == "choir" {
+        plan.harmony = -5
+        second = Vec.filled(f0.len(), 0.0f64)
+        shift = adjusted(f0, plan, chords, take.style, mut second)
+    }
+    vocal.harmonize(pcm, f0, first, formant, second, shift)
+}
+
+// Separate short modulated delays in the two channels. Interpolate the
+// moving read position so the doubled voice can drift without clicking.
+priv fn doubled(source: [f32], right: bool) -> Vec<f32> needs { MacMath } {
+    let delay = if right { 1271.0f64 } else { 772.0f64 }
+    let frequency = if right { 0.32f64 } else { 0.43f64 }
+    let phase = if right { 1.13f64 } else { 0.0f64 }
+    let out = std.slice.to_vec(source)
+    for i in 0..source.len() {
+        let at = i.to_f64() - delay - 77.0 * MacMath.sin(phase + i.to_f64() * (6.283185307179586 * frequency / RATE))
+        if at < 0.0 { continue }
+        let k = at.to_u64()
+        let other = source[k] + (at - k.to_f64()).to_f32() * (source[k + 1] - source[k])
+        out[i] += other * 0.14
+    }
+    out
+}
+
+priv fn render_voice(pcm: [f32], model: Tracker, take: Recording, song: Score)
+    -> Prepared needs { Mac, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    if take.style == "original" || pcm.len() <= 4096 { return Prepared { left: std.slice.to_vec(pcm) } }
+    let chords: Vec<Chord> = []
+    for label in song.chords {
+        let .Ok(chord) = try parse_chord(label) else { fail .Notice("Could not tune the voice to these chords.") }
+        chords.push(move chord)
+    }
+    let choir = take.style == "choir"
+    let output = Vec.filled(pcm.len(), 0.0f32)
+    let companion = if choir { Vec.filled(pcm.len(), 0.0f32) } else { [] }
+    let start = 0u64
+    while start < pcm.len() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let end = std.num.min(start + 576000, pcm.len())
+        let part = pcm[start..end]
+        let lines = voice_segment(part, model, take, start.to_f64() / RATE, bar_span(song.meter), chords)?
+        if lines.lead.len() != part.len() || (choir && lines.harmony.len() != part.len()) {
+            fail .Notice("Could not process this recording.")
+        }
+        for i in 0..part.len() {
+            let blend = if start > 0 { (i.to_f32() / 4800.0).min(1.0) } else { 1.0f32 }
+            let left = lines.lead[i]
+            let j = start + i
+            if choir {
+                let above = if i >= 643 { lines.lead[i - 643] } else { 0.0f32 }
+                let below = if i >= 1361 { lines.harmony[i - 1361] } else { 0.0f32 }
+                let lead = part[i] * 0.79
+                left = lead + above * 0.47 + below * 0.10
+                let right = lead + above * 0.11 + below * 0.435
+                companion[j] += (right - companion[j]) * blend
+            }
+            output[j] += (left - output[j]) * blend
+        }
+        if end == pcm.len() { break }
+        start = end - 4800
+    }
+    if take.style == "bright" || take.style == "deep" {
+        companion = doubled(output, true)
+        output = doubled(output, false)
+    }
+    let peak = max_magnitude(output).max(max_magnitude(companion)).max(0.0001)
+    let avg = root_mean_square(output)
+    if !companion.is_empty() { avg = 0.5 * (avg + root_mean_square(companion)) }
+    let gain = (0.91f32 / peak).min(3.0).min(root_mean_square(pcm) / avg.max(0.00001))
+    for sample in mut output { sample *= gain }
+    for sample in mut companion { sample *= gain }
+    Prepared { left: move output, right: move companion }
+}
+
+priv fn align_voice(mut audio: Vec<f32>, frames: u64, ratio: f64)
+    needs { Mac, SoundFile, std.Unsafe } fails { Problem } {
+    if ratio != 1.0 { audio = stretch(audio, ratio)? }
+    let n = std.num.min(audio.len(), frames)
+    if n == 0 { fail .Notice("Recording is too short.") }
+    audio.truncate(n)
+    for i in 0..std.num.min(n, 96u64) { audio[i] *= i.to_f32() / 96.0 }
+    for i in 0..std.num.min(n, 240u64) { audio[n - i - 1] *= i.to_f32() / 240.0 }
+}
+
+// Clip rendering is non-destructive. Preserve the entire take, but spend
+// time only on the samples that can affect the audible part of this loop.
+priv fn prepare_take(pcm: [f32], model: Tracker, take: Recording, song: Score)
+    -> Prepared needs { Mac, SoundFile, MacMath, std.Unsafe, vocal.World } fails { Problem } {
+    let limit = frame_count(song).to_u64()
+    let first = (frames_per_beat(song) * take.start).round().to_u64()
+    if first >= limit { return Prepared { left: [0.0f32] } }
+    if !valid_pcm(pcm, 8.0) { fail .Notice("Invalid audio samples.") }
+    let ratio = song.bpm / take.bpm
+    let needed = ((limit - first).to_f64() * ratio).ceil().to_u64() + 4800
+    let result = render_voice(pcm[..std.num.min(needed, pcm.len())], model, take, song)?
+    let speed = if (take.bpm - song.bpm).abs() > 0.00001 { ratio } else { 1.0f64 }
+    align_voice(mut result.left, limit - first, speed)?
+    if !result.right.is_empty() { align_voice(mut result.right, limit - first, speed)? }
+    result.start = first
+    result
+}

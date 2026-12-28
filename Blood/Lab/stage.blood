@@ -1,0 +1,141 @@
+namespace orbita
+
+priv fn scene_project(lab: Lab, mode: str) -> Project needs { Mac, Disk } fails { Problem } {
+    if mode == "tour" || mode == "backlit" {
+        let title = if mode == "tour" { "After Hours" } else { "Backlit" }
+        return open_project(lab.out.child("$title.orbita"),lab.library.catalog.items)?
+    }
+    let song = lab.library.examples[0].song.clone()
+    if mode == "empty" { song = Score {} }
+    if mode == "64" {
+        let base = std.mem.replace(mut song.tracks,[])
+        for i in 0..64u64 {
+            let t = base[i%8].clone()
+            t.id.push("$i")
+            song.tracks.push(move t)
+        }
+    }
+    Project { song: move song, media: dict() }
+}
+
+priv fn movie_lab(lab: Lab, mode: str, uhd: bool) needs { Delivery, std.Unsafe } fails { Problem } {
+    let p = scene_project(lab,mode)?
+    let width = if uhd { 3840u64 } else { 1920u64 }
+    let lens = Lens { mode: if mode == "tour" { 3 } else if mode == "backlit" { 1 } else { 0 } }
+    let tag = if uhd { " 4K" } else { "" }
+    let name = "${p.song.title}$tag.mp4"
+    let output = lab.out.child(name)
+    let temp = staging_file(output)
+    defer discard_stage(temp)
+    let lib = lab.library
+    let clips = prepare_clips(p.song,p.media,Obj {},lib.root)?
+    let mix = bounce(p.song,lib.catalog.items,lab.bank.raw,clips,1,true,Obj {})?
+    let start = Mac.now()
+    render_movie(p.song,p.media,lib.catalog.items,mix,lens,lib.root,temp,width,60,Obj {})?
+    commit_file(temp,output)?
+    report("Rendered $name   ${width} px   60 fps   ${fixed_decimal(mix.left.len().to_f64()/RATE,3)} s in ${fixed_decimal(Mac.now()-start,3)} s")
+}
+
+priv fn timing_report(title: str, mut values: Vec<f64>) needs { Mac } {
+    std.slice.sort_f64(mut values)
+    let n = values.len()
+    if n == 0 { return }
+    let p50 = fixed_decimal(values[n/2],3)
+    let p95 = fixed_decimal(values[n*95/100],3)
+    let top = fixed_decimal(values[n-1],3)
+    report("$title   ms   p50 $p50   p95 $p95   max $top")
+}
+
+priv fn stage_snapshot(pixels: [u8], w: u64, h: u64, path: Obj) needs { Paint, Disk, std.Unsafe } fails { Problem } {
+    let memory = data_ref(pixels).get(c"mutableCopy").auto()
+    let colors = Graphics.space(Graphics.srgb().read())
+    defer Graphics.release_space(colors)
+    let ctx = Graphics.bitmap(memory.word(c"mutableBytes"),w,h,8,w*4,colors,0x2002)
+    if ctx.nil() { fail .Notice(NO_FRAME) }
+    defer Graphics.close(ctx)
+    let cg = Graphics.image(ctx)
+    if cg.nil() { fail .Notice(NO_FRAME) }
+    defer Graphics.free(cg)
+    write_file(path,image_png(cg).bytes(),false)?
+}
+
+priv fn frame_digest(pixels: [u8]) -> str {
+    let rgb = Vec.filled(pixels.len()/4*3,0u8)
+    for i in 0..pixels.len()/4 {
+        rgb[3*i] = pixels[4*i+2]
+        rgb[3*i+1] = pixels[4*i+1]
+        rgb[3*i+2] = pixels[4*i]
+    }
+    std.enc.hex_32(std.crypto.sha256(rgb))
+}
+
+// On this Apple GPU the same MSAA draw occasionally shades a few
+// silhouette pixels differently, even with identical vertex bytes. The
+// original renderer produces the same variants. Keep the exact RGB hash
+// as the acceptance criterion and preserve each differing image for review.
+priv fn verify_frame(mut r: Renderer, target: Obj, beat: f64, time: f64, lens: Lens,
+                     location: Obj, label: str, reference: str) -> str
+    needs { Paint, Disk, Metal, MacMath, std.Unsafe } fails { Problem } {
+    let path = "$label.rgb"
+    let variants: Vec<Vec<u8>> = []
+    let line = ""
+    for attempt in 0..3u64 {
+        if attempt != 0 { let _ = render_frame(mut r,target,Obj {},beat,time,lens,"",false,true)? }
+        let pixels = read_frame(target)
+        line = "${frame_digest(pixels)}  $path\n"
+        if reference.contains(line) {
+            for earlier in variants {
+                let changed = 0u64
+                for j in 0..pixels.len() { if earlier[j] != pixels[j] { changed += 1 } }
+                report("$path matched on draw ${attempt + 1}. $changed channel values differed in a prior draw.")
+                if changed > pixels.len() / 1000 { fail .Notice("Unstable GPU output in $path.") }
+            }
+            return line
+        }
+        let name = "${label.replace("/", "-")}-draw-${attempt + 1}.png"
+        stage_snapshot(pixels,1440,740,location.child(name))?
+        report("RGB mismatch in $path. Saved $name.")
+        variants.push(move pixels)
+    }
+    line
+}
+
+priv fn stage_lab(lab: Lab, verify: bool) needs { Desktop, std.Unsafe } fails { Problem } {
+    let r = new_renderer(lab.library.root)?
+    defer close_renderer(mut r)
+    let out = gpu_texture(r.device,BGRA8,1440,740,4,false,true)?
+    let modes: Vec<str> = if verify { ["default","ice","solar","halo","64","tour"] } else { [argument(2)] }
+    let n = if verify { 6u64 } else { std.num.clamp(std.num.parse_u64(argument(3)) ?? 6,1,10000) }
+    let reference = if verify { lab_text(lab.records.child("desktop-stage.sha256"))? } else { "" }
+    let hashes = ""
+    for mode in modes {
+        let item = Mac.pool()
+        defer Mac.pop(item)
+        let lens = Lens { mode: match mode { "ice" => 1, "solar" => 2, "halo" => 3, _ => 0 } }
+        if mode == "quiet" { lens.rings = false }
+        if mode == "matte" { lens.glow = 0.0 }
+        let p = scene_project(lab,mode)?
+        update_scene(mut r.scene,p.song,p.media,lab.library.catalog.items,1)
+        let values: Vec<f64> = []
+        for i in 0..n {
+            let frame = Mac.pool()
+            defer Mac.pop(frame)
+            let beat = i.to_f64()*(if n <= 10 { 0.672f64 } else { 0.043f64 })
+            let ms = render_frame(mut r,out,Obj {},beat,beat*60.0/p.song.bpm,lens,"",false,true)?
+            if i > 0 { values.push(ms) }
+            if verify {
+                hashes.push(verify_frame(mut r,out,beat,beat*60.0/p.song.bpm,lens,
+                                         lab.out,"$mode/stage-$i",reference)?)
+            } else if n <= 10 || i == 0 {
+                stage_snapshot(read_frame(out),1440,740,lab.out.child("stage-$i.png"))?
+            }
+        }
+        timing_report("GPU $mode $n frames",mut values)
+    }
+    if verify {
+        write_file(lab.out.child("stage.sha256"),hashes,false)?
+        if hashes != reference { fail .Notice("GPU output changed. Check stage.sha256.") }
+        report("36 desktop frames matched at 1440 × 740.")
+    }
+}
+

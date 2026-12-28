@@ -1,0 +1,97 @@
+namespace audio
+// This order is part of the project format and of the sample-bank ABI.
+@derive(Copy, Eq, Ord)
+pub enum Sound {
+    Grand, House, Tine, Electric, Pluck, Bell, Organ, Poly, Pad, Strings, Lead, Pulse, Flute,
+    Analog, Sub, Acoustic, Machine, Tambourine, Shaker, Nylon, Steel, Twelve, Clean, Muted, Crunch,
+    Distortion, Banjo, Mandolin, Ukulele, Harp, Sitar, Koto, Oud, Dulcimer, Pizzicato, Harpsichord,
+    Clavinet, Honkytonk, Wurlitzer, Digital, Toy, Upright, Pick, Fretless, Slap, Kalimba, Marimba,
+    Vibraphone, Xylophone, Glockenspiel, Celesta, Musicbox, Tubular, Steeldrum, Timpani, Violin,
+    Viola, Cello, Contrabass, Fiddle, Erhu, Trumpet, Mutedtrumpet, Flugelhorn, Trombone, Horn, Tuba,
+    Brass, Piccolo, Recorder, Panflute, Shakuhachi, Whistle, Ocarina, Clarinet, Oboe, Englishhorn,
+    Bassoon, Soprano, Alto, Tenor, Baritone, Duduk, Bagpipe, Harmonica, Melodica, Accordion,
+    Bandoneon, Aahs, Oohs, Diva, Church, Gospel, Supersaw, Acid, Sync, Hoover, Chip, Theremin, Stab,
+    Synthbrass, Synthstrings, Glass, Sweep, Vox, Reese, Eight, Fmbass, Wobble, Tr808, Tr909, Linn,
+    Electro, Trapkit, Dusty, Rock, Brushes, Jazz, Orchestral, Industrial, Congas, Bongos, Timbales,
+    Cowbell, Claves, Woodblock, Guiro, Cabasa, Maracas, Agogo, Triangle, Castanets, Clap, Snap,
+    Sleigh, Cuica, Surdo, Cajon, Djembe, Darbuka, Tabla, Taiko
+}
+priv const SOUNDS: [Sound; 142] = [
+    .Grand, .House, .Tine, .Electric, .Pluck, .Bell, .Organ, .Poly, .Pad, .Strings, .Lead, .Pulse,
+    .Flute, .Analog, .Sub, .Acoustic, .Machine, .Tambourine, .Shaker, .Nylon, .Steel, .Twelve,
+    .Clean, .Muted, .Crunch, .Distortion, .Banjo, .Mandolin, .Ukulele, .Harp, .Sitar, .Koto, .Oud,
+    .Dulcimer, .Pizzicato, .Harpsichord, .Clavinet, .Honkytonk, .Wurlitzer, .Digital, .Toy,
+    .Upright, .Pick, .Fretless, .Slap, .Kalimba, .Marimba, .Vibraphone, .Xylophone, .Glockenspiel,
+    .Celesta, .Musicbox, .Tubular, .Steeldrum, .Timpani, .Violin, .Viola, .Cello, .Contrabass,
+    .Fiddle, .Erhu, .Trumpet, .Mutedtrumpet, .Flugelhorn, .Trombone, .Horn, .Tuba, .Brass, .Piccolo,
+    .Recorder, .Panflute, .Shakuhachi, .Whistle, .Ocarina, .Clarinet, .Oboe, .Englishhorn, .Bassoon,
+    .Soprano, .Alto, .Tenor, .Baritone, .Duduk, .Bagpipe, .Harmonica, .Melodica, .Accordion,
+    .Bandoneon, .Aahs, .Oohs, .Diva, .Church, .Gospel, .Supersaw, .Acid, .Sync, .Hoover, .Chip,
+    .Theremin, .Stab, .Synthbrass, .Synthstrings, .Glass, .Sweep, .Vox, .Reese, .Eight, .Fmbass,
+    .Wobble, .Tr808, .Tr909, .Linn, .Electro, .Trapkit, .Dusty, .Rock, .Brushes, .Jazz, .Orchestral,
+    .Industrial, .Congas, .Bongos, .Timbales, .Cowbell, .Claves, .Woodblock, .Guiro, .Cabasa,
+    .Maracas, .Agogo, .Triangle, .Castanets, .Clap, .Snap, .Sleigh, .Cuica, .Surdo, .Cajon, .Djembe,
+    .Darbuka, .Tabla, .Taiko
+]
+
+pub fn Sound.within(s: Sound, first: Sound, last: Sound) -> bool {
+    s >= first && s <= last
+}
+
+pub fn Sound.is_kit(s: Sound) -> bool {
+    s is .Acoustic | .Machine || s.within(.Tr808, .Industrial)
+}
+
+// Relative level offsets measured at several velocities and note lengths.
+pub fn Sound.trim(s: Sound) -> f32 {
+    match s {
+        .Analog | .Reese | .Eight | .Fmbass | .Wobble => 0.62,
+        .Slap | .Sub => 0.68,
+        .Fretless => 0.85,
+        .Machine | .Tr909 | .Electro | .Trapkit | .Dusty | .Linn => 0.70,
+        .Industrial | .Tr808 => 0.76,
+        .Rock | .Brushes => 1.17,
+        .Bell => 1.68,
+        .Tine | .Clavinet | .Honkytonk | .Wurlitzer => 1.07,
+        .Church | .Gospel | .Organ => 1.58,
+        .Accordion | .Bandoneon => 1.42,
+        .Poly | .Brass | .Oohs => 1.49,
+        .Aahs | .Melodica => 1.32,
+        .Supersaw | .Synthbrass | .Synthstrings | .Stab | .Sweep | .Pad | .Glass | .Vox => 1.18,
+        _ => 1.0,
+    }
+}
+
+pub fn Sound.damps(s: Sound, key: u32) -> Option<u32> {
+    if s.is_kit() && key is 42 | 44 | 46 { return .Some(46) }
+    match s {
+        .Congas if key == 62 => .Some(63)
+        .Triangle if key == 80 => .Some(81)
+        .Cuica if key is 78 | 79 => .Some(79)
+        .Surdo if key == 86 => .Some(87)
+        .Tabla if key == 99 => .Some(99)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+pub struct Note {
+    gesture: Gesture
+    sound: Sound, midi: u32
+    hz: f32, v: f32, rate: f32
+    elapsed: f32, gate: f32, glide: f32
+    seed: u32, touch: f32, motion: f32, length: f32
+}
+
+pub fn Note.new(sound: Sound, midi: u32, rate: f32, velocity: f32, gate: f32, elapsed: f32,
+                glide: f32, seed: u32, release: f32, touch: f32, motion: f32, gesture: Gesture) -> Note needs { Math } {
+    let curve = gesture
+    curve.start(elapsed, gate, rate)
+    Note {
+        gesture: curve, sound, midi, rate
+        hz: 440.0 * Math.exp2((midi.to_f32() - 69.0) / 12.0)
+        v: velocity.clamp(0.0, 1.0), elapsed: elapsed.max(0.0), gate: gate.max(0.002)
+        glide, seed: seed | 1, touch, motion
+        length: Math.pow(2.0, (release - 0.5) * 2.8)
+    }
+}

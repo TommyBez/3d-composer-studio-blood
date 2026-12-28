@@ -1,0 +1,79 @@
+namespace orbita
+
+priv fn wrap_lines(c: Canvas, text: str, width: f64, size: f64, weight: f64, limit: u64) -> Vec<str> needs { Paint } {
+    let rows: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if line.is_empty() { line = word.clone(); continue }
+        let candidate = "$line $word"
+        if text_width(c,candidate,size,weight) > width {
+            rows.push(line.clone())
+            if rows.len() >= limit { return rows }
+            line = word.clone()
+        } else { line = move candidate }
+    }
+    if !line.is_empty() { rows.push(move line) }
+    rows
+}
+
+priv fn draw_status(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface, zone: Box) needs { Paint, MacMath } {
+    let x = zone.cx()
+    let down = ui.layout.stage.valid()
+    let anchor = if down { zone.bottom()-2.0 } else { zone.y+1.0 }
+    let y = if down { anchor-17.0 } else { anchor+17.0 }
+    let failed = st.banner.error && !st.banner.text.is_empty()
+    if !failed && !st.jobs.export_task.nil() {
+        let w = text_width(c,st.jobs.export_label,12.0,MEDIUM).ceil().min(zone.w-228.0)
+        let box = rect(x-(w+205.0)/2.0,y-17.0,w+205.0,34.0)
+        plate(c,box,14.0,WELL,0.96,HAIR)
+        label(c,st.jobs.export_label,rect(box.x+13.0,box.y,w,box.h),12.0,MEDIUM,BRIGHT)
+        round_box(c,rect(box.right()-182.0,y-2.0,114.0,4.0),2.0,WHITE,0.19)
+        round_box(c,rect(box.right()-182.0,y-2.0,114.0*progress_of(st.jobs.export_task),4.0),2.0,LIME,1.0)
+        let stop = rect(box.right()-60.0,box.y,53.0,box.h)
+        centered(c,"Cancel",stop,12.0,MEDIUM,LIME)
+        hit(mut hits,box,"noop","")
+        hit(mut hits,stop,"cancelExport","Cancel export")
+        return
+    }
+    if !failed && (processing(st) || st.equipment.loading || !st.jobs.pending_file.nil()) {
+        let title = if !st.jobs.pending_file.nil() { "Opening project…" }
+            else if st.equipment.loading { "Loading instruments…" } else { "Rendering vocals…" }
+        let w = text_width(c,title,12.0,MEDIUM).ceil()+48.0
+        let box = rect(x-w*0.5,y-16.0,w,32.0)
+        plate(c,box,14.0,WELL,0.94,HAIR)
+        spinner(c,box.x+19.0,y,ui.last_tick,QUIET)
+        label(c,title,rect(box.x+36.0,box.y,w-46.0,32.0),12.0,MEDIUM,BRIGHT)
+        hit(mut hits,box,"noop","")
+        return
+    }
+    if st.banner.text.is_empty() { return }
+    let pad = if failed { 74.0f64 } else { 51.0f64 }
+    let max_w = (zone.w-50.0).min(580.0)-pad
+    let lines = wrap_lines(c,st.banner.text,max_w,12.0,MEDIUM,3)
+    let w = 0.0f64
+    for line in lines { w = w.max(text_width(c,line,12.0,MEDIUM).ceil()) }
+    w = w.min(max_w)
+    let h = 16.0 + lines.len().to_f64()*16.0
+    let box = rect(x-(w+pad)*0.5,if down { anchor-h } else { anchor },w+pad,h)
+    round_box(c,box,h*0.5,0,0.86)
+    icon(c,if failed { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" },square(box.x+20.0,box.cy(),18.0),13.0,
+        if failed { ALERT } else { LIME })
+    for i in 0..lines.len() {
+        label(c,lines[i],rect(box.x+36.0,box.y+8.0+16.0*i.to_f64(),w,16.0),12.0,MEDIUM,BRIGHT)
+    }
+    if failed { icon(c,"xmark",square(box.right()-20.0,box.cy(),18.0),10.0,QUIET) }
+    hit(mut hits,box,"dismissNotice","Dismiss")
+}
+
+priv fn hint_bounds(c: Canvas, ui: Interface) -> Box needs { Paint } {
+    let w = (text_width(c,ui.highlighted.tip,11.0,REGULAR)+18.0).ceil().min(470.0)
+    let p = ui.mouse
+    let y = if p.y+48.0 > ui.layout.area.h { p.y-36.0 } else { p.y+20.0 }
+    rect((p.x-8.0).clamp(5.0,ui.layout.area.w-w-5.0).floor(),y.floor(),w,25.0)
+}
+
+priv fn draw_hint(c: Canvas, ui: Interface) needs { Paint } {
+    let b = c.bounds
+    plate(c,b,6.0,0x353639,0.99,0.15)
+    centered(c,ui.highlighted.tip,b.inset(6.0,0.0),11.0,REGULAR,BRIGHT)
+}

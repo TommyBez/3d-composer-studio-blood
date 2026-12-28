@@ -1,0 +1,106 @@
+namespace orbita
+
+priv fn pack_note(mut w: Encoder, note: Note) -> u32 {
+    let fields: Vec<(str, u32)> = [
+        ("id", pack_text(mut w, note.id))
+        ("at", pack_num(mut w, note.at))
+        ("length", pack_num(mut w, note.length))
+        ("pitch", pack_int(mut w, note.pitch))
+        ("velocity", pack_int(mut w, note.velocity))
+    ]
+    if note.expression is .Some(curve) {
+        let path: Vec<u32> = []
+        for point in curve {
+            let pair = [("cents", pack_int(mut w, point.cents.to_i64())), ("pressure", pack_int(mut w, point.pressure.to_i64()))]
+            path.push(pack_fields(mut w, pair))
+        }
+        fields.push(("expression", pack_array(mut w, path)))
+    }
+    pack_fields(mut w, fields)
+}
+
+priv fn pack_take(mut w: Encoder, clip: Recording, media: Obj) -> u32 needs { Mac } fails { Problem } {
+    let peaks: Vec<u32> = []
+    for sample in clip.peaks { peaks.push(pack_peak(mut w, sample)) }
+    let fields: Vec<(str, u32)> = [
+        ("id", pack_text(mut w, clip.id))
+        ("style", pack_text(mut w, clip.style))
+        ("source", pack_pcm(mut w, media, clip.id)?)
+        ("sourceBPM", pack_num(mut w, clip.bpm))
+        ("start", pack_num(mut w, clip.start))
+        ("peaks", pack_array(mut w, peaks))
+    ]
+    if clip.trim is .Some(db) { fields.push(("trimDB", pack_num(mut w, db))) }
+    pack_fields(mut w, fields)
+}
+
+priv fn pack_track(mut w: Encoder, t: Track, media: Obj) -> u32 needs { Mac } fails { Problem } {
+    let notes: Vec<u32> = []
+    for n in t.notes { notes.push(pack_note(mut w, n)) }
+    let fields: Vec<(str, u32)> = [
+        ("id", pack_text(mut w, t.id))
+        ("name", pack_text(mut w, t.name))
+        ("sound", pack_text(mut w, t.sound))
+        ("color", pack_int(mut w, t.color))
+        ("samples", pack_bool(t.samples))
+        ("mute", pack_bool(t.mute))
+        ("solo", pack_bool(t.solo))
+        ("level", pack_num(mut w, t.level))
+        ("pan", pack_num(mut w, t.pan))
+        ("tone", pack_num(mut w, t.tone))
+        ("reverb", pack_num(mut w, t.reverb))
+        ("delay", pack_num(mut w, t.delay))
+        ("attack", pack_num(mut w, t.attack))
+        ("release", pack_num(mut w, t.release))
+        ("touch", pack_num(mut w, t.touch))
+        ("motion", pack_num(mut w, t.motion))
+        ("rotary", pack_num(mut w, t.rotary))
+        ("phaser", pack_num(mut w, t.phaser))
+        ("low", pack_num(mut w, t.low))
+        ("high", pack_num(mut w, t.high))
+        ("width", pack_num(mut w, t.width))
+        ("drive", pack_num(mut w, t.drive))
+        ("notes", pack_array(mut w, notes))
+    ]
+    if t.take is .Some(clip) { fields.push(("take", pack_take(mut w, clip, media)?)) }
+    pack_fields(mut w, fields)
+}
+
+// Plain files have no recovery flag, file path, preferences or secrets.
+// Only the local, private autosave records whether the score was modified.
+priv fn encode_project(song: Score, media: Obj, recovery: Option<bool>, catalog: [Instrument])
+    -> Vec<u8> needs { Mac } fails { Problem } {
+    validate(song, catalog)?
+    let w = plist_encoder()
+    let tracks: Vec<u32> = []
+    for t in song.tracks {
+        tracks.push(pack_track(mut w, t, media)?)
+        if w.bytes.len() + w.offsets.len() * 4 > FILE_LIMIT { fail .Notice(LARGE_FILE) }
+    }
+    let chords: Vec<u32> = []
+    for label in song.chords { chords.push(pack_text(mut w, label)) }
+    let meter_fields = [
+        ("numerator", pack_int(mut w, song.meter.numerator))
+        ("denominator", pack_int(mut w, song.meter.denominator))
+    ]
+    let session = [
+        ("title", pack_text(mut w, song.title))
+        ("meter", pack_fields(mut w, meter_fields))
+        ("bpm", pack_num(mut w, song.bpm))
+        ("tracks", pack_array(mut w, tracks))
+        ("chords", pack_array(mut w, chords))
+        ("swing", pack_num(mut w, song.swing))
+        ("swingGrid", pack_int(mut w, song.swing_grid))
+        ("humanize", pack_num(mut w, song.humanize))
+        ("duck", pack_num(mut w, song.duck))
+        ("master", pack_num(mut w, song.master))
+    ]
+    let fields: Vec<(str, u32)> = [
+        ("format", pack_text(mut w, PROJECT_FORMAT))
+        ("version", pack_int(mut w, 1))
+        ("session", pack_fields(mut w, session))
+    ]
+    if recovery is .Some(flag) { fields.push(("recoveryModified", pack_bool(flag))) }
+    let root = pack_fields(mut w, fields)
+    plist_finish(move w, root)?
+}

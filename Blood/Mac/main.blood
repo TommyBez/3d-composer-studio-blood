@@ -1,0 +1,15 @@
+namespace orbita
+
+pub fn main() {
+    provide { std.Unsafe } { provide { Desktop } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let root = bundle().get(c"resourceURL")
+        if (try run_studio(root)) is .Err(err) {
+            let text = explanation(err)
+            report(text)
+            let _ = ask_user("Orbita could not start",text,["Quit"],true)
+            Mac.quit(1)
+        }
+    } }
+}

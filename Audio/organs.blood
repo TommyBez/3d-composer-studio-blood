@@ -1,0 +1,224 @@
+namespace audio
+
+// Two organs: the wind of a church and the wheels of a gospel choir.
+// Eight ranks of flue pipes, each one a few cents from the others. Large pipes
+// speak late. In all of them the overtones settle before the fundamental.
+@derive(Copy)
+pub struct Church {
+    ranks: Stack
+    levels: [[simd<f32, 4>; 2]; 7]
+    // How far each pipe still is from its full speech, and the pace of it.
+    silence: [simd<f32, 4>; 2]
+    pace: [simd<f32, 4>; 2]
+    chiff: Filter
+}
+
+priv fn pipe_power(x: f32, power: u64) -> f32 {
+    let base = x
+    let n = power
+    let out = 1.0f32
+    while n > 0 {
+        if n % 2 == 1 { out *= base }
+        base *= base
+        n /= 2
+    }
+    out
+}
+
+priv fn ranks_pair(x: [f32; 8]) -> [simd<f32, 4>; 2] { [load4(x, 0), load4(x, 4)] }
+
+priv fn pipe_wind(k: Circuit, t: f32, shake: f32) -> f32 {
+    let slow = 0.6 * sine(t * 0.31 + k.sway) + 0.4 * sine(t * 0.83)
+    slow * (0.008 + 0.03 * k.motion) + shake * sine(t * 4.7)
+}
+
+// Interval, level and brightness of the bourdon, two principals, the octave,
+// the quint, the fifteenth and the two ranks of the mixture.
+priv const RANKS: [(f32, f32, f32); 8] = [
+    (0.5, 0.3, 0.12),
+    (1.0, 0.6, 0.6),
+    (1.0, 0.34, 0.25),
+    (2.0, 0.42, 0.55),
+    (3.0, 0.15, 0.45),
+    (4.0, 0.3, 0.55),
+    (6.0, 0.19, 0.45),
+    (8.0, 0.2, 0.45),
+]
+
+pub fn Church.new(mut key: Circuit) -> Church needs { Math } {
+    // A stronger touch draws the upper stops.
+    let lanes = [(0.0f32, 0.0f32, 0.0f32); 8]
+    let (pace, silence) = ([0.0f32; 8], [0.0f32; 8])
+    let levels = [[0.0f32; 8]; 7]
+    for i in 0..8u64 {
+        let (ratio, level, bright) = RANKS[i]
+        let drawn: f32 = if i < 3 { 1.0 } else if i < 6 { 0.45 + 0.75 * key.energy } else { 0.1 + 1.45 * key.energy }
+        // A mixture stays in the same bright octaves under the whole
+        // keyboard, and breaks back before its pipes become too small.
+        while i > 5 && key.hz * ratio < 1500.0 {
+            ratio *= 2.0
+        }
+        while key.hz * ratio > 5600.0 {
+            ratio *= 0.5
+        }
+        let hz = key.hz * ratio
+        let detune: f32 = if i == 1 {
+            0.0
+        } else {
+            key.noise.next() * (0.5 + 2.6 * key.motion)
+        }
+        // The pipes stand in turn on the two sides of the case.
+        let pan = [0.0f32, -0.35, 0.45, 0.5, -0.5, -0.6, 0.6, -0.4][i]
+        lanes[i] = (ratio * cents(detune), level * drawn, pan)
+        let speech = 0.012 + 5.2 / (hz + 60.0)
+        pace[i] = Math.exp((-(CHUNK.to_f32()) / (speech * key.rate)))
+        silence[i] = fall(key.elapsed, speech)
+        for h in 0..levels.len() {
+            let order = (h + 1).to_f32()
+            let audible = ((0.45 - hz * order / key.rate) * 20.0).clamp(0.0, 1.0)
+            levels[h][i] = audible * pipe_power(bright, h) / (1.0 + 0.12 * (h * h).to_f32())
+        }
+    }
+    let gains = [[splat(0.0); 2]; 7]
+    for i in 0..7u64 { gains[i] = ranks_pair(levels[i]) }
+    Church {
+        ranks: Stack.new(mut key, 1.0, lanes),
+        levels: gains,
+        silence: ranks_pair(silence),
+        pace: ranks_pair(pace),
+        chiff: Filter.new((key.hz * 3.1).clamp(500.0, 6500.0), 1.8, key.rate),
+    }
+}
+
+pub fn Church.render(mut voice: Church, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    // The bellows sag and recover. More motion also engages the tremulant.
+    let shake = 0.09 * ease((key.motion - 0.55) * 2.6)
+    key.tune({ k, t =>
+        // Released, the closing pallet starves the pipes.
+        pipe_wind(k, t, shake) - 0.12 * (1.0 - fall(t - k.end, 0.5)) + k.slide(t, 0.012)
+    })
+    let blow = key.line({ t => 1.0 + 1.6 * pipe_wind(key, t, shake) })
+    let origin = voice.silence
+    let to = origin
+    let slope = origin
+    for k in 0..2u64 {
+        to[k] = origin[k] * voice.pace[k]
+        slope[k] = (to[k] - origin[k]) * splat(1.0 / CHUNK.to_f32())
+    }
+    voice.silence = to
+    let (levels, one) = (voice.levels, splat(1.0f32))
+    voice.ranks.render(key.pitch, mut left, mut right, { i, k, p, _ =>
+        let silence = origin[k] + slope[k] * splat(i.to_f32())
+        // Every harmonic comes from the two before it.
+        let first = sines(p)
+        let twice = sines(p + splat(0.25)) * splat(2.0)
+        let (before, now) = (first, twice * first)
+        let upper = levels[1][k] * now
+        for j in 2u64..7u64 {
+            let level = levels[j]
+            let next = twice * now - before
+            before = now
+            now = next
+            upper = upper + level[k] * now
+        }
+        let full = one - silence
+        full * (levels[0][k] * first + upper * (one + splat(2.2) * silence))
+    })
+    let hiss = key.line({ t => 0.012 + 0.34 * key.energy * fall(t, 0.022) * (1.0 - fall(t, 0.004)) })
+    for i in 0..CHUNK {
+        let air = voice.chiff.tick(key.noise.next()).1 * hiss[i]
+        left[i] = left[i] * blow[i] + air
+        right[i] = right[i] * blow[i] + 0.7 * air
+    }
+}
+
+// Nine drawbars, the percussion on the third harmonic and two neighbours that
+// leak from the wheels nearby. The contacts of a key never close together.
+@derive(Copy)
+pub struct Gospel {
+    wheels: Stack
+    contacts: [f32; 12]
+    closed: [Lanes; 3]
+    click: Filter
+}
+
+priv const WHEELS: [(f32, f32); 12] = [
+    (0.5, 0.5),
+    (1.4983, 0.26),
+    (1.0, 0.75),
+    (2.0, 0.4),
+    (2.9966, 0.2),
+    (4.0, 0.21),
+    (5.0397, 0.07),
+    (5.9932, 0.09),
+    (8.0, 0.2),
+    (2.9966, 0.62),
+    (1.0595, 0.007),
+    (1.8877, 0.007),
+]
+
+priv const PERCUSSION_RANK: u64 = 9
+
+pub fn Gospel.new(mut key: Circuit) -> Gospel needs { Math } {
+    let voices = [(0.0f32, 0.0f32, 0.0f32); 12]
+    for i in 0..12u64 {
+        let (ratio, level) = WHEELS[i]
+        // The generator ends at the 91st wheel and repeats its top octave.
+        while key.hz * ratio > 5930.0 {
+            ratio *= 0.5
+        }
+        let pull: f32 = if ratio > 1.7 {
+            0.3 + 1.25 * key.energy
+        } else {
+            1.0
+        }
+        voices[i] = (ratio, level * pull, 0.0)
+    }
+    let wheels = Stack.new(mut key, 1.0, voices)
+    let contacts = [0.0f32; 12]
+    for x in mut contacts { x = 0.0035 * key.noise.next().abs() }
+    Gospel {
+        wheels, closed: [Lanes {}; 3], contacts,
+        click: Filter.new(2700.0, 0.9, key.rate),
+    }
+}
+
+pub fn Gospel.render(mut voice: Gospel, mut key: Circuit, mut left: [f32; 32], mut right: [f32; 32]) needs { Math } {
+    key.tune({ k, t => k.slide(t, 0.012) })
+    let contacts = voice.contacts
+    let closed = [[splat(0.0); 32]; 3]
+    for k in 0..3u64 {
+        let first = k * 4
+        closed[k] = voice.closed[k].follow(key, { t =>
+            let stops = [0.0f32; 4]
+            for i in 0..4u64 {
+                let lane = first + i
+                let on: f32 = if t >= contacts[lane] { 1.0 } else { 0.0 }
+                stops[i] = if lane == PERCUSSION_RANK {
+                    // Only a detached note finds the percussion charged.
+                    on * fall(t, 0.21) * (if key.tied { 0.0 } else { 0.5 + key.touch })
+                } else {
+                    on
+                }
+            }
+            quad(stops)
+        })
+    }
+    voice.wheels.render(key.pitch, mut left, mut right, { i, k, p, _ =>
+        sines(p) * closed[k][i]
+    })
+    let click = key.line({ t =>
+        let up: f32 = if t >= key.end {
+            fall(t - key.end, 0.003)
+        } else {
+            0.0
+        }
+        (0.2 + 0.5 * key.energy) * (fall(t, 0.0035) + 0.7 * up)
+    })
+    for i in 0..CHUNK {
+        if click[i] > 0.0001 {
+            left[i] += voice.click.tick(key.noise.next()).1 * click[i]
+        }
+    }
+    right = left
+}

@@ -1,0 +1,93 @@
+namespace orbita
+
+// An alternate Blood entry point for offline checks. The release executable
+// starts at orbita.main and does not include this command line or its data.
+priv struct Lab {
+    library: Library
+    bank: Bank
+    out: Obj
+    records: Obj
+}
+
+priv fn argument(index: u64) -> str needs { Mac } {
+    let list = cls(c"NSProcessInfo").get(c"processInfo").get(c"arguments")
+    list.at(index).text()
+}
+
+priv fn lab_text(url: Obj) -> str needs { Mac } fails { Problem } {
+    let data = contents(url)
+    let text = std.text.from_utf8_slice(data.bytes()) ?? ""
+    if text.is_empty() { fail .Notice("Missing or unreadable ${url.path()}.") }
+    text
+}
+
+priv fn read_lab<T: std.Json>(url: Obj) -> T needs { Mac } fails { Problem } {
+    let .Ok(value) = (try std.json.decode_bytes<T>(contents(url).bytes())) else {
+        fail .Notice("Cannot parse ${url.path()}.")
+    }
+    value
+}
+
+priv fn lab_main() needs { Desktop, IconDrawing, FrameMonitor, std.Unsafe } fails { Problem } {
+    let task = argument(1)
+    if task == "icon" { icon_set(argument(2) == "write")?; return }
+    if task == "ai-check" { gateway_lab()?; return }
+    if task == "windows" { window_lab()?; return }
+    if task == "verify-key" {
+        let _ = inspection_resources()?
+        let expected = argument(2)
+        let actual = development_key()
+        if expected == "none" && actual.is_none() { return }
+        if (expected == "env" || expected == "file") && actual == .Some("orbita-test-$expected") { return }
+        fail .Notice("Unexpected development key source.")
+    }
+    if task == "launch" { launch_lab(argument(2))?; return }
+    let root = file_url(".build/Runtime")
+    if task == "neural" { compare_vad(root)?; compare_f0(root)?; return }
+    let library = open_library(root)?
+    let out = file_url(".build/evidence")
+    if task == "replay" && !argument(2).is_empty() {
+        let stage = file_url(argument(2))
+        if stage.parent().path() != file_url(".build").path() || !stage.get(c"lastPathComponent").text().starts_with("replay.") ||
+           !names_in(stage)?.is_empty() { fail .Notice("Replay requires an empty staging directory.") }
+        out = stage
+    }
+    folder_at(out,true)?
+    let bank = load_bank(root,library.catalog.items)?
+    defer audio.bank_free(bank.raw)
+    let lab = Lab { bank, library: move library, out, records: file_url("Benchmarks/results") }
+    match task {
+        "replay" => replay(lab)?
+        "quality-replay" => check_quality(lab)?
+        "audio" | "backlit" | "examples" | "verify-examples" => example_task(lab,task)?
+        "tour" | "session-cached-replay" | "session-replay" => rehearsal(lab,task)?
+        "voice" => voice_task(lab)?
+        "stems" => check_stems(lab)?
+        "balance" => balance_lab(lab,argument(2) == "write")?
+        "library" | "deliveries" => check_library(lab,task == "deliveries")?
+        "movie" => movie_lab(lab,argument(2),argument(3) == "uhd" || argument(2) == "uhd")?
+        "verify-geometry" => verify_geometry(lab)?
+        "stage" | "verify-stage" => stage_lab(lab,task == "verify-stage")?
+        "realtime" => for n in [8u64,64] { realtime(lab,n)? }
+        "editing" => for n in [8u64,64] { editing_lab(lab,n)? }
+        "package-examples" => package_examples(lab)?
+        "compare-examples" => compare_examples(lab,argument(2),argument(3))?
+        "assets" => report("${lab.library.catalog.items.len()} instruments, ${lab.bank.count} regions, ${lab.library.examples.len()} projects")
+        _ => fail .Notice("Unknown lab command $task.")
+    }
+}
+
+pub fn studio_lab() needs { Desktop, IconDrawing, FrameMonitor, std.Unsafe } {
+    let pool = Mac.pool()
+    defer Mac.pop(pool)
+    if (try lab_main()) is .Err(err) { report(explanation(err)); Mac.quit(1) }
+}
+
+
+priv fn lab_wav(mix: Stereo, url: Obj) needs { Mac, Disk } fails { Problem } {
+    let next = staging_file(url)
+    defer discard_stage(next)
+    write_wav(mix,next,Obj {})?
+    commit_file(next,url)?
+}
+

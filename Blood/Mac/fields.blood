@@ -1,0 +1,167 @@
+namespace orbita
+
+priv fn typing(ui: Interface) -> bool { !ui.field.native.nil() }
+
+priv fn field_frame(ui: Interface, kind: str, b: Box, sending: bool) -> Box {
+    match kind {
+        "composer" => {
+            let frame = prompt_bounds(ui.layout.composer,sending)
+            rect(frame.x-2.0,frame.cy()-9.0,frame.w+4.0,19.0)
+        }
+        "search" => rect(b.x+33.0,b.cy()-8.5,b.w-66.0,18.0)
+        "trackName" => rect(b.x-2.0,b.cy()-9.0,b.w+4.0,19.0)
+        "chords" => b.inset(9.0,9.0)
+        "secret" => rect(b.x+7.0,b.cy()-8.5,b.w-14.0,18.0)
+        _ => rect(b.x+9.0,b.cy()-10.0,b.w-18.0,21.0)
+    }
+}
+
+priv fn field_contents(field: Field) -> str needs { Mac } {
+    if field.kind == "secret" {
+        field.native.send(c"validateEditing")
+        return field.native.get(c"stringValue").text()
+    }
+    let editor = field.native.get(c"currentEditor")
+    if !editor.nil() { return editor.get(c"string").text() }
+    field.native.get(c"stringValue").text()
+}
+
+priv fn field_target(ui: Interface, kind: str) -> Target {
+    if kind == "composer" { return Target { action: "composer", box: ui.layout.composer, tip: "Compose in English or Italian" } }
+    let i = if kind == "trackName" { TILE_RIGHT } else { TILE_PANEL }
+    for t in ui.tiles[i].targets { if t.action == kind { return t.clone() } }
+    Target {}
+}
+
+priv fn unmount_field(mut ui: Interface) needs { Mac } {
+    if !typing(ui) { return }
+    let _ = ui.main.window.query(c"makeFirstResponder:",ui.main.view)
+    if ui.field.kind == "secret" { ui.field.native.put(c"setStringValue:",ns("")) }
+    ui.field.native.send(c"removeFromSuperview")
+    ui.field.native.clear()
+    ui.field = Field {}
+    ui.access_dirty = true
+    invalidate(mut ui,TILE_PANEL)
+    invalidate(mut ui,TILE_PROMPT)
+    invalidate(mut ui,TILE_RIGHT)
+}
+
+priv fn mount_field(mut ui: Interface, st: Studio, item: Target) needs { Paint } {
+    let kind = item.action
+    if kind.is_empty() || kind == "composer" && (ai_busy(st) || listening(st)) { return }
+    unmount_field(mut ui)
+    let secret = kind == "secret"
+    let composer = kind == "composer"
+    let title = kind == "trackName"
+    let multi = kind == "chords"
+    let text = ""
+    let tip = item.tip.clone()
+    if composer {
+        text = st.ai.prompt.clone()
+        tip = if st.book.song.tracks.is_empty() { "Describe your music…" } else { "Describe a change or a new part…" }
+    } else if title {
+        let .Some(i) = track_index(st.book.song,item.id) else { return }
+        text = st.book.song.tracks[i].name.clone()
+    } else if !secret { text = ui.panel.text.clone() }
+    let b = field_frame(ui,kind,item.box,!text.trim().is_empty())
+    let a = init_view(if secret { c"NSSecureTextField" } else { c"NSTextField" },b.flipped(ui.main.height))
+    a.set_flag(c"setBezeled:",false)
+    a.set_flag(c"setBordered:",false)
+    a.set_flag(c"setDrawsBackground:",false)
+    a.set_flag(c"setEditable:",true)
+    a.set_flag(c"setSelectable:",true)
+    a.set_int(c"setFocusRingType:",1)
+    let cell = a.get(c"cell")
+    cell.set_flag(c"setUsesSingleLineMode:",!multi)
+    cell.set_flag(c"setScrollable:",!multi)
+    cell.set_flag(c"setWraps:",multi)
+    if multi { a.set_int(c"setMaximumNumberOfLines:",4) }
+    let size = if title || composer { 14.0f64 } else if kind == "search" || secret { 13.0f64 } else { 15.0f64 }
+    a.put(c"setFont:",typeface(size,if title { MEDIUM } else { REGULAR },multi))
+    a.put(c"setTextColor:",color(BRIGHT,1.0))
+    a.put(c"setStringValue:",ns(text))
+    a.put(c"setPlaceholderString:",ns(tip))
+    a.put(c"setAccessibilityLabel:",ns(if composer { "Compose in English or Italian" } else { tip }))
+    ui.main.view.put(c"addSubview:",a)
+    ui.access_dirty = true
+    ui.field = Field { native: a.keep(), kind: kind.clone(), id: item.id.clone(), box: b, last: move text }
+    let _ = ui.main.window.query(c"makeFirstResponder:",a)
+    let editor = a.get(c"currentEditor")
+    if editor.is_kind(c"NSTextView") {
+        editor.set_flag(c"setAutomaticQuoteSubstitutionEnabled:",false)
+        editor.set_flag(c"setAutomaticDashSubstitutionEnabled:",false)
+        editor.set_flag(c"setAutomaticSpellingCorrectionEnabled:",false)
+        editor.set_flag(c"setAutomaticTextReplacementEnabled:",false)
+        editor.set_flag(c"setAllowsUndo:",!secret)
+        editor.put(c"setInsertionPointColor:",color(LIME,1.0))
+    }
+    if !composer && !multi && kind != "search" { a.put(c"selectText:",Obj {}) }
+    invalidate(mut ui,TILE_HINT)
+}
+
+priv fn update_field_bounds(mut ui: Interface, st: Studio) needs { Mac } {
+    if !typing(ui) { return }
+    let item = field_target(ui,ui.field.kind)
+    if !item.box.valid() || ui.field.kind == "composer" && (!ui.layout.stage.valid() || listening(st) || ai_busy(st)) ||
+        ui.field.kind == "trackName" && ui.field.id != item.id {
+        unmount_field(mut ui)
+        return
+    }
+    let b = field_frame(ui,ui.field.kind,item.box,!st.ai.prompt.trim().is_empty())
+    if b != ui.field.box {
+        ui.field.box = b
+        ui.field.native.set_box(c"setFrame:",b.flipped(ui.main.height))
+    }
+}
+
+// Read the field editor, which can contain a newer value than its cell.
+// Keychain input stays in NSSecureTextField until Save is actually pressed.
+priv fn sync_text(mut ui: Interface, mut st: Studio) needs { Mac } {
+    if !typing(ui) || ui.field.kind == "secret" { return }
+    let text = field_contents(ui.field)
+    if text == ui.field.last { return }
+    ui.field.last = text.clone()
+    if ui.field.kind == "composer" {
+        st.ai.prompt = move text
+        invalidate(mut ui,TILE_PROMPT)
+    } else if ui.field.kind != "trackName" {
+        ui.panel.text = move text
+        ui.panel.message = ""
+        if ui.field.kind == "search" { collect_matches(mut ui.panel,st.library) }
+        if ui.field.kind == "chords" {
+            let count = chord_words(ui.panel.text).len()
+            fit_chords(mut ui.panel,count)
+        }
+        invalidate(mut ui,TILE_PANEL)
+    }
+}
+
+priv fn end_field(mut ui: Interface, mut st: Studio, submit: bool) needs { Mac } fails { Problem } {
+    sync_text(mut ui,mut st)
+    let rename = ui.field.kind == "trackName"
+    let id = ui.field.id.clone()
+    let text = ui.field.last.clone()
+    unmount_field(mut ui)
+    if submit && rename { change_channel(mut st.book,id,"trackName",text,0,st.library.catalog.items)? }
+}
+
+priv fn edit_text(ui: Interface, action: str) -> bool needs { Mac } {
+    let text = ui.field.native.get(c"currentEditor")
+    if text.nil() { return false }
+    match action {
+        "selectAll" => text.put(c"selectAll:",Obj {})
+        "cut" => if ui.field.kind != "secret" { text.put(c"cut:",Obj {}) }
+        "copy" => if ui.field.kind != "secret" { text.put(c"copy:",Obj {}) }
+        "paste" => text.put(c"paste:",Obj {})
+        "undo" => {
+            let manager = text.get(c"undoManager")
+            if manager.flag(c"canUndo") { manager.send(c"undo") }
+        }
+        "redo" => {
+            let manager = text.get(c"undoManager")
+            if manager.flag(c"canRedo") { manager.send(c"redo") }
+        }
+        _ => return false
+    }
+    true
+}

@@ -1,0 +1,44 @@
+namespace orbita
+
+test "Metal stage in Blood draws all four skies with live hit targets and 64 tracks" {
+    provide { std.Unsafe } { provide { Mac, Metal, MacMath, Disk } {
+        let outer = Mac.pool()
+        defer Mac.pop(outer)
+        let root = test_resources()
+        let catalog = instrument_list(root)?
+        let song = opening_song()?
+        let r = new_renderer(root)?
+        defer close_renderer(mut r)
+        assert r.count == 1764
+        let image = gpu_texture(r.device, BGRA8, 960, 540, 4, false, true)?
+        update_scene(mut r.scene, song, dict(), catalog.items, 1)
+        let seen: Set<u32> = Set.new()
+        for i in 0..4u64 {
+            let frame = Mac.pool()
+            defer Mac.pop(frame)
+            let ms = render_frame(mut r, image, Obj {}, 0.0, 0.0, Lens { mode: i }, "", true, true)?
+            assert ms >= 0.0 && r.scene.hits > 0
+            let pixels = read_frame(image)
+            assert pixels.len() == 960 * 540 * 4
+            let _ = seen.insert(strip_identity(pixels))
+        }
+        assert seen.len() == 4
+        let many = song.clone()
+        many.tracks.clear()
+        for i in 0..64u64 {
+            let t = song.tracks[i % 8].clone()
+            t.id.push("$i")
+            many.tracks.push(move t)
+        }
+        update_scene(mut r.scene, many, dict(), catalog.items, 2)
+        assert r.scene.active.len() == 64
+        let portrait = gpu_texture(r.device, BGRA8, 360, 640, 4, false, true)?
+        let _ = render_frame(mut r, portrait, Obj {}, 1.12, 1.0, Lens {}, many.tracks[0].id, true, true)?
+        assert r.frame.width == 360 && r.scene.hits > 0 && r.scene.hits <= STAGE_LIMIT
+        let _ = find_hit(r.scene, 0.0, 0.0)
+        let empty = Score {}
+        update_scene(mut r.scene, empty, dict(), catalog.items, 3)
+        let _ = render_frame(mut r, portrait, Obj {}, 0.0, 0.0, Lens {}, "", false, true)?
+        assert r.scene.hits == 0
+    } }
+}

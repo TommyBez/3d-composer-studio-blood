@@ -1,0 +1,55 @@
+namespace checks
+
+// Use the very bytes installed by make app. Only the parent (StudioLab)
+// has test code. No development key, preferences or session are required.
+priv fn check_release() needs { Audit } fails { Issue } {
+    let stage = temporary("launch")?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let .Ok(home) = try std.sys.Fs.resolve(stage) else { fail .Message("Cannot resolve the temporary home.") }
+    let app = "$home/Orbita.app"
+    copy_tree(APP,app,false)?
+    let _ = run("/usr/bin/codesign",["--verify","--deep","--strict",app.clone()])?
+    require(read("$APP/Contents/MacOS/Orbita")? == read("$app/Contents/MacOS/Orbita")?,
+            "Cannot verify the release executable.")?
+    folder("$home/tmp")?
+    let cmd = std.sys.command(LAB)
+    cmd.args = ["launch",home.clone()]
+    cmd.env = .Some(["HOME=$home","CFFIXED_USER_HOME=$home","TMPDIR=$home/tmp/","PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 40000000000
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { fail .Message("Could not run the launch check.") }
+    require(result.status is .Code { code: 0 },"Release launch failed.")?
+}
+
+priv fn test_key_location(app: str, working: str, source: str) needs { Audit } fails { Issue } {
+    let cmd = std.sys.command("$app/Contents/MacOS/Orbita")
+    cmd.cwd = working.clone()
+    cmd.args = ["verify-key",source.clone()]
+    let vars: Vec<str> = ["PATH=/usr/bin:/bin","HOME=$working","CFFIXED_USER_HOME=$working"]
+    if source == "env" { vars.push("AI_GATEWAY_API_KEY=orbita-test-env") }
+    cmd.env = .Some(move vars)
+    cmd.timeout_ns = 10000000000
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { fail .Message("Cannot test the development key location.") }
+    require(result.status is .Code { code: 0 },"Incorrect development key lookup ($source).")?
+}
+
+// All files and both environment values belong to the isolated test. The
+// working directory stands in for a folder containing a downloaded project.
+priv fn verify_key_lookup(stage: str) needs { Audit } fails { Issue } {
+    let .Ok(root) = try std.sys.Fs.resolve(stage) else { fail .Message("Cannot resolve the verification folder.") }
+    let working = "$root/Project"
+    let app = "$root/Orbita.app"
+    let installed = "$root/dist/Orbita.app"
+    folder(working)?
+    folder("$root/dist")?
+    if (try std.sys.Fs.write_atomic("$working/.env.local","AI_GATEWAY_API_KEY=orbita-test-project\n")).is_err() ||
+       (try std.sys.Fs.write_atomic("$root/.env.local","AI_GATEWAY_API_KEY='orbita-test-file'\n")).is_err() {
+        fail .Message("Cannot prepare the isolated credential fixtures.")
+    }
+    test_key_location(app,working,"none")?
+    if (try std.sys.Fs.rename(app,installed)).is_err() { fail .Message("Cannot stage the test app inside dist.") }
+    test_key_location(installed,working,"file")?
+    test_key_location(installed,working,"env")?
+    std.sys.Stdio.eprintln("Verified development key precedence and project isolation with dummy values.")
+}

@@ -1,0 +1,199 @@
+namespace orbita
+
+priv const GRID_TITLES: [str; 6] = ["1/4","1/8","1/8 T","1/16","1/16 T","1/32"]
+priv const GRID_STEPS: [f64; 6] = [1.0,0.5,0.3333333333333333,0.25,0.16666666666666666,0.125]
+priv const LENGTH_TITLES: [str; 6] = ["1/32","1/16","1/8","1/4","1/2","1"]
+priv const LENGTH_STEPS: [f64; 6] = [0.125,0.25,0.5,1.0,2.0,4.0]
+
+priv fn grid_title(step: f64) -> str {
+    for k in 0..6u64 { if (GRID_STEPS[k]-step).abs() < 0.00001 { return GRID_TITLES[k] } }
+    "1/16"
+}
+
+priv fn action_button(c: Canvas, mut hits: Vec<Target>, b: Box, target: str, title: str, primary: bool) needs { Paint } {
+    plate(c,b,9.0,if primary { LIME } else { RAISED },1.0,if primary { 0.0 } else { HAIR })
+    centered(c,title,b.inset(7.0,0.0),13.0,SEMI,if primary { WELL } else { BRIGHT })
+    hit(mut hits,b,target,title)
+}
+
+priv fn mixer(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface, b: Box) needs { Paint, MacMath } {
+    crop(c,b)
+    defer uncrop(c)
+    let first = hits.len()
+    let count = if b.h > 289.0 { 4u64 } else if b.h > 235.0 { 3u64 } else { 2u64 }
+    for i in 0..st.book.song.tracks.len() {
+        let col = rect(b.x+i.to_f64()*155.0-ui.scroll.mixer,b.y,154.0,b.h)
+        if col.right() < b.x || col.x >= b.right() { continue }
+        let t = st.book.song.tracks[i]
+        let ink = tint(t.color)
+        if st.book.selected == t.id { fill(c,col,ink,0.058) }
+        specify(mut hits,col,"selectTrack",t.id,i,"Select ${t.name}")
+        divider(c,col.right(),col.cy(),col.h)
+        let x = col.x + 14.0
+        part_art(c,st.library.catalog,t,rect(x,col.y+14.0,17.0,17.0))
+        label(c,t.name,rect(x+25.0,col.y+14.0,101.0,17.0),12.0,MEDIUM,ink)
+        let strip = rect(x,col.y+38.0,8.0,col.h-81.0)
+        gain_display(c,mut meters,strip,i,false,true,ink)
+        let fields = ["level","pan","reverb","delay"]
+        let titles = ["Level","Pan","Reverb","Delay"]
+        let values = [t.level,t.pan,t.reverb,t.delay]
+        let base = [0.7f64,0.5,0.16,0.0]
+        let height = ((strip.h+7.0)/count.to_f64()).min(39.0)
+        let y = strip.cy()-(height*count.to_f64()-7.0)*0.5
+        for k in 0..count {
+            let frame = rect(x+22.0,y+height*k.to_f64(),104.0,height-7.0)
+            knob(c,mut hits,ui,frame,t.id,fields[k],titles[k],values[k],base[k],ink)
+        }
+        mute_solo(c,mut hits,ui,t,x,col.bottom()-25.0)
+        let inspect = square(col.right()-25.0,col.bottom()-25.0,22.0)
+        icon(c,"slider.horizontal.3",inspect,13.0,QUIET)
+        specify(mut hits,inspect,"inspectTrack",t.id,i,"Track controls")
+    }
+    fit_hits(mut hits,first,b)
+    draw_scroll(c,mut hits,ui,Viewport {
+        key: "scrollMixer", label: "Mixer channels", area: b, vertical: false
+        extra: 155.0*st.book.song.tracks.len().to_f64()-b.w, step: 155.0
+    })
+}
+
+priv fn note_strip(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface, b: Box) needs { Paint } {
+    let .Some(i) = selected_index(st.book) else { return }
+    let track = st.book.song.tracks[i]
+    let w = st.book.workspace
+    let y = b.cy()
+    let ink = tint(track.color)
+    fill(c,b,DESK,1.0)
+    thin_rule(c,b.x,b.y,b.w)
+    disc(c,b.x+19.5,y,7.0,ink,1.0)
+    let count = st.book.selection.len()
+    let width = text_width(c,track.name,12.0,MEDIUM).ceil().min(190.0).min(b.w*0.21)
+    label(c,track.name,rect(b.x+34.0,b.y,width,b.h),12.0,MEDIUM,BRIGHT)
+    let x = b.x+45.0+width
+    divider(c,x,y,13.0)
+    x += 12.0
+    if count == 0 {
+        let prompt = if w.pen { "Click to draw · Drag the edge to resize" } else { "Double-click to add a note · Drag to select" }
+        label(c,prompt,rect(x,b.y,b.right()-x-16.0,b.h),11.5,REGULAR,QUIET)
+        return
+    }
+    for n in track.notes {
+        if !st.book.selection.contains(n.id) { continue }
+        let pitch = if count == 1 { pitch_name(n.pitch) } else { "$count notes" }
+        let pw = (pitch.len().to_f64()*6.68).ceil()+1.0
+        digits(c,pitch,rect(x,b.y,pw,b.h),11.0,MEDIUM,QUIET,-1)
+        x += pw+11.0
+        let remove = square(b.right()-27.5,y,23.0)
+        glyph(c,mut hits,ui,remove,"deleteNotes","trash",12.0,QUIET)
+        digits(c,"${n.velocity}",square(b.right()-62.0,y,24.0),11.0,MEDIUM,QUIET,0)
+        let rail = rect(b.right()-185.0,y-8.0,100.0,16.0)
+        fader(c,mut hits,ui,slider("velocity",track.id,rail,"Velocity",n.velocity.to_f64(),88.0,1.0,127.0,8.0),ink,false)
+        right_label(c,"Velocity",rect(rail.x-65.0,b.y,54.0,b.h),11.5,REGULAR,QUIET)
+        let end = rail.x-68.0
+        if count == 1 && ui.grid.pitched {
+            let wave = square(end-12.0,y,24.0)
+            icon(c,"waveform.path",wave,14.0,if n.expression.is_some() { LIME } else { QUIET })
+            specify(mut hits,wave,"expression",n.id,i,"Edit pitch and pressure")
+            end -= 35.0
+        }
+        if end-x > 40.0 { label(c,"${short_number(n.length)} beats",rect(x,b.y,end-x,b.h),11.5,REGULAR,QUIET) }
+        break
+    }
+}
+
+priv fn editor_tabs(c: Canvas, mut hits: Vec<Target>, book: Book, ui: Interface) needs { Paint } {
+    let area = ui.layout.editor
+    let x = area.x+14.0
+    let ids = ["arrangement","piano","mixer"]
+    let names = ["Arrangement","Piano Roll","Mixer"]
+    let icons = ["rectangle.split.3x1","pianokeys","slider.vertical.3"]
+    let widths = [120.0f64,100.0,72.0]
+    let piano = if selected_index(book) is .Some(i) { book.song.tracks[i].take.is_none() } else { false }
+    for i in 0..3u64 {
+        let active = ids[i] == book.workspace.tab
+        let enabled = i != 1 || piano
+        let width = if area.w > 705.0 || active { widths[i] } else { 34.0 }
+        let b = rect(x,area.y+8.5,width,27.0)
+        if active || enabled && hot(ui,b) { round_box(c,b,7.0,WHITE,if active { 0.085 } else { 0.055 }) }
+        let ink = if !enabled { 0x45464c } else if active { BRIGHT } else { QUIET }
+        icon(c,icons[i],square(x+17.0,b.cy(),16.0),12.0,ink)
+        if width > 40.0 { label(c,names[i],rect(x+32.0,b.y,width-38.0,b.h),12.5,MEDIUM,ink) }
+        if enabled { hit(mut hits,b,ids[i],command_tip(ui,ids[i])) }
+        x += width+5.0
+    }
+}
+
+priv fn editor_tools(c: Canvas, mut hits: Vec<Target>, book: Book, ui: Interface) needs { Paint, MacMath } {
+    let area = ui.layout.editor
+    let w = book.workspace
+    let x = area.right()-25.0
+    let y = area.y+22.0
+    let close = square(x,y,22.0)
+    icon(c,"xmark",close,12.0,QUIET)
+    hit(mut hits,close,"editor","Close editor (E)")
+    let expand = if w.hide_stage { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
+    glyph(c,mut hits,ui,square(x-29.0,y,26.0),"expand",expand,13.0,QUIET)
+    if w.tab == "mixer" { return }
+    x -= 51.0
+    divider(c,x,y,16.0)
+    if area.w > 625.0 {
+        for k in 0..2u64 {
+            let frame = square(x-21.5-k.to_f64()*91.0,y,23.0)
+            icon(c,if k == 0 { "plus.magnifyingglass" } else { "minus.magnifyingglass" },frame,13.0,QUIET)
+            hit(mut hits,frame,if k == 0 { "zoomIn" } else { "zoomOut" },if k == 0 { "Zoom in" } else { "Zoom out" })
+        }
+        let rail = rect(x-96.0,y-8.0,58.0,16.0)
+        fader(c,mut hits,ui,slider("zoom","",rail,"Timeline zoom",MacMath.log2(w.zoom),0.0,0.0,4.0,7.0),QUIET,false)
+        x -= 134.0
+        divider(c,x,y,16.0)
+    }
+    if w.tab == "piano" {
+        let text = grid_title(w.quantize)
+        let length = if text.len() > 4 { 43.0f64 } else { 30.0f64 }
+        let measure = rect(x-length-10.0,y-12.0,length,24.0)
+        digits(c,text,measure,11.0,MEDIUM,BRIGHT,0)
+        hit(mut hits,measure,"gridSize","Grid spacing")
+        x -= length+25.0
+        glyph(c,mut hits,ui,square(x,y,24.0),"snap","circle.grid.2x2",13.0,if w.snap { LIME } else { QUIET })
+        glyph(c,mut hits,ui,square(x-29.0,y,24.0),"quantize","square.grid.3x3.topleft.filled",13.0,QUIET)
+        glyph(c,mut hits,ui,square(x-58.0,y,24.0),"pen","pencil",14.0,if w.pen { LIME } else { QUIET })
+        if area.w > 888.0 {
+            let note = rect(x-133.0,y-12.0,57.0,24.0)
+            icon(c,"music.note",square(note.x+8.0,y,14.0),11.0,BRIGHT)
+            label(c,"Length",rect(note.x+21.0,note.y,37.0,24.0),11.0,REGULAR,BRIGHT)
+            hit(mut hits,note,"noteLength","New note length")
+        }
+    } else {
+        let length = rect(x-99.0,y-12.5,92.0,25.0)
+        icon(c,"metronome",square(length.x+12.0,y,16.0),12.0,QUIET)
+        centered(c,"${book.song.chords.len()} bars",rect(length.x+22.0,length.y,51.0,25.0),12.0,MEDIUM,QUIET)
+        symbol(c,"chevron.down",square(length.right()-11.0,y,13.0),8.5,SEMI,QUIET)
+        hit(mut hits,length,"harmony","Loop length and harmony")
+    }
+}
+
+priv fn score_editor(c: Canvas, mut hits: Vec<Target>, mut meters: Vec<LevelMeter>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let e = ui.layout.editor
+    let w = st.book.workspace
+    fill(c,e,SHELL,1.0)
+    let bar = rect(e.x,e.y-4.0,e.w,9.0)
+    if !w.hide_stage {
+        let lit = hot(ui,bar) || ui.drag.target.action == "resizeEditor"
+        fill(c,rect(e.x,e.y,e.w,1.0),if lit { LIME } else { WHITE },if lit { 0.65 } else { HAIR })
+        round_box(c,rect(e.cx()-19.0,e.y-1.0,38.0,3.0),1.5,WHITE,if lit { 0.62 } else { 0.24 })
+        hits.push(Target { box: bar, action: "resizeEditor", value: e.h })
+    }
+    editor_tabs(c,mut hits,st.book,ui)
+    editor_tools(c,mut hits,st.book,ui)
+    thin_rule(c,e.x,e.y+44.0,e.w)
+    let body = editor_body(e)
+    if w.tab == "mixer" { mixer(c,mut hits,mut meters,st,ui,body); return }
+    if st.book.song.tracks.is_empty() {
+        centered(c,"Start with a sound",rect(body.x,body.cy()-35.0,body.w,22.0),17.0,SEMI,BRIGHT)
+        action_button(c,mut hits,rect(body.cx()-144.0,body.cy(),130.0,34.0),"add","Add instrument",true)
+        action_button(c,mut hits,rect(body.cx()-6.0,body.cy(),148.0,34.0),"library","Browse examples",false)
+        return
+    }
+    draw_grid(c,mut hits,st,ui.grid,ui.drag)
+    draw_scrollers(c,mut hits,ui)
+    if w.tab == "piano" { note_strip(c,mut hits,st,ui,rect(e.x,e.bottom()-33.0,e.w,33.0)) }
+}

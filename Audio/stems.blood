@@ -1,0 +1,89 @@
+namespace audio
+
+// Exclusive offline tap. Track lanes pass through the same compression,
+// protection and latency as the master. The last lane carries shared effects.
+priv const CAPACITY: u64 = 4096
+priv const HISTORY: u64 = BLOCK + LATENCY
+
+@repr(C) @derive(Copy)
+pub struct Stems {
+    count: u64 = 0
+    history: std.ffi.MutPtr<[f32; 2]> = std.ffi.MutPtr.null<[f32; 2]>()
+    samples: std.ffi.MutPtr<f32> = std.ffi.MutPtr.null<f32>()
+    subtotal: std.ffi.MutPtr<[f32; 2]> = std.ffi.MutPtr.null<[f32; 2]>()
+}
+
+priv fn make_stems(tracks: u64) -> std.ffi.MutPtr<Stems> needs { Heap, std.Unsafe } {
+    if tracks == 0 || tracks > SLOTS { return std.ffi.MutPtr.null<Stems>() }
+    owned(Stems {
+        count: tracks, history: reserve<[f32; 2]>(tracks * HISTORY)
+        samples: reserve<f32>((tracks + 1) * CAPACITY * 2), subtotal: reserve<[f32; 2]>(BLOCK)
+    })
+}
+
+priv fn close_stems(handle: std.ffi.MutPtr<Stems>) needs { Heap, std.Unsafe } {
+    if handle.is_null() { return }
+    let tap = handle.read()
+    dispose(tap.history)
+    dispose(tap.samples)
+    dispose(tap.subtotal)
+    dispose(handle)
+}
+
+pub fn Stems.clear(tap: Stems, n: u64) needs { Silence, std.Unsafe } {
+    for lane in 0..((tap.count+1)*2) {
+        let _ = Silence.zero(tap.samples.add(lane*CAPACITY).raw(), 0, n*4)
+    }
+}
+
+pub fn Stems.record(tap: Stems, track: u64, dry: [[f32; 2]; 512], n: u64) needs { std.Unsafe } {
+    if tap.count == 0 { return }
+    let start = track * HISTORY + LATENCY
+    for i in 0..n {
+        let previous = if track == 0 { [0.0f32; 2] } else { tap.subtotal.read_at(i) }
+        tap.history.write_at(start+i, [dry[i][0] - previous[0], dry[i][1] - previous[1]])
+        tap.subtotal.write_at(i, dry[i])
+    }
+}
+
+pub fn Stems.finish(tap: Stems, offset: u64, n: u64, mix: [f32; 1024],
+                    curve: [f32; 512], protection: [f32; 512]) needs { std.Unsafe } {
+    if tap.count == 0 { return }
+    let sum = [[0.0f64; 2]; 512]
+    for track in 0..tap.count {
+        let history = tap.history.add(track * HISTORY)
+        let samples = tap.samples.add(track * CAPACITY * 2 + offset)
+        for i in 0..n {
+            let pair = history.read_at(LATENCY+i)
+            history.write_at(LATENCY+i, [pair[0] * curve[i], pair[1] * curve[i]])
+        }
+        for i in 0..n {
+            let pair = history.read_at(i)
+            let l = pair[0] * protection[i]
+            let r = pair[1] * protection[i]
+            samples.write_at(i, l)
+            samples.write_at(CAPACITY+i, r)
+            sum[i][0] += l.to_f64()
+            sum[i][1] += r.to_f64()
+        }
+        for i in 0..LATENCY { history.write_at(i, history.read_at(n+i)) }
+    }
+    // Include f32 rounding residue in the stereo return for a clean null test.
+    let wet = tap.samples.add(tap.count * CAPACITY * 2 + offset)
+    for i in 0..n {
+        wet.write_at(i, (mix[i].to_f64() - sum[i][0]).to_f32())
+        wet.write_at(CAPACITY+i, (mix[n+i].to_f64() - sum[i][1]).to_f32())
+    }
+}
+
+pub fn stems_create(count: u32) -> std.ffi.MutPtr<Stems> needs { Heap, std.Unsafe } { make_stems(count.to_u64()) }
+
+pub fn stems_free(handle: std.ffi.MutPtr<Stems>) needs { Heap, std.Unsafe } { close_stems(handle) }
+
+pub fn stems_channel(handle: std.ffi.MutPtr<Stems>, index: u32, right: bool) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    if handle.is_null() { return std.ffi.Ptr.null<f32>() }
+    let tap = handle.read()
+    if index.to_u64() > tap.count { return std.ffi.Ptr.null<f32>() }
+    let side: u64 = if right { 1 } else { 0 }
+    std.ffi.Ptr.as_const(tap.samples.add((index.to_u64() * 2 + side) * CAPACITY))
+}

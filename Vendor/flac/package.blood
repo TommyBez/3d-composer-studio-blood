@@ -1,0 +1,4 @@
+// Offline subset of https://github.com/anomalyco/blood/tree/v0.0.22/pkg/flac
+// MIT, Anomaly. flac, header, decode and subframe are unchanged.
+// bits and stream omit the writer, predict includes only fixed_prediction.
+Package { name: "flac", caps: [] }

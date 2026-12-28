@@ -1,0 +1,73 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct ArchiveRecord {
+    id: str
+    model: str
+    edits: Option<Vec<str>> = .None
+    passed: Option<bool> = .None
+}
+
+priv fn replay_record(lab: Lab, record: ArchiveRecord) -> bool needs { Engine, std.Unsafe } fails { Problem } {
+    let .Some(edits) = record.edits else { fail .Notice("No complete response") }
+    let task = record.id
+    let original = initial_score(task,lab.library.catalog.items)?
+    let result = propose(original,lab.library.catalog.items,"",[],edits)?
+    identify(mut result.session)
+    validate(result.session,lab.library.catalog.items)?
+    if task == "odd" || task == "duet" || task == "song" {
+        let name = "$task-${std.text.replace(record.model,"/","-")}.wav"
+        let mix = bounce(result.session,lab.library.catalog.items,lab.bank.raw,Obj {},1,true,Obj {})?
+        lab_wav(mix,lab.out.child(name))?
+    }
+    conforms(task,original,result,edits,lab.library.catalog.items)
+}
+
+priv fn replay(lab: Lab) needs { Engine, std.Unsafe } fails { Problem } {
+    let files = file_manager().two(c"contentsOfDirectoryAtPath:error:",lab.records.get(c"path"),Obj {})
+    let scores = Map.new<str,u64>()
+    let rows = 0u64
+    for i in 0..files.count() {
+        let name = files.at(i).text()
+        if !(name.starts_with("compose-") || name.starts_with("challenge-")) || !name.ends_with(".jsonl") { continue }
+        let text = lab_text(lab.records.child(name))?
+        for line in text.split("\n") {
+            if line.trim().is_empty() { continue }
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let .Ok(record) = (try std.json.decode<ArchiveRecord>(line)) else { fail .Notice("Invalid row in $name.") }
+            rows += 1
+            let model = record.model
+            match try replay_record(lab,record) {
+                .Ok(ok) => if ok {
+                    let passed = scores.get_cloned_str(model) ?? 0
+                    scores.insert(model.clone(),passed+1)
+                } else { report("Mismatch ${record.id} $model") }
+                .Err(err) => report("Failed ${record.id} $model ${explanation(err)}")
+            }
+        }
+    }
+    if rows != 94 { fail .Notice("Expected 94 archived composer responses. Received $rows.") }
+    let models = scores.keys()
+    models.sort()
+    for model in models { report("$model ${scores.get_cloned_str(model) ?? 0}") }
+}
+
+priv fn check_quality(lab: Lab) needs { Mac } fails { Problem } {
+    let rows = read_lab<Vec<ArchiveRecord>>(lab.records.child("quality.json"))?
+    if rows.len() != 14 { fail .Notice("Expected fourteen comparison cases.") }
+    let passed = 0u64
+    for row in rows {
+        let original = initial_score(row.id,lab.library.catalog.items)?
+        let edits = row.edits.clone() ?? []
+        let selected = if track_index(original,"b").is_some() { "b" } else { "" }
+        let ok = if (try propose(original,lab.library.catalog.items,selected,[],edits)) is .Ok(plan) {
+            conforms(row.id,original,plan,edits,lab.library.catalog.items)
+        } else { false }
+        if row.passed != .Some(ok) { fail .Notice("Unexpected quality result for ${row.id}.") }
+        if ok { passed += 1 }
+        else { report("Mismatch ${row.id} ${row.model}") }
+    }
+    report("Archived quality $passed / ${rows.len()}")
+}
+

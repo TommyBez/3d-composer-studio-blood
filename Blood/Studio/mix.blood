@@ -1,0 +1,96 @@
+namespace orbita
+
+priv const VOCAL_STYLES: [str; 5] = ["original","natural","bright","deep","choir"]
+
+priv fn mix_value(mut b: Book, id: str, key: str, value: f64, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let next = controls_only(mut b.song)
+    let label = key.clone()
+    if id.is_empty() {
+        match key {
+            "master" => { next.master = value; label = "master volume" }
+            "swing" => next.swing = value
+            "humanize" => next.humanize = value
+            "duck" => { next.duck = value; label = "kick ducking" }
+            "bpm" => { next.bpm = value; label = "tempo" }
+            _ => return
+        }
+    } else {
+        let .Some(i) = track_index(next,id) else { return }
+        if key == "level" { label = "volume" }
+        if (try adjust_parameter(mut next.tracks[i],key,value)) is .Err(e) { fail .Notice(reason(e)) }
+    }
+    commit_controls(mut b,move next,label,"$id/$key",catalog)?
+}
+
+priv fn toggle_channel(mut b: Book, id: str, mute: bool, exclusive: bool, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    let .Some(i) = track_index(b.song,id) else { return }
+    let next = controls_only(mut b.song)
+    if mute {
+        next.tracks[i].mute = !next.tracks[i].mute
+        if next.tracks[i].mute { next.tracks[i].solo = false }
+    } else {
+        next.tracks[i].solo = !next.tracks[i].solo
+        if next.tracks[i].solo { next.tracks[i].mute = false }
+        if exclusive { for j in 0..next.tracks.len() { if j != i { next.tracks[j].solo = false } } }
+    }
+    commit_controls(mut b,move next,if mute { "mute" } else { "solo" },"",catalog)?
+}
+
+priv fn change_channel(mut b: Book, id: str, action: str, text: str, index: u64, catalog: [Instrument])
+    needs { Mac } fails { Problem } {
+    let .Some(i) = track_index(b.song,id) else { return }
+    let next = b.song.clone()
+    let label = ""
+    let group = ""
+    match action {
+        "trackName" => {
+            if text.trim().is_empty() { return }
+            next.tracks[i].name = limit_text(text,128)
+            label = "rename track"
+        }
+        "tint" => {
+            next.tracks[i].color = index.to_i64()
+            label = "track color"
+        }
+        "trackUp" | "trackDown" => {
+            if action == "trackUp" && i > 0 { next.tracks.swap(i,i-1) }
+            if action == "trackDown" && i+1 < next.tracks.len() { next.tracks.swap(i,i+1) }
+            label = "reorder tracks"
+        }
+        "clipStart" | "clipGain" | "setEffect" => {
+            let .Some(source) = next.tracks[i].take else { return }
+            let take = source.clone()
+            let step = if index == 0 { 1.0f64 } else { -1.0f64 }
+            if action == "clipStart" {
+                take.start = (take.start+step*note_grid(b).max(0.0625)).clamp(0.0,(beats(next)-0.25).max(0.0))
+                label = "clip start"
+            } else if action == "clipGain" {
+                take.trim = .Some(((take.trim ?? 0.0)+step).clamp(-36.0,24.0))
+                label = "clip gain"
+                group = "trim-$id"
+            } else {
+                if index >= 5 { return }
+                take.style = VOCAL_STYLES[index]
+                label = "vocal effect"
+            }
+            next.tracks[i].take = .Some(move take)
+        }
+        _ => return
+    }
+    commit_change(mut b,move next,label,group,catalog)?
+}
+
+priv fn note_action(mut b: Book, action: str, catalog: [Instrument]) needs { Mac } fails { Problem } {
+    if !b.workspace.editor || b.workspace.tab != "piano" { return }
+    match action {
+        "selectAll" => all_notes(mut b)
+        "copy" | "cut" => {
+            b.clipboard = chosen_notes(b)
+            if action == "cut" { delete_notes(mut b,"",catalog)? }
+        }
+        "paste" | "duplicateNotes" => paste_notes(mut b,action == "duplicateNotes",catalog)?
+        "deleteNotes" => delete_notes(mut b,"",catalog)?
+        "quantize" => transform_notes(mut b,"quantize",0,0,false,"",catalog)?
+        _ => {}
+    }
+}

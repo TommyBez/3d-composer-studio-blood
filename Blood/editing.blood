@@ -1,0 +1,356 @@
+namespace orbita
+
+// Only the vocal preset crosses this boundary. Raw takes remain in their
+// native document and are reattached by id after the transaction succeeds.
+@derive(std.Json)
+priv struct Draft {
+    session: Score
+    voices: Map<str, str> = Map.new()
+    subject: Option<str> = .None
+    actions: Vec<Instruction> = []
+}
+
+@derive(std.Json)
+priv struct Instruction { kind: str, mode: str = "" }
+
+@derive(std.Json)
+priv struct Request {
+    session: Score
+    voices: Map<str, str>
+    selected: str
+    selection: Vec<str>
+    changes: Vec<str>
+}
+
+priv fn real(text: str, low: f64, high: f64) -> f64 fails { ScoreError } {
+    let value = std.num.parse_f64(text) ?? std.f64.NAN
+    if !(low <= value && value <= high) { fail .Invalid }
+    value
+}
+
+priv fn whole(text: str, low: i64, high: i64) -> i64 fails { ScoreError } {
+    let value = std.num.parse_i64(text) ?? std.i64.MIN
+    if !(low <= value && value <= high) { fail .Invalid }
+    value
+}
+
+priv fn size(words: [str], n: u64) fails { ScoreError } {
+    if words.len() != n { fail .Invalid }
+}
+
+priv fn meter(text: str) -> Meter fails { ScoreError } {
+    let parts = text.split("/")
+    size(parts, 2)?
+    let numerator = whole(parts[0], 1, 16)?
+    let denominator = whole(parts[1], 2, 16)?
+    if denominator != 2 && denominator != 4 && denominator != 8 && denominator != 16 { fail .Invalid }
+    Meter { numerator, denominator }
+}
+
+priv fn set_meter(mut s: Score, next: Meter) {
+    let ratio = bar_span(next) / bar_span(s.meter)
+    if ratio != 1.0 {
+        for t in mut s.tracks {
+            for n in mut t.notes {
+                n.at *= ratio
+                n.length *= ratio
+            }
+        }
+    }
+    s.meter = next
+}
+
+priv fn transpose(mut draft: Draft, target: str, catalog: [Instrument]) fails { ScoreError } {
+    let old = parse_chord(draft.session.chords[0])?
+    let next = parse_chord(target)?
+    let offset = delta(next.root - old.root)
+    for t in mut draft.session.tracks {
+        if draft.voices.contains(t.id) || instrument(catalog, t.sound)?.range.is_none() { continue }
+        for note in mut t.notes { note.pitch = std.num.clamp(note.pitch + offset, 0, 127) }
+    }
+    for label in mut draft.session.chords { label = chord_name(parse_chord(label)?, offset) }
+}
+
+priv fn reharmonize(mut draft: Draft, labels: [str], catalog: [Instrument]) fails { ScoreError } {
+    if labels.is_empty() || labels.len() > BAR_LIMIT { fail .Invalid }
+    let old: Vec<Chord> = []
+    let next: Vec<Chord> = []
+    let normalized: Vec<str> = []
+    for c in draft.session.chords { old.push(parse_chord(c)?) }
+    for c in labels {
+        let value = parse_chord(c)?
+        normalized.push(chord_name(value, 0))
+        next.push(move value)
+    }
+    let span = bar_span(draft.session.meter)
+    let limit = labels.len().to_f64() * span
+    for t in mut draft.session.tracks {
+        t.notes.retain { n => n.at < limit }
+        if draft.voices.contains(t.id) || instrument(catalog, t.sound)?.range.is_none() { continue }
+        for n in mut t.notes {
+            let bar = (n.at / span).to_u64()
+            let source = bar % old.len()
+            if draft.session.chords[source] != normalized[bar] {
+                n.pitch = adapt(n.pitch, old[source], next[bar])
+            }
+        }
+    }
+    draft.session.chords = move normalized
+}
+
+priv fn adjust_parameter(mut t: Track, key: str, value: f64) fails { ScoreError } {
+    match key {
+        "low" => t.low = value
+        "high" => t.high = value
+        "width" => t.width = value
+        "level" => t.level = value
+        "pan" => t.pan = value
+        "tone" => t.tone = value
+        "reverb" => t.reverb = value
+        "delay" => t.delay = value
+        "attack" => t.attack = value
+        "release" => t.release = value
+        "motion" => t.motion = value
+        "touch" => t.touch = value
+        "phaser" => t.phaser = value
+        "rotary" => t.rotary = value
+        "drive" => t.drive = value
+        _ => fail .Invalid
+    }
+}
+
+priv fn parameter(mut t: Track, key: str, text: str) fails { ScoreError } {
+    let v = match key {
+        "low" | "high" => real(text, -12.0, 12.0)?
+        "width" => real(text, 0.0, 200.0)? / 100.0
+        _ => real(text, 0.0, 100.0)? / 100.0
+    }
+    adjust_parameter(mut t, key, v)?
+}
+
+priv struct Focus { id: str, selection: Set<str> }
+@derive(Copy)
+priv struct Region { bars: i64, span: f64, bpm: f64 }
+
+priv fn edit_notes(mut track: Track, op: str, words: [str], loop_info: Region, focus: Focus) fails { ScoreError } {
+    if words.len() < 3 || words.len() > 6 { fail .Invalid }
+    let selected = words.len() == 4
+    if selected && (words[3] != "selected" || track.id != focus.id || focus.selection.len() == 0) { fail .Invalid }
+    let at = 0.0
+    let pitch = -1i64
+    if words.len() >= 5 {
+        let bar = whole(words[3], 1, loop_info.bars)? - 1
+        let tick = real(words[4], 0.0, loop_info.span * 4.0)?
+        if tick >= loop_info.span * 4.0 { fail .Invalid }
+        at = bar.to_f64() * loop_info.span + tick / 4.0
+        if words.len() == 6 { pitch = parse_pitch(words[5])? }
+    }
+    let count = 0u64
+    for n in mut track.notes {
+        if selected && !focus.selection.contains(n.id) { continue }
+        if words.len() >= 5 && ((n.at - at).abs() >= 0.0002 || (pitch >= 0 && n.pitch != pitch)) { continue }
+        count += 1
+        match op {
+            "transpose" => n.pitch += whole(words[2], -48, 48)?
+            "velocity" => n.velocity = whole(words[2], 1, 127)?
+            _ => articulate(mut n, words[2], loop_info.bpm)?
+        }
+    }
+    if count == 0 || (selected && count != focus.selection.len()) { fail .Invalid }
+    if op == "transpose" { sort_notes(mut track) }
+}
+
+priv fn edit_track(mut d: Draft, op: str, words: [str], catalog: [Instrument], focus: Focus) fails { ScoreError } {
+    if words.len() < 2 { fail .Invalid }
+    let id = words[1].clone()
+    let .Some(index) = track_index(d.session, id) else { fail .Invalid }
+    if op == "remove" {
+        size(words, 2)?
+        if (try d.session.tracks.remove(index)).is_err() { fail .Invalid }
+        let _ = d.voices.remove(id)
+        d.subject = .None
+        return
+    }
+    d.subject = .Some(id.clone())
+    let audio = d.voices.contains(id)
+    let loop_info = Region { bars: d.session.chords.len().to_i64(), span: bar_span(d.session.meter), bpm: d.session.bpm }
+    match op {
+        "mute" | "unmute" | "solo" => {
+            size(words, 2)?
+            d.session.tracks[index].mute = op == "mute"
+            if op != "unmute" { d.session.tracks[index].solo = op == "solo" }
+        }
+        "part" | "add" => {
+            if audio || words.len() < 3 { fail .Invalid }
+            let kit = instrument(catalog, d.session.tracks[index].sound)?.family == "Drum kits"
+            let notes = notation(words[2..], d.session.chords, loop_info.span, op == "part", kit)?
+            if op == "part" { d.session.tracks[index].notes = move notes }
+            else {
+                if d.session.tracks[index].notes.len() + notes.len() > PART_LIMIT { fail .TooLong }
+                d.session.tracks[index].notes.append_move(move notes)
+            }
+            sort_notes(mut d.session.tracks[index])
+        }
+        "clear" => {
+            if audio || words.len() < 3 || words.len() > 4 { fail .Invalid }
+            let first = whole(words[2], 1, loop_info.bars)?
+            let last = if words.len() == 4 { whole(words[3], first, loop_info.bars)? } else { first }
+            let a = (first - 1).to_f64() * loop_info.span
+            let b = last.to_f64() * loop_info.span
+            d.session.tracks[index].notes.retain { n => n.at < a || n.at >= b }
+        }
+        "transpose" | "gesture" | "velocity" => {
+            if audio || (op != "velocity" && instrument(catalog, d.session.tracks[index].sound)?.range.is_none()) {
+                fail .Invalid
+            }
+            edit_notes(mut d.session.tracks[index], op, words, loop_info, focus)?
+        }
+        _ => {
+            size(words, 3)?
+            parameter(mut d.session.tracks[index], op, words[2])?
+        }
+    }
+}
+
+priv fn select_instrument(mut d: Draft, words: [str], catalog: [Instrument]) fails { ScoreError } {
+    size(words, 3)?
+    let name = std.text.ascii_lower_str(words[2])
+    let next = instrument(catalog, name)?
+    if track_index(d.session, words[1]) is .Some(i) {
+        if d.voices.contains(words[1]) { fail .Invalid }
+        let old = instrument(catalog, d.session.tracks[i].sound)?
+        change_sound(mut d.session.tracks[i], old, next)
+    } else {
+        let n = d.session.tracks.len()
+        if n >= TRACK_LIMIT { fail .TooManyTracks }
+        d.session.tracks.push(channel(words[1], next, n.to_i64()))
+    }
+    d.subject = .Some(words[1].clone())
+}
+
+priv fn select_vocal(mut d: Draft, words: [str]) fails { ScoreError } {
+    if words.len() < 2 || words.len() > 3 { fail .Invalid }
+    let style = words[words.len() - 1].clone()
+    match style {
+        "original" | "natural" | "bright" | "deep" | "choir" => {}
+        _ => fail .Invalid
+    }
+    let found = ""
+    for t in d.session.tracks {
+        if d.voices.contains(t.id) && (words.len() == 2 || words[1] == t.id) { found = t.id.clone() }
+    }
+    if found.is_empty() { fail .NoVocal }
+    d.voices.insert(found.clone(), move style)
+    d.subject = .Some(move found)
+}
+
+priv fn edit_line(mut draft: Draft, line: str, catalog: [Instrument], focus: Focus) fails { ScoreError } {
+    let words = std.text.split_whitespace(line)
+    if words.is_empty() { return }
+    let op = std.text.ascii_lower_str(words[0])
+    match op {
+        "play" | "pause" | "stop" | "rewind" | "undo" | "redo" | "stoplistening" => {
+            size(words, 1)?
+            draft.actions.push(Instruction { kind: op.clone() })
+        }
+        "title" => {
+            let text = ""
+            for i in 1..words.len() {
+                if i > 1 { text.push(" ") }
+                text.push(words[i])
+            }
+            draft.session.title = limit_text(text, 160)
+        }
+        "bpm" => {
+            size(words, 2)?
+            draft.session.bpm = real(words[1], 30.0, 260.0)?
+        }
+        "meter" => {
+            size(words, 2)?
+            set_meter(mut draft.session, meter(words[1])?)
+        }
+        "key" => {
+            size(words, 2)?
+            transpose(mut draft, words[1], catalog)?
+        }
+        "chords" => reharmonize(mut draft, words[1..], catalog)?
+        "swing" | "humanize" | "duck" | "master" => {
+            size(words, 2)?
+            let value = real(words[1], 0.0, 100.0)? / 100.0
+            match op {
+                "swing" => draft.session.swing = value
+                "humanize" => draft.session.humanize = value
+                "duck" => draft.session.duck = value
+                _ => draft.session.master = value
+            }
+        }
+        "record" | "hum" => {
+            size(words, 2)?
+            match words[1] {
+                "melody" | "rhythm" | "bass" | "vocal" =>
+                    draft.actions.push(Instruction { kind: op.clone(), mode: words[1].clone() })
+                _ => fail .Invalid
+            }
+        }
+        "vocal" => select_vocal(mut draft, words)?
+        "unsolo" => {
+            size(words, 1)?
+            for t in mut draft.session.tracks { t.solo = false }
+        }
+        "track" => select_instrument(mut draft, words, catalog)?
+        _ => edit_track(mut draft, op, words, catalog, focus)?
+    }
+}
+
+priv fn transact(move request: Request, catalog: [Instrument]) -> Draft fails { ScoreError } {
+    if request.changes.len() > 512 { fail .TooLarge }
+    let bytes = 0u64
+    for change in request.changes { bytes += change.len() }
+    if bytes > 320000 { fail .TooLarge }
+    if request.session.chords.is_empty() || request.session.chords.len() > BAR_LIMIT { fail .Invalid }
+    let subject: Option<str> = if request.selected.is_empty() { .None } else { .Some(request.selected.clone()) }
+    let focus = Focus { id: request.selected.clone(), selection: Set.new() }
+    for id in request.selection { let _ = focus.selection.insert(id.clone()) }
+    let draft = Draft { session: move request.session, voices: move request.voices, subject: move subject }
+    for line in request.changes {
+        edit_line(mut draft, line, catalog, focus)?
+        let count = 0u64
+        for t in draft.session.tracks { count += t.notes.len() }
+        if count > NOTE_LIMIT { fail .TooLong }
+    }
+    let recording = false
+    for action in draft.actions {
+        if (action.kind == "undo" || action.kind == "redo") && request.changes.len() != 1 { fail .History }
+        if action.kind == "record" || action.kind == "hum" {
+            if recording { fail .Capture }
+            recording = true
+        }
+    }
+    for track in mut draft.session.tracks {
+        if track.take is .Some(clip) && draft.voices.get_view(track.id) is .Some(style) {
+            let take = clip.clone()
+            take.style = style.to_owned()
+            track.take = .Some(move take)
+        }
+    }
+    if draft.session.title.is_empty() { fail .Invalid }
+    let span = beats(draft.session)
+    for t in draft.session.tracks {
+        if !valid_id(t.id) { fail .Invalid }
+        for n in t.notes {
+            if !valid_note(n.at, n.length, n.pitch, n.velocity, span) { fail .Invalid }
+        }
+    }
+    draft
+}
+
+priv fn valid_id(id: [u8]) -> bool {
+    if id.is_empty() || id.len() > 48 { return false }
+    for c in id { if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false } }
+    true
+}
+
+priv fn valid_note(at: f64, length: f64, pitch: i64, velocity: i64, span: f64) -> bool {
+    pitch >= 0 && pitch <= 127 && velocity >= 1 && velocity <= 127 &&
+        at >= 0.0 && at < span && length > 0.0 && length <= 4096.0
+}

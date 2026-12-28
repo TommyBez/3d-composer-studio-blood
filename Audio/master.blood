@@ -1,0 +1,143 @@
+namespace audio
+
+// Stereo-linked limiter. Only the detector upsamples, so quiet passages are
+// delayed by six milliseconds without changing any of their sample words.
+priv const TAPS: u64 = 16
+priv const LATENCY: u64 = 288
+priv const CEILING: f32 = 0.824
+priv const SMOOTH: u64 = (LATENCY - TAPS) / 2
+priv const QUEUE: u64 = LATENCY + TAPS + 1
+
+priv fn kernel(phase: f32) -> [f32; 16] needs { Math } {
+    let weights = [0.0f32; 16]
+    let sum = 0.0f32
+    for i in 0..TAPS {
+        let x = (i.to_f32() - 8.0 + phase) * (TAU * 0.5)
+        let edge = x / 8.0
+        let window = 0.42 + 0.5 * Math.cos(edge) + 0.08 * Math.cos(2.0 * edge)
+        weights[i] = Math.sin(x) / x * window
+        sum += weights[i]
+    }
+    for w in mut weights { w /= sum }
+    weights
+}
+
+@derive(Copy)
+priv struct Average {
+    history: [f32; 136] = [0.0; 136], cursor: u64 = 0, sum: f64 = 0.0
+}
+priv fn Average.value(a: Average) -> f32 { (a.sum * (1.0 / SMOOTH.to_f64())).to_f32() }
+priv fn Average.push(mut a: Average, x: f32) -> f32 {
+    a.sum += x.to_f64() - a.history[a.cursor].to_f64()
+    a.history[a.cursor] = x
+    a.cursor = (a.cursor + 1) % SMOOTH
+    a.value()
+}
+
+@derive(Copy)
+pub struct Master {
+    filters: [[f32; 16]; 3], overshoot: f32
+    lines: [[f32; 800]; 2] = [[0.0; 800]; 2]
+    attenuation: f32 = 0.0, release: f32
+    pending: [(u64, f32); 305]
+    front: u64 = 0, count: u64 = 0, frame: u64 = 0
+    smoothing: [Average; 2] = [Average {}; 2], calm: u64 = 272
+    buffer: [f32; 1024] = [0.0; 1024]
+}
+
+pub fn Master.new() -> Master needs { Math } {
+    let filters = [kernel(0.25), kernel(0.5), kernel(0.75)]
+    let peak = 1.0f32
+    for filter in filters {
+        let sum = 0.0f32
+        for weight in filter { sum += weight.abs() }
+        peak = peak.max(sum)
+    }
+    Master { filters, pending: [(0, 0.0); 305], overshoot: peak * 1.0001, release: pole(0.073, RATE) }
+}
+
+pub fn Master.clear(mut m: Master) {
+    m.lines = [[0.0; 800]; 2]
+    m.attenuation = 0.0
+    m.count = 0
+    m.front = 0
+    m.calm = 0
+    m.smoothing = [Average {}; 2]
+}
+
+// Six simultaneous interpolators, four consecutive sample times per lane.
+priv fn Master.peaks(m: Master, frame: u64) -> simd<f32, 4> {
+    let at = LATENCY + frame
+    let peak = splat(0.0)
+    for channel in 0..2u64 {
+        let values = [splat(0.0); 3]
+        for i in 0..TAPS {
+            let x = load4(m.lines[channel], at - i)
+            for phase in 0..3u64 {
+                values[phase] = values[phase] + splat(m.filters[phase][i]) * x
+            }
+        }
+        let current = load4(m.lines[channel], at)
+        peak = std.simd.f32x4.max(peak, std.simd.f32x4.abs(current))
+        for value in values { peak = std.simd.f32x4.max(peak, std.simd.f32x4.abs(value)) }
+    }
+    peak
+}
+
+// The queue holds only decreasing peaks. A smaller peak can still need
+// protection after the strongest one leaves the look-ahead window.
+priv fn Master.gain(mut m: Master, peak: f32) -> f32 {
+    if m.count > 0 && m.pending[m.front].0 == m.frame {
+        m.front = (m.front + 1) % QUEUE
+        m.count -= 1
+    }
+    if peak > CEILING {
+        let needed = 1.0 - CEILING / peak
+        while m.count > 0 && m.pending[(m.front + m.count - 1) % QUEUE].1 <= needed { m.count -= 1 }
+        m.pending[(m.front + m.count) % QUEUE] = (m.frame.wrapping_add(LATENCY + TAPS), needed)
+        m.count += 1
+    }
+    m.frame = m.frame.wrapping_add(1)
+    let target: f32 = if m.count > 0 { m.pending[m.front].1 } else { 0.0 }
+    m.attenuation = (m.attenuation * m.release).max(target)
+    if m.attenuation < 1e-8 { m.attenuation = 0.0 }
+    m.calm = if m.attenuation > 0.0 { 0 } else { std.num.min(m.calm + 1, 2 * SMOOTH) }
+    let ramp = m.smoothing[0].push(m.attenuation)
+    1.0 - m.smoothing[1].push(ramp)
+}
+
+pub fn Master.render(mut m: Master, count: u64, mut curve: [f32; 512]) {
+    let loudest = 0.0f32
+    for channel in 0..2u64 {
+        for i in 0..count { m.lines[channel][LATENCY + i] = m.buffer[channel * count + i] }
+        for i in (LATENCY + 1 - TAPS)..(LATENCY + count) {
+            loudest = loudest.max(m.lines[channel][i].abs())
+        }
+    }
+    let peaks = [0.0f32; 512]
+    let quiet = true
+    if loudest * m.overshoot > CEILING {
+        let at = 0u64
+        while at < count {
+            store4(m.peaks(at), mut peaks, at)
+            at += 4
+        }
+        for i in 0..count {
+            if peaks[i] > CEILING { quiet = false
+                break }
+        }
+    }
+    if quiet && m.calm == 2 * SMOOTH {
+        let gain = 1.0 - m.smoothing[1].value()
+        for i in 0..count { curve[i] = gain }
+        m.frame = m.frame.wrapping_add(count)
+    } else {
+        for i in 0..count { curve[i] = m.gain(peaks[i]) }
+    }
+    for c in 0..2u64 {
+        for i in 0..count { m.buffer[c*count+i] = m.lines[c][i] * curve[i] }
+        for i in 0..LATENCY { m.lines[c][i] = m.lines[c][count+i] }
+    }
+}
+
+pub fn latency() -> u32 { LATENCY.to_u32() }

@@ -1,0 +1,91 @@
+namespace factory
+
+priv const RATE: u64 = 44100
+priv const UP: u64 = 147
+priv const DOWN: u64 = 160
+priv const HALF: u64 = 1600
+
+priv fn bessel_i0(z: f64) -> f64 {
+    let v = z*z*0.25
+    let term = 1.0f64
+    let sum = term
+    for i in 1..40u64 {
+        term *= v/(i*i).to_f64()
+        sum += term
+        if term < 1e-17*sum { break }
+    }
+    sum
+}
+
+// Unity-gain, zero-phase Kaiser-windowed sinc. The only two source
+// rates in the locked catalogue are 48 kHz and 44.1 kHz.
+priv fn resampling_kernel() -> Vec<f64> {
+    let kernel = Vec.filled(HALF*2+1,0.0f64)
+    let sum = 0.0f64
+    let scale = bessel_i0(5.0)
+    for i in 0..kernel.len() {
+        let t = i.to_f64()-HALF.to_f64()
+        let x = PI*t/DOWN.to_f64()
+        let u = t/HALF.to_f64()
+        let sinc = if i == HALF { 1.0f64 } else { std.f64.sin(x)/x }
+        let tap = sinc*bessel_i0(5.0*(1.0-u*u).sqrt())/scale
+        kernel[i] = tap
+        sum += tap
+    }
+    for k in mut kernel { k *= UP.to_f64()/sum }
+    move kernel
+}
+
+priv fn resample(input: [f64], channels: u64, kernel: [f64]) -> Vec<f64> {
+    let count = input.len()/channels
+    let size = (count*UP+DOWN-1)/DOWN
+    let result = Vec.filled(size*channels,0.0f64)
+    for k in 0..size {
+        let center = k*DOWN
+        let first = if center > HALF { (center-HALF+UP-1)/UP } else { 0u64 }
+        let last = std.num.min(count,(center+HALF)/UP+1)
+        let a = 0.0f64
+        let b = 0.0f64
+        if channels == 1 {
+            for j in first..last { a += input[j]*kernel[center+HALF-j*UP] }
+            result[k] = a
+        } else {
+            for j in first..last {
+                let w = kernel[center+HALF-j*UP]
+                a += input[2*j]*w
+                b += input[2*j+1]*w
+            }
+            result[2*k] = a
+            result[2*k+1] = b
+        }
+    }
+    move result
+}
+
+// Second-order Butterworth at 22 Hz. Run before resampling, with a
+// separate delay line per microphone and zero history for each take.
+priv fn clean(move source: pcm.Sound, stereo: bool, kernel: [f64]) -> Vec<f64> {
+    let channels = if stereo { source.channels } else { 1u64 }
+    let frames = source.data.len()/source.channels
+    let k = std.f64.tan(PI*22.0/source.rate.to_f64())
+    let p = (2.0f64).sqrt()*k
+    let b0 = 1.0/(1.0+p+k*k)
+    let a1 = 2.0*(k*k-1.0)*b0
+    let a2 = (1.0-p+k*k)*b0
+    let out = Vec.filled(frames*channels,0.0f64)
+    for channel in 0..channels {
+        let z1 = 0.0f64
+        let z2 = 0.0f64
+        for frame in 0..frames {
+            let at = frame*source.channels+channel
+            let sample = source.data[at]
+            if channels != source.channels { sample = (sample+source.data[at+1])*0.5 }
+            let x = sample.to_f64()
+            let y = b0*x+z1
+            z1 = -2.0*b0*x-a1*y+z2
+            z2 = b0*x-a2*y
+            out[frame*channels+channel] = y
+        }
+    }
+    if source.rate == RATE { move out } else { resample(out,channels,kernel) }
+}

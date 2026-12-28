@@ -1,0 +1,214 @@
+namespace vocal
+
+// Split-radix FFT adapted from Takuya Ooura's transform in WORLD (M. Morise,
+// copyright 2012, see LICENSE.txt). All lengths here count interleaved
+// doubles. A real transform uses n slots and a complex transform uses 2n.
+priv struct Roots {
+    table: Vec<f64> = []
+    first: Vec<f64> = []
+}
+
+priv fn roots(n: u64) -> Roots needs { World } {
+    let count = n/4
+    let half = count/2
+    let delta = (PI/4.0)/half.to_f64()
+    let diagonal = World.cos(delta*half.to_f64())
+    let w = zeros(count)
+    w[0] = 1.0
+    w[1] = diagonal
+    w[2] = 0.5/World.cos(delta*2.0)
+    w[3] = 0.5/World.cos(delta*6.0)
+    let j = 4u64
+    while j < half {
+        let u = World.direction(delta*j.to_f64())
+        let v = World.direction(3.0*delta*j.to_f64())
+        w[j] = u.cosine
+        w[j+1] = u.sine
+        w[j+2] = v.cosine
+        w[j+3] = -v.sine
+        j += 4
+    }
+    // Smaller butterflies index the same circle at twice the stride.
+    let length = half
+    let from = 0u64
+    while length > 2 {
+        let start = from+length
+        length /= 2
+        w[start] = 1.0
+        w[start+1] = diagonal
+        if length == 4 {
+            w[start+2] = w[from+4]
+            w[start+3] = w[from+5]
+        } else if length > 4 {
+            w[start+2] = 0.5/w[from+4]
+            w[start+3] = 0.5/w[from+6]
+            j = 4
+            while j < length {
+                for k in 0..4u64 { w[start+j+k] = w[from+2*j+k] }
+                j += 4
+            }
+        }
+        from = start
+    }
+    // The first pass interpolates odd roots between neighboring even
+    // positions. Save these values once instead of recalculating per frame.
+    let expanded = zeros(count)
+    expanded[0] = 1.0
+    expanded[1] = diagonal
+    let previous = [1.0f64,0.0,1.0,0.0]
+    j = 4
+    while j < count {
+        if j%8 == 0 {
+            for k in 0..4u64 {
+                previous[k] = w[j/2+k]
+                expanded[j+k] = previous[k]
+            }
+        } else {
+            for k in 0..4u64 {
+                let next = if j+4 < count { w[(j+4)/2+k] } else if k < 2 { diagonal } else { -diagonal }
+                expanded[j+k] = w[2+k/2]*(previous[k]+next)
+            }
+        }
+        j += 4
+    }
+    Roots { table: move w, first: move expanded }
+}
+
+priv fn section(mut a: [f64], w: [f64], rotated: bool) {
+    let n = a.len()
+    let end = w.len()
+    if n == 16 {
+        if rotated { rotated_eight(mut a,w[end-8..]) } else { radix_eight(mut a,w[end-8..]) }
+        return
+    }
+    if n == 32 {
+        if rotated { rotated_sixteen(mut a,w[end-32..]) } else { radix_sixteen(mut a,w[end-8..]) }
+        return
+    }
+    if rotated { rotated_four(mut a,w[end-n..]) } else { radix_four(mut a,w[end-n/2..]) }
+    split_four(mut a,w,rotated)
+}
+
+priv fn split_four(mut a: [f64], w: [f64], rotated: bool) {
+    let quarter = a.len()/4
+    for i in 0..4u64 {
+        section(mut a[quarter*i..quarter*(i+1)],w,i == 1 || (i == 3 && rotated))
+    }
+}
+
+priv fn complex_fft(mut a: [f64], weights: Roots) {
+    radix_four(mut a,weights.first)
+    split_four(mut a,weights.table,false)
+    // Decimation in frequency leaves the complex bins in bit-reversed order.
+    let count = a.len()/2
+    let shift = std.u64.leading_zeros(count)+1
+    for i in 0..count {
+        let j = std.u64.reverse_bits(i) >> shift
+        if i >= j { continue }
+        let re = a[i*2]
+        let im = a[i*2+1]
+        a[i*2] = a[j*2]
+        a[i*2+1] = a[j*2+1]
+        a[j*2] = re
+        a[j*2+1] = im
+    }
+}
+
+priv struct Transform {
+    n: u64
+    real: Roots
+    complex: Roots = Roots {}
+    cosine: Vec<f64>
+    buffer: Vec<f64>
+}
+
+priv fn transform(n: u64) -> Transform needs { World } {
+    assert n >= 64 && (n & (n-1)) == 0
+    let count = n/4
+    let half = count/2
+    let delta = (PI/4.0)/half.to_f64()
+    let c = zeros(count)
+    c[0] = World.cos(delta*half.to_f64())
+    c[half] = 0.5*c[0]
+    for j in 1..half {
+        let v = World.direction(delta*j.to_f64())
+        c[j] = 0.5*v.cosine
+        c[count-j] = 0.5*v.sine
+    }
+    Transform { n, real: roots(n), cosine: move c, buffer: zeros(n) }
+}
+
+priv fn real_pairs(mut a: [f64], c: [f64], backward: bool) {
+    let n = a.len()
+    for i in 1..n/4 {
+        let j = 2*i
+        let k = n-j
+        let r = 0.5-c[n/4-i]
+        let v = if backward { -c[i] } else { c[i] }
+        let x = a[j]-a[k]
+        let y = a[j+1]+a[k+1]
+        let re = std.f64.fma(r,x,-v*y)
+        let im = std.f64.fma(r,y,v*x)
+        a[j] -= re
+        a[j+1] -= im
+        a[k] += re
+        a[k+1] -= im
+    }
+}
+
+priv fn real_fft(mut a: [f64], weights: Roots, c: [f64]) {
+    complex_fft(mut a,weights)
+    real_pairs(mut a,c,false)
+    let nyquist = a[0]-a[1]
+    a[0] += a[1]
+    a[1] = nyquist
+}
+
+priv fn forward(mut p: Transform, signal: [f64], mut out: [Complex]) {
+    let n = p.n
+    assert signal.len() <= n && out.len() > n/2
+    for i in 0..n { p.buffer[i] = if i < signal.len() { signal[i] } else { 0.0 } }
+    real_fft(mut p.buffer.slice_mut(0,n),p.real,p.cosine)
+    out[0] = Complex { re: p.buffer[0] }
+    for i in 1..n/2 { out[i] = Complex { re: p.buffer[2*i], im: -p.buffer[2*i+1] } }
+    out[n/2] = Complex { re: p.buffer[1] }
+}
+
+priv fn inverse(mut p: Transform, bins: [Complex], mut out: [f64]) {
+    let n = p.n
+    assert bins.len() > n/2 && out.len() >= n
+    p.buffer[1] = 0.5*(bins[0].re-bins[n/2].re)
+    p.buffer[0] = bins[0].re-p.buffer[1]
+    for i in 1..n/2 {
+        p.buffer[2*i] = bins[i].re
+        p.buffer[2*i+1] = -bins[i].im
+    }
+    real_pairs(mut p.buffer.slice_mut(0,n),p.cosine,true)
+    for i in 0..n/2 { p.buffer[2*i+1] = -p.buffer[2*i+1] }
+    complex_fft(mut p.buffer.slice_mut(0,n),p.real)
+    for i in 0..n/2 {
+        out[2*i] = 2.0*p.buffer[2*i]
+        out[2*i+1] = -2.0*p.buffer[2*i+1]
+    }
+}
+
+priv fn minimum_phase(mut p: Transform, log_spectrum: [f64], mut out: [Complex]) needs { World } {
+    let n = p.n
+    if p.complex.table.is_empty() {
+        p.complex = roots(2*n)
+        p.buffer = zeros(2*n)
+    }
+    for i in 0..n { p.buffer[i] = log_spectrum[if i <= n/2 { i } else { n-i }] }
+    real_fft(mut p.buffer.slice_mut(0,n),p.real,p.cosine)
+    p.buffer[n] = p.buffer[1]
+    p.buffer[1] = -0.0
+    for i in 2..n { p.buffer[i] *= 2.0 }
+    for i in n+1..2*n { p.buffer[i] = 0.0 }
+    complex_fft(mut p.buffer,p.complex)
+    for i in 0..n/2+1 {
+        let gain = World.exp(p.buffer[2*i]/n.to_f64())
+        let phase = -p.buffer[2*i+1]/n.to_f64()
+        let v = World.direction(phase)
+        out[i] = Complex { re: gain*v.cosine, im: gain*v.sine }
+    }
+}

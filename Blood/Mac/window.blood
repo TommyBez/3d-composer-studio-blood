@@ -1,0 +1,204 @@
+namespace orbita
+
+priv fn register_views() needs { Mac, AppKit } {
+    if !cls(c"OrbitaApplicationDelegate").nil() { return }
+    let type = Mac.alloc_class(cls(c"NSObject"), c"OrbitaApplicationDelegate", 0)
+    install(type, c"windowShouldClose:", AppKit.close().raw(), c"B@:@")
+    install(type, c"applicationShouldTerminate:", AppKit.quit().raw(), c"Q@:@")
+    install(type, c"application:openURLs:", AppKit.open().raw(), c"v@:@@")
+    install(type, c"activateCommand:", AppKit.command().raw(), c"v@:@")
+    install(type, c"refreshScreen:", AppKit.pulse().raw(), c"v@:@")
+    Mac.register(type)
+    let view = Mac.alloc_class(cls(c"NSView"), c"OrbitaWorkspace", 0)
+    install(view, c"mouseExited:", AppKit.mouse_exit().raw(), c"v@:@")
+    install(view, c"acceptsFirstResponder", AppKit.accepts().raw(), c"B@:")
+    install(view, c"acceptsFirstMouse:", AppKit.mouse().raw(), c"B@:@")
+    install(view, c"draggingEntered:", AppKit.enter().raw(), c"Q@:@")
+    install(view, c"performDragOperation:", AppKit.drop().raw(), c"B@:@")
+    Mac.register(view)
+    register_controls()
+}
+
+priv fn app_delegate(inbox: Obj, testing: bool) -> Obj needs { Paint, AppKit } {
+    let a = app()
+    let policy = sel(c"setActivationPolicy:")
+    let _ = AppKit.policy(imp(a, policy), a, policy, if testing { 1 } else { 0 })
+    register_views()
+    let delegate = make(c"OrbitaApplicationDelegate")
+    delegate.attach(c"inbox", inbox)
+    a.put(c"setDelegate:", delegate)
+    a.put(c"setAppearance:", cls(c"NSAppearance").one(c"appearanceNamed:", ns("NSAppearanceNameDarkAqua")))
+    delegate
+}
+
+priv struct Display {
+    window: Obj = Obj {}
+    view: Obj = Obj {}
+    clock: Obj = Obj {}
+    surface: Obj = Obj {}
+    renderer: Renderer = Renderer {}
+    width: f64 = 0.0, height: f64 = 0.0, scale: f64 = 1.0
+    bounds: Box = Box {}
+    screen_hz: u64 = 0
+    wait_ms: f64 = 0.0, encode_ms: f64 = 0.0
+    frame: u64 = 0
+    epoch: f64 = 0.0
+    last: f64 = 0.0
+    anchor: f64 = 0.0
+    anchor_beat: f64 = 0.0
+    last_frame: u32 = 0
+    was_playing: bool = false
+    lens: Lens = Lens {}
+    focus: str = ""
+    needs_frame: bool = true
+}
+
+priv fn window_frame(projection: bool, testing: bool) -> Box needs { Mac } {
+    let visible = screen().rect(c"visibleFrame")
+    if projection {
+        let w = (visible.w * 0.8).clamp(800.0, 1400.0)
+        return rect(0.0, 0.0, w, w * 9.0 / 16.0)
+    }
+    if testing { return rect(0.0, 0.0, 1440.0, 900.0) }
+    rect(0.0, 0.0, (visible.w - 70.0).clamp(1100.0,1580.0), (visible.h - 58.0).clamp(690.0,956.0))
+}
+
+priv fn init_view(type: std.ffi.CStr, bounds: Box) -> Obj needs { Mac } {
+    let view = alloc(type)
+    let s = sel(c"initWithFrame:")
+    Mac.getr(imp(view, s), view, s, bounds).auto()
+}
+
+priv fn make_window(delegate: Obj, projection: bool, testing: bool) -> Obj needs { Paint, AppKit } fails { Problem } {
+    let box = window_frame(projection, testing)
+    let a = alloc(c"NSWindow")
+    let s = sel(c"initWithContentRect:styleMask:backing:defer:")
+    let win = AppKit.window(imp(a, s), a, s, box, 0x800f, 2, false)
+    if win.nil() { fail .Notice("Could not open Orbita.") }
+    win.set_flag(c"setReleasedWhenClosed:", false)
+    win.set_pair(c"setMinSize:", if projection { xy(384.0,216.0) } else { xy(1050.0,674.0) })
+    win.put(c"setTitle:", ns(if projection { "Orbita · Stage" } else { "Orbita" }))
+    win.set_int(c"setTitleVisibility:", 1)
+    win.set_flag(c"setTitlebarAppearsTransparent:", true)
+    if !projection {
+        win.set_int(c"setToolbarStyle:", 3)
+        let toolbar = alloc(c"NSToolbar").one(c"initWithIdentifier:", ns("OrbitaTransport")).auto()
+        toolbar.set_int(c"setDisplayMode:", 2)
+        win.put(c"setToolbar:", toolbar)
+    } else { win.attach(c"projection", number(1)) }
+    win.put(c"setBackgroundColor:", color(0x141418, 1.0))
+    win.set_flag(c"setMovableByWindowBackground:", false)
+    win.set_flag(c"setAcceptsMouseMovedEvents:", true)
+    win.set_int(c"setCollectionBehavior:", 132)
+    win.put(c"setDelegate:", delegate)
+    let view = init_view(c"OrbitaWorkspace", box)
+    view.set_flag(c"setWantsLayer:", true)
+    view.set_flag(c"setAccessibilityElement:", true)
+    view.put(c"setAccessibilityRole:", ns("AXGroup"))
+    view.put(c"setAccessibilityLabel:", ns(if projection { "Stage" } else { "Orbita" }))
+    view.attach(c"inbox", delegate.attached(c"inbox"))
+    view.put(c"registerForDraggedTypes:", objects([ns("public.file-url")]))
+    win.put(c"setContentView:", view)
+    if !projection {
+        // Follow the visible rectangle on resize and when the window resigns key.
+        let area = alloc(c"NSTrackingArea")
+        let init = sel(c"initWithRect:options:owner:userInfo:")
+        let flags = 0x01u64 | 0x20 | 0x200
+        view.put(c"addTrackingArea:",AppKit.tracking(imp(area,init),area,init,Box {},flags,view,Obj {}).auto())
+    }
+    win.send(c"center")
+    if !testing && !projection { let _ = win.query(c"setFrameAutosaveName:", ns("Orbita Blood")) }
+    win.auto()
+}
+
+priv fn open_display(delegate: Obj, root: Obj, projection: bool, testing: bool) -> Display
+    needs { Paint, AppKit, Metal, std.Unsafe } fails { Problem } {
+    let renderer = new_renderer(root)?
+    let .Ok(win) = try make_window(delegate, projection, testing) else {
+        close_renderer(mut renderer)
+        fail .Notice("Could not open the studio window.")
+    }
+    let view = win.get(c"contentView")
+    let layer = cls(c"CAMetalLayer").get(c"layer")
+    layer.put(c"setDevice:", renderer.device)
+    layer.set_int(c"setPixelFormat:", BGRA8)
+    layer.set_flag(c"setFramebufferOnly:", true)
+    layer.set_flag(c"setOpaque:", true)
+    let colors = Graphics.space(Graphics.srgb().read())
+    layer.put(c"setColorspace:", colors)
+    Graphics.release_space(colors)
+    view.get(c"layer").put(c"addSublayer:", layer)
+    let link = view.two(c"displayLinkWithTarget:selector:", delegate, Obj { raw: sel(c"refreshScreen:") })
+    link.put2(c"addToRunLoop:forMode:", cls(c"NSRunLoop").get(c"mainRunLoop"), AppKit.common().read())
+    let d = Display {
+        window: win.keep(), view, surface: layer.keep(), clock: link.keep(), renderer: move renderer, epoch: AppKit.now()
+    }
+    d
+}
+
+priv fn present_window(d: Display, testing: bool) needs { Mac } {
+    if testing { d.window.put(c"orderBack:", Obj {}) }
+    else {
+        d.window.put(c"makeKeyAndOrderFront:", Obj {})
+        app().set_flag(c"activateIgnoringOtherApps:", true)
+    }
+    let _ = d.window.query(c"makeFirstResponder:", d.view)
+}
+
+priv fn close_display(mut d: Display) needs { Mac } {
+    d.clock.send(c"invalidate")
+    d.clock.clear()
+    d.surface.send(c"removeFromSuperlayer")
+    d.surface.clear()
+    d.window.put(c"setDelegate:", Obj {})
+    d.window.send(c"close")
+    d.window.clear()
+    close_renderer(mut d.renderer)
+    d = Display {}
+}
+
+priv fn measure_display(mut d: Display) -> bool needs { Mac } {
+    let frame = d.view.rect(c"bounds")
+    let scale = d.window.double(c"backingScaleFactor").clamp(1.0,4.0)
+    if d.width == frame.w && d.height == frame.h && d.scale == scale { return false }
+    d.width = frame.w
+    d.height = frame.h
+    d.scale = scale
+    d.needs_frame = true
+    true
+}
+
+priv fn begin_layers() needs { Mac } {
+    let transaction = cls(c"CATransaction")
+    transaction.send(c"begin")
+    transaction.set_flag(c"setDisableActions:", true)
+}
+priv fn commit_layers() needs { Mac } { cls(c"CATransaction").send(c"commit") }
+
+priv fn projection_window(mut ui: Interface, st: Studio) needs { Desktop, std.Unsafe } fails { Problem } {
+    if !ui.projection.window.nil() {
+        present_window(ui.projection,st.testing)
+        return
+    }
+    ui.projection = open_display(ui.delegate,st.library.root,true,st.testing)?
+    let screens = cls(c"NSScreen").get(c"screens")
+    let home = ui.main.window.get(c"screen")
+    let external = false
+    if !st.testing && screens.count() > 1 {
+        for i in 0..screens.count() {
+            let other = screens.at(i)
+            if other == home { continue }
+            let frame = other.rect(c"visibleFrame")
+            let width = (frame.w*0.8).min(1400.0)
+            let size = xy(width,width*9.0/16.0)
+            ui.projection.window.set_pair(c"setContentSize:",size)
+            ui.projection.window.set_pair(c"setFrameOrigin:",xy(frame.cx()-size.x/2.0,frame.cy()-size.y/2.0))
+            external = true
+            break
+        }
+    }
+    present_window(ui.projection,st.testing)
+    if external { ui.projection.window.put(c"toggleFullScreen:",Obj {}) }
+    ui.frame_due = true
+}
+

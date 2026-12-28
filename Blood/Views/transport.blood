@@ -1,0 +1,145 @@
+namespace orbita
+
+priv fn song_key(s: Score) -> str {
+    let .Ok(chord) = try parse_chord(s.chords[0]) else { return "C" }
+    let small = false
+    let big = false
+    for degree in chord.intervals { if degree == 3 { small = true }; if degree == 4 { big = true } }
+    let name = spelling(chord.root)
+    if small && !big { name.push("m") }
+    name
+}
+
+priv fn time_labels(b: Book) -> (str, str, str) {
+    let beat = 4.0 / b.song.meter.denominator.to_f64()
+    let pos = (b.position / beat).max(0.0)
+    let bars = pos.to_i64() / b.song.meter.numerator + 1
+    let pulse = pos.to_i64() % b.song.meter.numerator + 1
+    let step = ((pos - pos.floor()) * beat * 4.0).to_i64() + 1
+    (if bars < 10 { "0$bars" } else { "$bars" }, "$pulse", "$step")
+}
+
+priv fn hot(ui: Interface, b: Box) -> bool { b.contains(ui.mouse) && ui.panel.kind.is_empty() }
+
+priv fn glyph(c: Canvas, mut list: Vec<Target>, ui: Interface, b: Box, action: str, name: str, size: f64, rgb: u32)
+    needs { Paint } {
+    if hot(ui,b) { round_box(c, b, 7.0, WHITE, 0.075) }
+    icon(c, name, b, size, rgb)
+    hit(mut list, b, action, command_tip(ui, action))
+}
+
+priv fn divider(c: Canvas, x: f64, y: f64, height: f64) needs { Graphics } {
+    fill(c, rect(x.round(),(y-height/2.0).round(),1.0,height), WHITE, HAIR)
+}
+
+priv fn thin_rule(c: Canvas, x: f64, y: f64, width: f64) needs { Graphics } {
+    fill(c, rect(x,y.round(),width,1.0), WHITE, HAIR)
+}
+
+priv fn clock_face(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface, b: Box, compact: bool)
+    needs { Paint } {
+    plate(c, b, 9.0, WELL, 1.0, 0.055)
+    let bar = b.x + (if compact { 9.0f64 } else { 14.0f64 })
+    let (a,d,f) = time_labels(st.book)
+    let extra = if a.len() >= 3 || d.len() > 1 { 5.0f64 } else { 0.0f64 }
+    let size = if extra > 0.0 { 12.5f64 } else { 15.0f64 }
+    let y = b.cy()
+    digits(c, a, rect(bar-2.0,b.y,22.0+extra,b.h),size,SEMI,BRIGHT,0)
+    digits(c, ".", square(bar+26.0,y,14.0),size,SEMI,GHOST,0)
+    digits(c, d, square(bar+38.0,y,17.0),size,SEMI,BRIGHT,0)
+    digits(c, ".", square(bar+49.0,y,14.0),size,SEMI,GHOST,0)
+    digits(c, f, square(bar+60.0,y,14.0),size,SEMI,QUIET,0)
+    let x = bar + (if compact { 73.0f64 } else { 80.0f64 })
+    divider(c,x,y,17.0)
+    let tempo = rect(x+1.0,b.y+2.0,if compact { 69.0f64 } else { 81.0f64 },b.h-4.0)
+    let bpm = short_number(st.book.song.bpm)
+    let w = text_width(c,bpm,15.0,SEMI).min(tempo.w-8.0)
+    if w+27.0 > tempo.w-4.0 { centered(c,bpm,tempo,14.0,SEMI,BRIGHT) }
+    else {
+        label(c,bpm,rect(tempo.cx()-w/2.0-12.0,tempo.y,w+1.0,tempo.h),15.0,SEMI,BRIGHT)
+        label(c,"BPM",rect(tempo.cx()+w/2.0-8.0,tempo.y+2.5,26.0,tempo.h),9.5,SEMI,QUIET)
+    }
+    hits.push(Target { box: tempo, action: "tempo", value: st.book.song.bpm, tip: "Drag to adjust tempo, click to type" })
+    divider(c,tempo.right(),y,17.0)
+    let signature = rect(tempo.right()+1.0,tempo.y,if compact { b.right()-tempo.right()-1.0 } else { 52.0f64 },tempo.h)
+    centered(c,meter_name(st.book.song.meter),signature,14.0,MEDIUM,BRIGHT)
+    hit(mut hits,signature,"meter","Time signature")
+    if !compact {
+        divider(c,signature.right(),y,17.0)
+        let key = rect(signature.right()+1.0,tempo.y,b.right()-signature.right()-1.0,tempo.h)
+        centered(c,song_key(st.book.song),key,14.0,MEDIUM,BRIGHT)
+        hit(mut hits,key,"harmony",command_tip(ui,"harmony"))
+    }
+}
+
+priv fn transport_bar(c: Canvas, mut hits: Vec<Target>, st: Studio, ui: Interface) needs { Paint, MacMath } {
+    let b = ui.layout.top
+    let w = b.w
+    let compact = w < 1210.0
+    fill(c,b,DESK,1.0)
+    thin_rule(c,0.0,65.0,w)
+    let y = 33.0f64
+    let start = if compact { 90.0f64 } else { 97.0f64 }
+    let rail = ui.layout.rail.max(256.0)
+    brand(c, rect(start,21.0,22.0,24.0))
+    let song = st.book.song
+    let width = text_width(c,song.title,14.5,SEMI).min(rail-start-64.0)
+    label(c,song.title,rect(start+32.0,0.0,width+0.5,66.0),14.5,SEMI,BRIGHT)
+    icon(c,"chevron.down",square(start+width+46.0,y,17.0),10.0,QUIET)
+    let help = if !st.book.document.nil() { st.book.document.path() }
+        else if st.jobs.recovery.blocked { "Recovery unavailable · save your project manually" }
+        else if !st.jobs.recovery.saved { "Saving session…" } else { "Automatic recovery enabled" }
+    hit(mut hits,rect(start,9.0,rail-start-6.0,48.0),"project",help)
+    divider(c,rail,y,26.0)
+    let x = rail + (if compact { 23.0f64 } else { 28.0f64 })
+    let state = st.book.workspace
+    glyph(c,mut hits,ui,square(x,y,28.0),"tracks","sidebar.left",15.0,if state.tracks { LIME } else { QUIET })
+    glyph(c,mut hits,ui,square(x+30.0,y,28.0),"editor","rectangle.bottomthird.inset.filled",16.0,if state.editor { LIME } else { QUIET })
+    glyph(c,mut hits,ui,square(x+60.0,y,28.0),"inspector","sidebar.right",15.0,if state.inspector { LIME } else { QUIET })
+    let left = x + 74.0
+    if w > 1200.0 {
+        divider(c,x+86.0,y,20.0)
+        for i in 0..2u64 {
+            let frame = square(x+110.0+i.to_f64()*29.0,y,29.0)
+            let sym = if i == 0 { "arrow.uturn.backward" } else { "arrow.uturn.forward" }
+            if (i == 0 && st.book.before.is_empty()) || (i == 1 && st.book.after.is_empty()) {
+                icon(c,sym,frame,14.0,0x4d4e54)
+            } else { glyph(c,mut hits,ui,frame,if i == 0 { "undo" } else { "redo" },sym,14.0,QUIET) }
+        }
+        left = x + 154.0
+    }
+    let export = rect(w-(if compact { 120.0f64 } else { 126.0f64 }),17.0,108.0,33.0)
+    plate(c,export,9.0,if hot(ui,export) { 0x34363b } else { 0x25272c },1.0,0.12)
+    icon(c,"square.and.arrow.up",square(export.x+21.0,y,18.0),13.0,BRIGHT)
+    label(c,"Export",rect(export.x+36.0,17.0,46.0,33.0),12.5,SEMI,BRIGHT)
+    symbol(c,"chevron.down",square(export.x+89.0,y,16.0),9.0,BOLD,QUIET)
+    hit(mut hits,export,"export",command_tip(ui,"export"))
+    let right = export.x - (if compact { 19.0f64 } else { 25.0f64 })
+    glyph(c,mut hits,ui,square(right,y,30.0),"settings","gearshape",16.0,QUIET)
+    if w >= 1290.0 {
+        right -= 40.0
+        glyph(c,mut hits,ui,square(right,y,30.0),"library","square.stack",16.0,QUIET)
+    }
+    let gap = if compact { 5.0f64 } else { 10.0f64 }
+    let clock = if compact { 206.0f64 } else { 282.0f64 }
+    let group = 155.0 + 4.0*gap + clock + (if compact { 46.0f64 } else { 59.0f64 })
+    let pos = ((left + right-15.0 - group)*0.5).round()+15.0
+    glyph(c,mut hits,ui,square(pos,y,30.0),"rewind","backward.end.fill",15.0,BRIGHT)
+    pos += 34.5+gap
+    disc(c,pos,y,39.0,LIME,1.0)
+    symbol(c,if active(st) { "pause.fill" } else { "play.fill" },square(pos+(if active(st) { 0.0f64 } else { 1.0f64 }),y,26.0),16.0,BOLD,WELL)
+    hit(mut hits,square(pos,y,39.0),"toggle",command_tip(ui,"toggle"))
+    pos += 34.5+gap
+    glyph(c,mut hits,ui,square(pos,y,30.0),"stop","stop.fill",14.0,BRIGHT)
+    pos += 28.0+gap
+    ring(c,pos,y,18.0,ALERT,1.0,1.55)
+    if listening(st) || st.book.record_midi { round_box(c,square(pos,y,8.0),2.0,ALERT,1.0) }
+    else { disc(c,pos,y,9.0,ALERT,1.0) }
+    hit(mut hits,square(pos,y,29.0),"record",command_tip(ui,"record"))
+    pos += 28.0+gap
+    glyph(c,mut hits,ui,square(pos,y,30.0),"loop","repeat",17.0,if st.equipment.repeat { LIME } else { QUIET })
+    let panel = rect((pos+15.0+(if compact { 12.0f64 } else { 20.0f64 })).round(),15.0,clock,37.0)
+    clock_face(c,mut hits,st,ui,panel,compact)
+    glyph(c,mut hits,ui,square(panel.right()+(if compact { 19.0f64 } else { 24.0f64 }),y,30.0),"click","metronome",16.0,
+          if st.equipment.click { LIME } else { QUIET })
+}

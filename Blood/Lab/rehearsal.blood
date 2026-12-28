@@ -1,0 +1,85 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct RehearsalStep { edits: Vec<str>, transcript: str }
+
+priv fn step_matches(index: u64, old: Score, song: Score, catalog: [Instrument]) -> bool {
+    if song.tracks.is_empty() { return false }
+    let track = song.tracks[song.tracks.len()-1]
+    let family = catalog[patch_number(catalog,track.sound)].family
+    match index {
+        0 => song.chords == ["Dm7","Dm7","Fmaj7","G"] && song.bpm == 122.0 && song.tracks.len() == 1 && !track.notes.is_empty()
+        1 => song.tracks[0].notes == old.tracks[0].notes && song.tracks[0].rotary > 0.0 && song.tracks[0].phaser > 0.0
+        2 => family == "Basses"
+        3 => song.tracks.len() > 1 && song.tracks[0] == old.tracks[0] && song.tracks[1] != old.tracks[1]
+        4 => track.sound == "house" && track.notes.len() >= 50
+        5 => song.tracks.len() == old.tracks.len()+1 && track.notes.len() >= 8
+        6 => track.sound == "tamb"
+        7 => !track.notes.is_empty() && track.notes[0].expression.is_some()
+        8 => family == "Drum kits"
+        9 => track.take.is_some()
+        _ => if track.take is .Some(t) { t.style == "bright" } else { false }
+    }
+}
+
+priv fn rehearsal(lab: Lab, task: str) needs { Engine, std.Unsafe } fails { Problem } {
+    let rows = read_lab<Vec<RehearsalStep>>(lab.records.child("rehearsal.json"))?
+    if rows.len() != 11 { fail .Notice("Missing rehearsal prompts or trace.") }
+    let alternatives: Vec<Alternative> = []
+    if task != "tour" {
+        let cached = task == "session-cached-replay"
+        let file = if cached { "session-messages.json" } else { "session-cost.json" }
+        alternatives = read_lab<Vec<Alternative>>(lab.records.child(file))?
+        if alternatives.len() != (if cached { 11u64 } else { 33u64 }) { fail .Notice("Missing comparisons.") }
+    }
+    let score = Score { title: "After Hours" }
+    let focus = ""
+    let media = dict()
+    let catalog = lab.library.catalog.items
+    let model = studio_tracker(lab)?
+    let player = open_player(lab.bank.raw)?
+    defer close_player(mut player)
+    let engine = playback(player)?
+    start_playback(engine,true)?
+    defer engine.send(c"stop")
+    update_player(mut player,score,catalog,Obj {})?
+    for i in 0..rows.len() {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let step = rows[i]
+        compare_turn(alternatives,i,score,focus,catalog)?
+        let edit = propose(score,catalog,focus,[],step.edits)?
+        let old = std.mem.replace(mut score,move edit.session)
+        identify(mut score)
+        focus = edit.subject.clone() ?? ""
+        let mode = rehearsal_mode(i)
+        if !mode.is_empty() {
+            let capture = false
+            for action in edit.actions { if action.kind == "record" && action.mode == mode { capture = true } }
+            if !capture { fail .Notice("Expected a $mode capture.") }
+            let (keys,dry) = rehearsal_part(score,mode)
+            let request = TakeRequest { mode: mode.clone(), selected: focus.clone() }
+            let take = interpret_take(dry,score,request,catalog,model)?
+            if mode == "melody" && [n.pitch for n in take.part.notes] != keys { fail .Notice("Lead melody did not match.") }
+            if take.part.take is .Some(clip) { media.set(clip.id,sound_data(dry)) }
+            let (new_song,new_focus) = merge_performance(score,score,take,catalog)?
+            score = move new_song
+            focus = move new_focus
+        }
+        if !step_matches(i,old,score,catalog) { fail .Notice("Unexpected musical result after step ${i+1}.") }
+        let clips = prepare_clips(score,media,Obj {},lab.library.root)?
+        update_player(mut player,score,catalog,clips)?
+        if i == 0 { audio.play(player.device,true) }
+        let start = audio.position(player.device)
+        cls(c"NSThread").set_float(c"sleepForTimeInterval:",0.1)
+        let frame = audio.position(player.device)
+        if !audio.playing(player.device) || frame == start { fail .Notice("The audio clock stopped.") }
+        report("Step ${i+1}   ${step.transcript}   ${score.tracks.len()} tracks   frame $frame")
+    }
+    engine.send(c"stop")
+    write_example(lab,score,media,false)?
+    let correct = 0u64
+    for row in alternatives { if row.failure.is_none() { correct += 1 } }
+    report("Rehearsal 11 / 11. Archived checks $correct / ${alternatives.len()}.")
+}
+

@@ -1,0 +1,409 @@
+namespace orbita
+
+// These NSEvents belong only to the test process. They pass through the
+// application router without posting system events or using Accessibility.
+priv extern service EventBuilder {
+    @indirect fn key(fp: u64, obj: Obj, s: u64, kind: u64, move point: XY, mods: u64, time: f64, window: i64,
+                     context: Obj, text: Obj, unmodified: Obj, repeat: bool, code: u16) -> Obj
+    @indirect fn mouse(fp: u64, obj: Obj, s: u64, kind: u64, move point: XY, mods: u64, time: f64, window: i64,
+                       context: Obj, number: i64, clicks: i64, pressure: f32) -> Obj
+}
+
+priv bundle Interactions = { Desktop, EventBuilder }
+
+priv fn simulate_key(mut ui: Interface, mut st: Studio, code: u16, text: str, flags: u64)
+    needs { Interactions, std.Unsafe } fails { Problem } {
+    let a = cls(c"NSEvent")
+    let key = sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    let w = ui.main.window.word(c"windowNumber").to_i64()
+    let event = EventBuilder.key(imp(a,key),a,key,10,XY {},flags,AppKit.now(),w,Obj {},ns(text),ns(text),false,code)
+    assert !event.nil() && event.get(c"window") == ui.main.window && event.word(c"keyCode") == code.to_u64()
+    send_event(mut ui,mut st,event)
+    handle_inbox(mut ui,mut st)
+    prepare_screen(mut ui,st,AppKit.now())?
+}
+
+priv fn simulate_mouse(mut ui: Interface, mut st: Studio, kind: u64, p: XY, count: i64, flags: u64)
+    needs { Interactions, std.Unsafe } fails { Problem } {
+    let a = cls(c"NSEvent")
+    let key = sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    let w = ui.main.window.word(c"windowNumber").to_i64()
+    let pt = xy(p.x,ui.main.height-p.y)
+    let e = EventBuilder.mouse(imp(a,key),a,key,kind,pt,flags,AppKit.now(),w,Obj {},1,count,0.7)
+    assert !e.nil() && e.get(c"window") == ui.main.window
+    send_event(mut ui,mut st,e)
+    handle_inbox(mut ui,mut st)
+    prepare_screen(mut ui,st,AppKit.now())?
+}
+
+priv fn find_target(ui: Interface, action: str, index: u64) -> Target needs { Mac } fails { Problem } {
+    for tile in ui.tiles {
+        for t in tile.targets {
+            if t.action == action && t.index == index && t.box.valid() {
+                let actual = target_at(ui,xy(t.box.cx(),t.box.cy()))
+                if actual.action == action && actual.index == index { return actual }
+            }
+        }
+    }
+    report("Missing $action ($index) on ${ui.panel.kind}.")
+    fail .Notice("Missing button $action.")
+}
+
+priv fn press_target(mut ui: Interface, mut st: Studio, action: str, index: u64)
+    needs { Interactions, std.Unsafe } fails { Problem } {
+    let t = find_target(ui,action,index)?
+    let p = xy(t.box.cx(),t.box.cy())
+    simulate_mouse(mut ui,mut st,1,p,1,0)?
+    simulate_mouse(mut ui,mut st,2,p,1,0)?
+}
+
+priv fn choose_menu_item(mut ui: Interface, mut st: Studio, menu: Obj, index: u64)
+    needs { Desktop, std.Unsafe } fails { Problem } {
+    let item = menu.indexed(c"itemAtIndex:",index)
+    assert !item.nil() && item.get(c"target") == ui.delegate
+    menu.set_int(c"performActionForItemAtIndex:",index)
+    handle_inbox(mut ui,mut st)
+    prepare_screen(mut ui,st,AppKit.now())?
+}
+
+test "Mac events drive composition, playback, contextual edits, project files and keyboard navigation" {
+    provide { std.Unsafe } { provide { Interactions, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let root = file_url(".build").child("ui-${uuid()}")
+        folder_at(root,false)?
+        defer discard_stage(root)
+        let local = offline_session()
+        let st = new_studio(test_resources(),local,true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        st.jobs.recovery.url.replace(root.child("Session.orbita"))
+        boot(mut st)?
+        let end = Mac.now()+25.0
+        while st.equipment.loading && Mac.now() < end { run_iteration(mut ui,mut st,0.008)? }
+        assert available(st.equipment) && !active(st)
+        assert a.get(c"mainMenu").word(c"numberOfItems") >= 7
+        let file = a.get(c"mainMenu").indexed(c"itemAtIndex:",1).get(c"submenu")
+        choose_menu_item(mut ui,mut st,file,0)?
+        assert st.book.song.tracks.is_empty()
+        simulate_key(mut ui,mut st,40,"k",CMD)?
+        assert typing(ui) && ui.field.kind == "composer"
+        type_into(ui,"Crea due battute a 122 BPM, Dm7 e G7 al pianoforte.")
+        simulated_edits(local,["bpm 122","chords Dm7 G7","track keys piano","part keys 0:*:1@92 2:*:1@84"])
+        simulate_key(mut ui,mut st,36,"\r",0)?
+        assert !typing(ui) && st.book.song.bpm == 122.0 && st.book.song.tracks.len() == 1
+        assert st.book.song.chords == ["Dm7","G7"] && st.book.selected == "keys"
+        let original = st.book.song.tracks[0].notes.clone()
+        assert original.len() == 16 && active(st)
+        let until = Mac.now()+1.0
+        while st.book.position == 0.0 && Mac.now() < until { run_iteration(mut ui,mut st,0.012)? }
+        assert st.book.position > 0.0
+        simulate_key(mut ui,mut st,49," ",SHIFT)?
+        assert !active(st) && st.book.position == 0.0
+        press_target(mut ui,mut st,"composer",0)?
+        assert typing(ui)
+        type_into(ui,"Passa a un organo, rotary al 65% e phaser al 22%.")
+        simulated_edits(local,["track keys organ","rotary keys 65","phaser keys 22"])
+        sync_text(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        press_target(mut ui,mut st,"submit",0)?
+        assert st.book.song.tracks[0].sound == "organ" && st.book.song.tracks[0].rotary == 0.65
+        assert st.book.song.tracks[0].phaser == 0.22 && st.book.song.tracks[0].notes == original
+        press_target(mut ui,mut st,"stop",0)?
+        press_target(mut ui,mut st,"tempo",0)?
+        assert typing(ui) && ui.panel.kind == "tempo"
+        type_into(ui,"132,5")
+        simulate_key(mut ui,mut st,36,"\r",0)?
+        assert st.book.song.bpm == 132.5 && ui.panel.kind.is_empty()
+        simulate_key(mut ui,mut st,6,"z",CMD)?
+        assert st.book.song.bpm == 122.0
+        simulate_key(mut ui,mut st,6,"z",CMD | SHIFT)?
+        assert st.book.song.bpm == 132.5
+        let project = root.child("Keys.orbita")
+        save_book(mut st,project)?
+        let song = st.book.song.clone()
+        simulate_key(mut ui,mut st,45,"n",CMD)?
+        assert st.book.song.tracks.is_empty()
+        assert file_event(ui.delegate,objects([project]))
+        let timeout = Mac.now()+8.0
+        while st.book.song.tracks.is_empty() && Mac.now() < timeout { run_iteration(mut ui,mut st,0.008)? }
+        assert st.book.song == song && !st.book.dirty
+        simulate_key(mut ui,mut st,35,"p",CMD | SHIFT)?
+        display_frame(mut ui,st,AppKit.now())?
+        assert !ui.projection.window.nil() && ui.projection.frame > 0
+        assert !ui.delegate.query(c"windowShouldClose:",ui.projection.window)
+        handle_inbox(mut ui,mut st)
+        assert ui.projection.window.nil() && ui.running
+        assert !ui.delegate.query(c"windowShouldClose:",ui.main.window)
+        handle_inbox(mut ui,mut st)
+        assert !ui.running
+        assert open_project(st.jobs.recovery.url,st.library.catalog.items)?.song == song
+    } }
+}
+
+
+test "Mac events edit piano notes, curves, harmony, mixer, recording, projection options and export settings" {
+    provide { std.Unsafe } { provide { Interactions, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        display_frame(mut ui,st,AppKit.now())?
+        simulate_key(mut ui,mut st,45,"n",CMD)?
+        simulate_key(mut ui,mut st,17,"t",CMD)?
+        assert ui.panel.kind == "instrument" && ui.panel.items.len() == 142
+        press_target(mut ui,mut st,"search",0)?
+        type_into(ui,"piano")
+        simulate_key(mut ui,mut st,36,"\r",0)?
+        assert ui.panel.kind.is_empty() && st.book.song.tracks.len() == 1
+        assert st.book.song.tracks[0].sound == "piano"
+        // The global pencil shortcut also reveals the selected part. The
+        // toolbar itself just switches tools inside the existing editor.
+        simulate_key(mut ui,mut st,35,"p",0)?
+        assert ui.grid.piano && st.book.workspace.pen && ui.grid.pitched
+        simulate_key(mut ui,mut st,35,"p",0)?
+        assert !st.book.workspace.pen
+        simulate_key(mut ui,mut st,19,"2",0)?
+        assert ui.grid.piano && ui.grid.pitched
+        let initial = st.book.workspace.zoom
+        let center = ui.scroll.piano
+        scroll_grid(mut ui,0.0,64.0)
+        assert ui.scroll.piano == center+64.0
+        press_target(mut ui,mut st,"zoomIn",0)?
+        assert st.book.workspace.zoom == initial*1.5 && ui.scroll.piano == center
+        // The small overlay grips must work using ordinary mouse events,
+        // including a drag past the right or bottom edge of the editor.
+        for axis in 0..2u64 {
+            let item = find_target(ui,"scrollbar",axis)?
+            let grab = xy(item.box.cx(),item.box.cy())
+            let end = if item.vertical { xy(grab.x,item.rail.bottom()+1.0) } else { xy(item.rail.right()+1.0,grab.y) }
+            simulate_mouse(mut ui,mut st,5,grab,0,0)?
+            simulate_mouse(mut ui,mut st,1,grab,1,0)?
+            simulate_mouse(mut ui,mut st,6,end,1,0)?
+            simulate_mouse(mut ui,mut st,2,end,1,0)?
+            if axis == 0 { assert ui.scroll.horizontal == ui.grid.dx && ui.grid.dx > 0.0 }
+            else { assert ui.scroll.piano == ui.grid.dy && ui.grid.dy > 0.0 }
+        }
+        assert st.book.song.tracks[0].notes.is_empty()
+        scroll_grid(mut ui,-20000.0,0.0)
+        press_target(mut ui,mut st,"zoomOut",0)?
+        assert st.book.workspace.zoom == initial
+        let p = xy(ui.grid.left+ui.grid.unit*1.1,ui.grid.top+ui.grid.lookup[60].to_f64()*ui.grid.height+8.0)
+        assert ui.grid.music.contains(p)
+        simulate_mouse(mut ui,mut st,1,p,2,0)?
+        simulate_mouse(mut ui,mut st,2,p,2,0)?
+        assert st.book.selection.len() == 1 && chosen_notes(st.book)[0].pitch == 60
+        // Control is a transient snap override, including when it is
+        // already held on mouse-down. Preserve right-button deletion.
+        let unsnapped = xy(p.x+ui.grid.unit*0.085,p.y)
+        let at = chosen_notes(st.book)[0].at
+        simulate_mouse(mut ui,mut st,1,p,1,CTRL)?
+        assert st.book.song.tracks[0].notes.len() == 1 && ui.drag.target.action == "notes"
+        simulate_mouse(mut ui,mut st,6,unsnapped,1,CTRL)?
+        simulate_mouse(mut ui,mut st,2,unsnapped,1,CTRL)?
+        assert (chosen_notes(st.book)[0].at - at - 0.085).abs() < 0.00001
+        simulate_key(mut ui,mut st,6,"z",CMD)?
+        assert st.book.song.tracks[0].notes[0].at == at
+        simulate_mouse(mut ui,mut st,3,p,1,0)?
+        assert st.book.song.tracks[0].notes.is_empty()
+        simulate_key(mut ui,mut st,6,"z",CMD)?
+        assert st.book.song.tracks[0].notes.len() == 1
+        let q = xy(p.x+ui.grid.unit*2.0,p.y-ui.grid.height)
+        simulate_mouse(mut ui,mut st,1,p,1,ALT)?
+        simulate_mouse(mut ui,mut st,6,q,1,ALT)?
+        simulate_mouse(mut ui,mut st,2,q,1,ALT)?
+        assert st.book.song.tracks[0].notes.len() == 2 && chosen_notes(st.book)[0].pitch == 61
+        simulate_key(mut ui,mut st,126,"",SHIFT)?
+        assert chosen_notes(st.book)[0].pitch == 73
+        press_target(mut ui,mut st,"expression",0)?
+        assert ui.panel.kind == "expression"
+        press_target(mut ui,mut st,"shape",0)?
+        let graph = find_target(ui,"curve",0)?.box
+        let from = xy(graph.x+1.0,graph.y+1.0)
+        let to = xy(graph.right()-1.0,graph.bottom()-1.0)
+        simulate_mouse(mut ui,mut st,1,from,1,0)?
+        simulate_mouse(mut ui,mut st,6,to,1,0)?
+        simulate_mouse(mut ui,mut st,2,to,1,0)?
+        assert chosen_notes(st.book)[0].expression.is_some()
+        press_target(mut ui,mut st,"lane",1)?
+        assert ui.panel.pressure
+        simulate_key(mut ui,mut st,53,"",0)?
+        assert ui.panel.kind.is_empty() && st.book.selection.len() == 1
+        simulate_key(mut ui,mut st,0,"a",CMD)?
+        assert st.book.selection.len() == 2
+        simulate_key(mut ui,mut st,7,"x",CMD)?
+        assert st.book.song.tracks[0].notes.is_empty()
+        simulate_key(mut ui,mut st,9,"v",CMD)?
+        assert st.book.song.tracks[0].notes.len() == 2
+        simulate_key(mut ui,mut st,38,"j",CMD)?
+        press_target(mut ui,mut st,"chords",0)?
+        type_into(ui,"Dm7 | G7 Cmaj7")
+        press_target(mut ui,mut st,"applyHarmony",0)?
+        assert st.book.song.chords == ["Dm7","G7","Cmaj7"]
+        let menu = options_menu(ui,st,Target { action: "meter" })
+        choose_menu_item(mut ui,mut st,menu,1)?
+        assert meter_name(st.book.song.meter) == "3/4"
+        press_target(mut ui,mut st,"tracks",0)?
+        press_target(mut ui,mut st,"mute",0)?
+        assert st.book.song.tracks[0].mute
+        press_target(mut ui,mut st,"solo",0)?
+        assert !st.book.song.tracks[0].mute && st.book.song.tracks[0].solo
+        press_target(mut ui,mut st,"inspector",0)?
+        press_target(mut ui,mut st,"trackName",0)?
+        type_into(ui,"Piano elettrico")
+        simulate_key(mut ui,mut st,36,"\r",0)?
+        assert st.book.song.tracks[0].name == "Piano elettrico"
+        simulate_key(mut ui,mut st,2,"d",CMD | SHIFT)?
+        assert st.book.song.tracks.len() == 2
+        simulate_key(mut ui,mut st,20,"3",0)?
+        assert st.book.workspace.tab == "mixer"
+        press_target(mut ui,mut st,"stageOptions",0)?
+        press_target(mut ui,mut st,"skyMode",3)?
+        press_target(mut ui,mut st,"focus",0)?
+        assert ui.lens.mode == 3 && ui.focus
+        simulate_key(mut ui,mut st,53,"",0)?
+        simulate_key(mut ui,mut st,15,"r",0)?
+        assert ui.panel.kind == "record"
+        simulate_key(mut ui,mut st,53,"",0)?
+        press_target(mut ui,mut st,"settings",0)?
+        press_target(mut ui,mut st,"offset",1)?
+        press_target(mut ui,mut st,"guidePitch",0)?
+        assert st.correction == -5.0 && st.book.workspace.follow
+        simulate_key(mut ui,mut st,53,"",0)?
+        press_target(mut ui,mut st,"export",0)?
+        press_target(mut ui,mut st,"exportKind",4)?
+        press_target(mut ui,mut st,"dimensions",2)?
+        press_target(mut ui,mut st,"frameRate",1)?
+        press_target(mut ui,mut st,"passes",0)?
+        let levels = options_menu(ui,st,Target { action: "loudness" })
+        choose_menu_item(mut ui,mut st,levels,1)?
+        assert ui.panel.options.width == 3840 && ui.panel.options.fps == 30
+        assert ui.panel.options.loops == 2 && ui.panel.options.target == .Some(-14.0) && ui.panel.options.lens.mode == 3
+        simulate_key(mut ui,mut st,53,"",0)?
+        simulate_key(mut ui,mut st,44,"/",CMD)?
+        assert ui.panel.kind == "guide"
+        press_target(mut ui,mut st,"tryRequest",0)?
+        assert st.ai.prompt == IDEAS[0] && ui.field.kind == "composer"
+        simulate_key(mut ui,mut st,53,"",0)?
+        assert !typing(ui)
+        simulate_key(mut ui,mut st,31,"o",SHIFT | CMD)?
+        assert ui.panel.kind == "library"
+        press_target(mut ui,mut st,"search",0)?
+        type_into(ui,"Night Drive")
+        simulate_key(mut ui,mut st,36,"\r",0)?
+        assert st.book.song.title == "Night Drive" && ui.panel.kind.is_empty()
+    } }
+}
+
+
+test "Inspector hover tracks adjacent values and leaves the window without a stale hint" {
+    provide { std.Unsafe } { provide { Interactions, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        run_command(mut ui,mut st,"inspector")
+        prepare_screen(mut ui,st,AppKit.now())?
+        let first = xy(ui.layout.controls.cx(),304.0)
+        let second = xy(first.x,352.0)
+        assert target_at(ui,first).key == "level" && target_at(ui,second).key == "pan"
+        change_hover(mut ui,first)
+        assert ui.highlighted.key == "level"
+        change_hover(mut ui,second)
+        assert ui.highlighted.key == "pan" && ui.highlighted.tip.starts_with("Pan")
+        assert tile_frame(TILE_HINT,st,ui,ui.mouse_at + 1.0).valid()
+        // With a stationary pointer the control under it still changes
+        // when a trackpad moves the inspector or the instrument list.
+        change_hover(mut ui,first)
+        scroll_workspace(mut ui,mut st,first,0.0,-48.0,0.0,false)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert target_at(ui,first).key == "pan"
+        assert ui.highlighted.key == "pan" && ui.highlighted.tip.starts_with("Pan")
+        let areas = ui.main.view.get(c"trackingAreas")
+        let found = false
+        for i in 0..areas.count() {
+            if areas.at(i).get(c"owner") == ui.main.view { found = true }
+        }
+        assert found
+        ui.main.view.put(c"mouseExited:",Obj {})
+        handle_inbox(mut ui,mut st)
+        assert ui.hover.is_none() && ui.highlighted.action.is_empty()
+        assert !tile_frame(TILE_HINT,st,ui,ui.mouse_at + 1.0).valid()
+    } }
+}
+
+
+priv fn drag_to_end(mut ui: Interface, mut st: Studio, tile: u64, key: str)
+    needs { Interactions, std.Unsafe } fails { Problem } {
+    prepare_screen(mut ui,st,AppKit.now())?
+    let bar = Target {}
+    for item in ui.tiles[tile].targets {
+        if item.action == "scrollbar" && item.key == key { bar = item.clone(); break }
+    }
+    assert bar.box.valid() && bar.rail.valid()
+    let handle = xy(bar.box.cx(),bar.box.cy())
+    let end = if bar.vertical { xy(handle.x,bar.rail.bottom()-1.0) } else { xy(bar.rail.right()-1.0,handle.y) }
+    simulate_mouse(mut ui,mut st,5,handle,0,0)?
+    assert ui.highlighted.key == key
+    simulate_mouse(mut ui,mut st,1,handle,1,0)?
+    simulate_mouse(mut ui,mut st,6,end,1,0)?
+    simulate_mouse(mut ui,mut st,2,end,1,0)?
+}
+
+test "Scroll handles reach the end of tracks, mixer, inspector, harmony, browser and guide with the mouse" {
+    provide { std.Unsafe } { provide { Interactions, Loopback } {
+        let pool = Mac.pool()
+        defer Mac.pop(pool)
+        let st = new_studio(test_resources(),offline_session(),true)?
+        defer release_studio(mut st)
+        let a = app()
+        defer a.put(c"setDelegate:",Obj {})
+        let ui = launch_interface(mut st)?
+        defer close_ui(mut ui)
+        let many = stacked(st.book.song,64)
+        load_book(mut st,many,Obj {},Obj {},false,false)?
+        for action in ["tracks","inspector","mixer"] { run_command(mut ui,mut st,action) }
+        let selected = st.book.selected.clone()
+        drag_to_end(mut ui,mut st,TILE_LEFT,"scrollTracks")?
+        assert ui.scroll.list == max_list(ui.layout.list,64) && ui.scroll.list > 0.0
+        drag_to_end(mut ui,mut st,TILE_LOWER,"scrollMixer")?
+        assert ui.scroll.mixer == 64.0*155.0-ui.layout.editor.w
+        drag_to_end(mut ui,mut st,TILE_RIGHT,"scrollInspector")?
+        assert ui.scroll.controls == inspector_limit(st.book,ui.layout.controls) && ui.scroll.controls > 0.0
+        assert st.book.selected == selected && !st.book.dirty
+        run_command(mut ui,mut st,"harmony")
+        ui.panel.text = std.text.join(Vec.filled(128,"C")," ")
+        drag_to_end(mut ui,mut st,TILE_PANEL,"scrollChords")?
+        assert ui.panel.scroll == 950.0
+        let last = find_target(ui,"selectBar",127)?
+        assert last.tip.contains("128")
+        press_target(mut ui,mut st,"chords",0)?
+        type_into(ui,"Dm7 G7")
+        sync_text(mut ui,mut st)
+        prepare_screen(mut ui,st,AppKit.now())?
+        assert ui.panel.scroll == 0.0
+        assert find_target(ui,"selectBar",0)?.tip.contains("Dm7")
+        end_field(mut ui,mut st,true)?
+        run_command(mut ui,mut st,"escape")
+        run_command(mut ui,mut st,"add")
+        drag_to_end(mut ui,mut st,TILE_PANEL,"scrollItems")?
+        assert ui.panel.scroll == catalog_step(ui.panel)*ui.panel.items.len().to_f64()-matches_area(ui.panel).h
+        assert ui.panel.kind == "instrument"
+        run_command(mut ui,mut st,"escape")
+        run_command(mut ui,mut st,"guide")
+        drag_to_end(mut ui,mut st,TILE_PANEL,"scrollGuide")?
+        assert ui.panel.scroll > 0.0
+        assert st.book.selected == selected && !st.book.dirty
+    } }
+}

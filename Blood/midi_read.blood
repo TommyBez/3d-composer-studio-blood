@@ -1,0 +1,265 @@
+namespace orbita
+
+@derive(Copy)
+priv enum MidiError { Corrupt, Duration, TooManyNotes, TooManyParts, Empty, TooManyBars }
+
+priv fn explain_midi(error: MidiError) -> str {
+    match error {
+        .Corrupt => "This is not a valid format 0 or 1 MIDI file."
+        .Duration => "The MIDI sequence exceeds 128 bars."
+        .TooManyNotes => "The MIDI file has too many notes."
+        .TooManyParts => "Import at most 64 MIDI parts at once."
+        .Empty => "No playable MIDI notes found."
+        .TooManyBars => "Import at most 128 bars at once."
+    }
+}
+
+// One independent reader per chunk. A truncated track can never consume bytes
+// from the following track, including in an unterminated variable-length field.
+priv fn read_byte(mut r: std.bytes.Reader) -> u8 fails { MidiError } {
+    let .Some(byte) = r.u8() else { fail .Corrupt }
+    byte
+}
+
+priv fn read_word(mut r: std.bytes.Reader) -> u16 fails { MidiError } {
+    let .Some(word) = r.u16_be() else { fail .Corrupt }
+    word
+}
+
+priv fn read_chunk(mut r: std.bytes.Reader, kind: u32) -> std.bytes.Reader fails { MidiError } {
+    let .Some(id) = r.u32_be() else { fail .Corrupt }
+    if id != kind { fail .Corrupt }
+    let .Some(size) = r.u32_be() else { fail .Corrupt }
+    let .Some(bytes) = r.take(size.to_u64()) else { fail .Corrupt }
+    std.bytes.Reader.new(bytes)
+}
+
+priv fn read_delta(mut r: std.bytes.Reader) -> u32 fails { MidiError } {
+    let value = 0u32
+    for _ in 0..4 {
+        let byte = read_byte(mut r)?
+        value = (value << 7) | (byte & 127).to_u32()
+        if byte < 128 { return value }
+    }
+    fail .Corrupt
+}
+
+@derive(Copy)
+priv struct KeyDown { start: f64 = 0.0, velocity: u8 = 0, held: bool = false }
+
+@derive(Copy)
+priv struct Control { at: f64, value: Point }
+
+priv struct MidiChannel {
+    program: u8 = 0
+    level: Option<f64> = .None
+    pan: Option<f64> = .None
+    pedal: bool = false
+    on: Vec<KeyDown> = Vec.filled(128, KeyDown {})
+    pressed: u32 = 0
+    bend: i16 = 0
+    pressure: Option<i16> = .None
+    path: Vec<Control> = []
+    notes: Vec<Note> = []
+}
+
+priv fn gesture(mut c: MidiChannel, beat: f64) {
+    if c.pressed != 1 { return }
+    let value = Point { cents: c.bend, pressure: c.pressure ?? 100 }
+    let n = c.path.len()
+    if n > 0 && c.path[n - 1].at == beat { c.path[n - 1].value = value }
+    else if n < 512 { c.path.push(Control { at: beat, value }) }
+}
+
+priv fn release_key(mut c: MidiChannel, key: u64, beat: f64, force: bool) fails { MidiError } {
+    let down = c.on[key]
+    if down.velocity == 0 { return }
+    if c.pedal && !force {
+        c.on[key].held = true
+        return
+    }
+    c.on[key] = KeyDown {}
+    c.pressed -= 1
+    let length = (beat - down.start).max(1.0 / 960.0)
+    let note = placed(down.start, key.to_i64(), length, down.velocity.to_i64())
+    if c.pressed == 0 && !c.path.is_empty() &&
+        (c.path.len() > 1 || c.path[0].value.cents != 0 || c.pressure.is_some()) {
+        let count = std.num.min(64u64, std.num.max(2u64, c.path.len()))
+        let points: Vec<Point> = []
+        let index = 0u64
+        for i in 0..count {
+            let time = down.start + length * i.to_f64() / (count - 1).to_f64()
+            while index + 1 < c.path.len() && c.path[index + 1].at <= time + 1.0 / 960.0 { index += 1 }
+            points.push(c.path[index].value)
+        }
+        note.expression = .Some(move points)
+    }
+    c.path.clear()
+    if c.notes.len() >= PART_LIMIT { fail .TooManyNotes }
+    c.notes.push(move note)
+}
+
+priv fn receive(mut c: MidiChannel, kind: u8, key: u8, value: u8, at: f64) fails { MidiError } {
+    let k = key.to_u64()
+    match kind {
+        9 if value > 0 => {
+            release_key(mut c, k, at, true)?
+            c.on[k] = KeyDown { start: at, velocity: value }
+            c.pressed += 1
+            c.path.clear()
+            gesture(mut c, at)
+        }
+        8 | 9 => release_key(mut c, k, at, false)?
+        11 => match key {
+            7 => c.level = .Some(value.to_f64() / 127.0)
+            10 => c.pan = .Some(value.to_f64() / 127.0)
+            11 => {
+                c.pressure = .Some((value.to_f64() * 140.0 / 127.0).round().to_i16())
+                gesture(mut c, at)
+            }
+            64 => {
+                if c.pedal && value < 64 {
+                    for i in 0..128u64 {
+                        if c.on[i].held { release_key(mut c, i, at, true)? }
+                    }
+                }
+                c.pedal = value >= 64
+            }
+            _ => {}
+        }
+        14 => {
+            c.bend = (((value.to_i32() << 7) + key.to_i32() - 8192).to_f64() / 40.96).round().to_i16()
+            gesture(mut c, at)
+        }
+        12 if c.notes.is_empty() => c.program = key
+        _ => {}
+    }
+}
+
+priv struct Sequence {
+    title: str
+    division: u32
+    tempo: Option<f64> = .None
+    signature: Option<Meter> = .None
+    markers: Map<u32, str> = Map.new()
+    tracks: Vec<Track> = []
+    duration: f64 = 0.0
+    notes: u64 = 0
+}
+
+priv struct PartInfo { name: str = "", patch: str = "", received: bool = false }
+
+priv fn read_meta(mut seq: Sequence, mut info: PartInfo, tick: u32, kind: u8, bytes: [u8]) fails { MidiError } {
+    if kind == 0x51 && bytes.len() == 3 && seq.tempo.is_none() {
+        let micros = (bytes[0].to_u32() << 16) | (bytes[1].to_u32() << 8) | bytes[2].to_u32()
+        if micros == 0 { fail .Corrupt }
+        seq.tempo = .Some((60000000.0 / micros.to_f64() * 1000.0).round() / 1000.0)
+    } else if kind == 0x58 && bytes.len() == 4 && seq.signature.is_none() {
+        if bytes[0] == 0 || bytes[0] > 16 || bytes[1] == 0 || bytes[1] > 4 { fail .Corrupt }
+        seq.signature = .Some(Meter { numerator: bytes[0].to_i64(), denominator: 1i64 << bytes[1].to_i64() })
+    } else if bytes.len() <= 1024 && (kind == 3 || kind == 4 || kind == 6) {
+        let text = std.text.from_utf8_lossy(bytes)
+        let value = text.trim()
+        if kind == 3 { info.name = limit_text(value, 128) }
+        if kind == 4 && value.starts_with("Orbita/") { info.patch = value[7..].clone() }
+        if kind == 6 && (try parse_chord(value)).is_ok() { seq.markers.insert(tick, value.clone()) }
+    }
+}
+
+priv fn channel_patch(catalog: [Instrument], id: str, drum: bool, program: u8) -> Instrument fails { MidiError } {
+    if !id.is_empty() && (try instrument(catalog, id)) is .Ok(patch) { return patch }
+    if !drum {
+        for patch in catalog {
+            if patch.range.is_some() && patch.gm == program.to_i64() { return patch.clone() }
+        }
+    }
+    let .Ok(fallback) = try instrument(catalog, if drum { "live" } else { "piano" }) else { fail .Corrupt }
+    fallback
+}
+
+priv fn read_part(mut seq: Sequence, mut r: std.bytes.Reader, first: bool, catalog: [Instrument]) fails { MidiError } {
+    let channels = Vec.filled(16, MidiChannel {})
+    let info = PartInfo {}
+    let tick = 0u32
+    let last = 0u8
+    while !r.is_empty() {
+        tick += read_delta(mut r)?
+        let time = tick.to_f64() / seq.division.to_f64()
+        if time > 4096.0001 { fail .Duration }
+        seq.duration = seq.duration.max(time)
+        let .Some(peek) = r.peek_u8() else { fail .Corrupt }
+        let status = if peek >= 128 { read_byte(mut r)? } else { last }
+        if status == 0 { fail .Corrupt }
+        if status == 0xff {
+            let kind = read_byte(mut r)?
+            let count = read_delta(mut r)?
+            let .Some(bytes) = r.take(count.to_u64()) else { fail .Corrupt }
+            if kind == 47 { break }
+            read_meta(mut seq, mut info, tick, kind, bytes)?
+            continue
+        }
+        if status == 0xf0 || status == 0xf7 {
+            last = 0
+            let count = read_delta(mut r)?
+            if r.skip(count.to_u64()).is_none() { fail .Corrupt }
+            continue
+        }
+        if status >= 0xf0 { fail .Corrupt }
+        last = status
+        let kind = status >> 4
+        let key = read_byte(mut r)?
+        let value = if kind == 12 || kind == 13 { 0u8 } else { read_byte(mut r)? }
+        if key > 127 || value > 127 { fail .Corrupt }
+        if kind == 9 && value > 0 {
+            seq.notes += 1
+            if seq.notes > NOTE_LIMIT { fail .TooManyNotes }
+        }
+        info.received = true
+        receive(mut channels[(status & 15).to_u64()], kind, key, value, time)?
+    }
+    if first && !info.received && !info.name.is_empty() { seq.title = info.name.clone() }
+    let end = tick.to_f64() / seq.division.to_f64()
+    for ch in 0..channels.len() {
+        if channels[ch].pressed > 0 {
+            for k in 0..128u64 { release_key(mut channels[ch], k, end, true)? }
+        }
+        if channels[ch].notes.is_empty() { continue }
+        let index = seq.tracks.len()
+        if index >= TRACK_LIMIT { fail .TooManyParts }
+        let patch = channel_patch(catalog, info.patch, ch == 9, channels[ch].program)?
+        let part = channel("m${index + 1}", patch, index.to_i64())
+        if !info.name.is_empty() { part.name = info.name.clone() }
+        if channels[ch].level is .Some(level) { part.level = level }
+        if channels[ch].pan is .Some(pan) { part.pan = pan }
+        std.mem.swap(mut part.notes, mut channels[ch].notes)
+        sort_notes(mut part)
+        seq.tracks.push(move part)
+    }
+}
+
+priv fn midi_score(file: [u8], title: str, catalog: [Instrument]) -> Score fails { MidiError } {
+    let reader = std.bytes.Reader.new(file)
+    let header = read_chunk(mut reader, 0x4d546864)?
+    if read_word(mut header)? > 1 { fail .Corrupt }
+    let tracks = read_word(mut header)?
+    let division = read_word(mut header)?.to_u32()
+    if tracks == 0 || tracks > 256 || division == 0 || division >= 0x8000 { fail .Corrupt }
+    let seq = Sequence { title: limit_text(title, 160), division }
+    for i in 0..tracks {
+        let body = read_chunk(mut reader, 0x4d54726b)?
+        read_part(mut seq, mut body, i == 0, catalog)?
+    }
+    if seq.tracks.is_empty() { fail .Empty }
+    let signature = seq.signature ?? Meter {}
+    let bars = (seq.duration / bar_span(signature) - 0.0000001).ceil().max(1.0).to_u64()
+    if bars > BAR_LIMIT { fail .TooManyBars }
+    let chords: Vec<str> = []
+    let chord = "C"
+    for i in 0..bars {
+        let tick = (i.to_f64() * division.to_f64() * bar_span(signature)).round().to_u32()
+        if seq.markers.get_cloned(tick) is .Some(marker) { chord = move marker }
+        chords.push(chord.clone())
+    }
+    Score { title: move seq.title, bpm: seq.tempo ?? 120.0, meter: signature,
+        chords: move chords, tracks: move seq.tracks, humanize: 0.0 }
+}

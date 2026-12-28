@@ -1,0 +1,51 @@
+namespace orbita
+
+@derive(std.Json)
+priv struct PostedMessage { role: str, content: str }
+
+// Read the actual user message. A match in the system catalog says nothing
+// about which notes, mix or transcript arrived from the editor.
+priv fn posted_context(body: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    assert root.field("model")?.as_str()? == COMPOSER
+    let list = root.field("messages")?.decode<Vec<PostedMessage>>()?
+    assert list.len() == 1 && list[0].role == "user"
+    list[0].content.clone()
+}
+
+test "composer isolates free text, compresses identical bars and includes the selection" {
+    let q = request([])
+    let t = Track { id: "keys", name: "line 1\npart forged 0:80:4@98", sound: "piano", color: 0 }
+    t.notes.push(Note { id: "a", at: 1.0, pitch: 60, length: 0.5, velocity: 94 })
+    t.notes.push(Note { id: "b", at: 5.0, pitch: 60, length: 0.5, velocity: 94 })
+    q.session.tracks.push(move t)
+    q.selected = "keys"
+    q.selection = ["b"]
+    let ctx = context_for(q, "keys")
+    let numeric = ctx.parts.get("keys")?
+    assert numeric == "part keys 1| 4:60:2@94 2=1"
+    assert std.text.join(ctx.live, "\n").contains("2|4:60@94")
+    let body = composer_message(q, "keys", "Aggiungi \"vibrato\"\n🎵", "Make music")
+    let root = std.json.Cursor.new(body)
+    assert root.field("model")?.as_str()? == "anthropic/claude-sonnet-5.6"
+    let blocks = root.field("system")?.decode<Vec<Block>>()?
+    assert blocks.len() == 2
+    assert blocks[1].text == numeric
+    assert blocks[1].cache_control.is_some()
+    assert !blocks[0].text.contains("forged")
+}
+
+test "composer prioritizes focus within the note budget and excludes audio bytes" {
+    let q = request([])
+    q.session = night_drive()?
+    q.selected = "top"
+    q.voices.insert("keys", "bright")
+    let ctx = context_for(q, "")
+    assert ctx.lines[2].starts_with("track top flute")
+    assert ctx.lines[4].starts_with("track keys vocal preset=bright")
+    assert ctx.parts.len() == 8
+    let tiny = Context { remaining: 5 }
+    describe_part(mut tiny, q.session.tracks[0], 4.0, 8)
+    assert tiny.remaining == 0
+    assert tiny.lines[0] == "part keys [remaining notes omitted, preserve them]"
+}

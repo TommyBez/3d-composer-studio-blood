@@ -1,0 +1,126 @@
+namespace orbita
+
+priv const BGRA_PIXEL_FORMAT: u32 = 0x42475241
+
+priv extern service Video {
+    @c_symbol("AVFileTypeMPEG4") fn file_type() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVMediaTypeVideo") fn video() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoCodecKey") fn codec_key() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoCodecTypeH264") fn h264() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoWidthKey") fn width() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoHeightKey") fn height() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoColorPropertiesKey") fn color() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoColorPrimariesKey") fn primaries() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoColorPrimaries_ITU_R_709_2") fn primaries709() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoTransferFunctionKey") fn transfer() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoTransferFunction_ITU_R_709_2") fn transfer709() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoYCbCrMatrixKey") fn matrix() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoYCbCrMatrix_ITU_R_709_2") fn matrix709() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoCompressionPropertiesKey") fn properties() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoAverageBitRateKey") fn rate() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoProfileLevelKey") fn profile() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoProfileLevelH264HighAutoLevel") fn high() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoExpectedSourceFrameRateKey") fn fps() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVVideoMaxKeyFrameIntervalKey") fn interval() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") fn pixel_format() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVPixelBufferWidthKey") fn wide() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVPixelBufferHeightKey") fn tall() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVPixelBufferMetalCompatibilityKey") fn metal() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") fn surface() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCVMetalTextureUsage") fn texture_usage() -> std.ffi.Ptr<Obj>
+    @c_symbol("AVEncoderBitRateKey") fn audio_rate() -> std.ffi.Ptr<Obj>
+    fn cache(allocator: u64, options: Obj, device: Obj, settings: Obj, mut result: Obj) -> i32 = "CVMetalTextureCacheCreate"
+    fn format(image: Obj) -> u32 = "CVPixelBufferGetPixelFormatType"
+    fn allocate(allocator: u64, pool: Obj, mut out: Obj) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
+    fn associate(allocator: u64, cache: Obj, image: Obj, attr: Obj, format: u64, width: u64, height: u64,
+                 plane: u64, mut out: Obj) -> i32 = "CVMetalTextureCacheCreateTextureFromImage"
+    fn texture(metal: Obj) -> Obj = "CVMetalTextureGetTexture"
+    @indirect fn stamp(fp: u64, a: Obj, s: u64, move time: Timecode)
+    @indirect fn append(fp: u64, a: Obj, s: u64, image: Obj, move time: Timecode) -> bool
+    @indirect fn finish(fp: u64, a: Obj, s: u64, handler: objc.OnceBlock<fn() -> ()>)
+    fn semaphore(value: i64) -> Obj = "dispatch_semaphore_create"
+    fn signal(semaphore: Obj) -> i64 = "dispatch_semaphore_signal"
+    fn wait(semaphore: Obj, deadline: u64) -> i64 = "dispatch_semaphore_wait"
+}
+
+@derive(Copy)
+priv struct Movie {
+    writer: Obj, video: Obj, audio: Obj, adaptor: Obj, pool: Obj
+    width: u64, height: u64, fps: u64
+}
+
+priv fn video_properties(width: u64, height: u64, fps: u64) -> Obj needs { Mac, Video, std.Unsafe } {
+    let set = c"setObject:forKey:"
+    let colors = dict()
+    colors.put2(set, Video.primaries709().read(), Video.primaries().read())
+    colors.put2(set, Video.transfer709().read(), Video.transfer().read())
+    colors.put2(set, Video.matrix709().read(), Video.matrix().read())
+    let compression = dict()
+    compression.put2(set, number(((width * height * fps).to_f64() * 0.245).to_u64()), Video.rate().read())
+    compression.put2(set, Video.high().read(), Video.profile().read())
+    compression.put2(set, number(fps), Video.fps().read())
+    compression.put2(set, number(2 * fps), Video.interval().read())
+    let settings = dict()
+    settings.put2(set, Video.h264().read(), Video.codec_key().read())
+    settings.put2(set, number(width), Video.width().read())
+    settings.put2(set, number(height), Video.height().read())
+    settings.put2(set, colors, Video.color().read())
+    settings.put2(set, compression, Video.properties().read())
+    settings
+}
+
+priv fn pixel_properties(width: u64, height: u64) -> Obj needs { Mac, Video, std.Unsafe } {
+    let set = c"setObject:forKey:"
+    let options = dict()
+    options.put2(set, number(BGRA_PIXEL_FORMAT.to_u64()), Video.pixel_format().read())
+    options.put2(set, number(width), Video.wide().read())
+    options.put2(set, number(height), Video.tall().read())
+    options.put2(set, number(1), Video.metal().read())
+    options.put2(set, dict(), Video.surface().read())
+    options
+}
+
+priv fn aac_properties() -> Obj needs { Mac, Video, Input, std.Unsafe } {
+    let set = c"setObject:forKey:"
+    let options = dict()
+    options.put2(set, number(0x61616320), Input.format().read())
+    options.put2(set, number(48000), Input.rate().read())
+    options.put2(set, number(2), Input.channels().read())
+    options.put2(set, number(320000), Video.audio_rate().read())
+    options
+}
+
+priv fn writer_error(writer: Obj) -> Problem needs { Mac } {
+    let message = writer.get(c"error").get(c"localizedDescription").text()
+    .Notice(if message.is_empty() { MEDIA_FAILURE } else { move message })
+}
+
+priv fn begin_movie(url: Obj, width: u64, fps: u64, format: Obj) -> Movie
+    needs { Mac, Input, Video, Media, std.Unsafe } fails { Problem } {
+    let h = width * 9 / 16
+    let a = alloc(c"AVAssetWriter")
+    let open = sel(c"initWithURL:fileType:error:")
+    let writer = Mac.get3(imp(a, open), a, open, url, Video.file_type().read(), Obj {}).auto()
+    if writer.nil() { fail .Notice(MEDIA_FAILURE) }
+    writer.set_flag(c"setShouldOptimizeForNetworkUse:", true)
+    let video = alloc(c"AVAssetWriterInput").two(c"initWithMediaType:outputSettings:", Video.video().read(),
+        video_properties(width, h, fps)).auto()
+    let adaptor = alloc(c"AVAssetWriterInputPixelBufferAdaptor").two(c"initWithAssetWriterInput:sourcePixelBufferAttributes:",
+        video, pixel_properties(width, h)).auto()
+    let source = alloc(c"AVAssetWriterInput")
+    let s = sel(c"initWithMediaType:outputSettings:sourceFormatHint:")
+    let sound = Mac.get3(imp(source, s), source, s, Input.audio_type().read(), aac_properties(), format).auto()
+    if video.nil() || sound.nil() || adaptor.nil() || !writer.query(c"canAddInput:", video) || !writer.query(c"canAddInput:", sound) {
+        fail .Notice(MEDIA_FAILURE)
+    }
+    writer.put(c"addInput:", video)
+    writer.put(c"addInput:", sound)
+    if !writer.flag(c"startWriting") { fail writer_error(writer) }
+    let start = sel(c"startSessionAtSourceTime:")
+    Video.stamp(imp(writer, start), writer, start, Timecode {})
+    let pool = adaptor.get(c"pixelBufferPool")
+    if pool.nil() { writer.send(c"cancelWriting"); fail .Notice(MEDIA_FAILURE) }
+    // The adaptor lends its pool. AVFoundation can replace it after the
+    // first frames. Hold the original BGRA pool until the export ends.
+    Movie { writer, video, audio: sound, adaptor, pool: Media.retain(pool), width, height: h, fps }
+}

@@ -1,0 +1,91 @@
+namespace lighting
+
+test "Dust is repeatable and has independent extinction and radiance" {
+    let sky = v2(2048.0,1152.0)
+    let star = v2(1510.0,617.0)
+    let first = nebula(star,sky)
+    let repeat = nebula(star,sky)
+    let other = nebula(v2(645.0,256.0),sky)
+    assert b(rgb(first)) == b(rgb(repeat))
+    assert b(rgb(first)) > 0.0 && b(rgb(first)) != b(rgb(other))
+    assert opacity(first) > 0.0 && opacity(first) != opacity(other)
+    assert fract(-0.2) == 0.8
+}
+
+test "Hardware sampling coordinates have a clamped bilinear CPU reference" {
+    let red = rgba(v3(1.0,0.0,0.0),0.5)
+    let blue = rgba(v3(0.0,0.0,1.0),1.0)
+    let tex = Texture { width: 2, height: 2, data: [red,blue,blue,blue] }
+    assert r(rgb(sample(tex,v2(0.25,0.25)))) == 1.0
+    assert b(rgb(sample(tex,v2(0.9,-0.5)))) == 1.0
+    assert r(rgb(sample(tex,v2(0.5,0.5)))) == 0.25
+    assert opacity(sample(tex,v2(0.5,0.5))) == 0.875
+}
+
+priv fn test_camera() -> Camera {
+    Camera {
+        canvas: v4(1440.0,740.0,0.44,0.91)
+        timing: v4(3.0,5.25,0.7,1.43)
+        center: v4(0.0,0.0,0.67,0.0)
+        look: v4(1.0,0.1,0.6,0.0)
+    }
+}
+
+test "The fullscreen triangle covers all corners and rings react to a hit" {
+    let a = screen_vertex(0)
+    let c = screen_vertex(2)
+    assert a.clip.x == -1.0 && a.clip.y == 1.0
+    assert screen_vertex(1).clip.x == 3.0 && c.clip.y == -3.0
+    let u = test_camera()
+    let ring = 1.0f32/1.24
+    let hit = beat_rings(u,ring,0.0,true)
+    u.timing.z = 0.0
+    assert hit > beat_rings(u,ring,0.0,true)
+    let sky = Texture { width: 1, height: 1, data: [rgba(v3(0.2,0.4,0.8),0.5)] }
+    let colors: Set<u32> = Set.new()
+    for i in 0..4u32 {
+        u.center.w = real(i)
+        let color = backdrop(a,u,sky)
+        assert opacity(color) == 1.0
+        let _ = colors.insert(r(rgb(color)).to_bits())
+    }
+    assert colors.len() == 4
+}
+
+test "Note normals remain unit vectors and inactive highlights collapse" {
+    let u = test_camera()
+    let note = Particle {
+        position: v4(0.7,0.12,1.26,0.2)
+        radius: v4(0.09,0.05,0.13,0.02)
+        color: v4(0.41,0.37,0.92,0.96)
+        detail: v4(1.0,0.92,0.23,0.28)
+    }
+    let v = Vertex { dir: v4(0.0,1.0,-0.5,0.0), side: v4(1.0,1.0,-1.0,0.0) }
+    let solid = note_vertex(u,v,note)
+    assert abs(dot3(solid.normal,solid.normal)-1.0) < 0.00001
+    assert solid.clip.w > 1.0 && solid.clip.w < note.position.z
+    let color = shade_note(solid)
+    assert b(rgb(color)) > r(rgb(color)) && opacity(color) == 1.0
+    let lit = flash_vertex(0,u,note)
+    assert lit.age > 0.0 && lit.age < 1.0
+    let edge = shade_flash(lit,u)
+    lit.uv = v2(0.0,0.0)
+    assert b(rgb(shade_flash(lit,u))) > b(rgb(edge))
+    note.detail.y = 0.0
+    for i in 0..4u32 {
+        let dim = flash_vertex(i,u,note)
+        assert dim.clip.x == 0.0 && dim.clip.y == 0.0 && opacity(dim.pigment) == 0.0
+    }
+}
+
+test "Bloom rejects dim pixels, limits glints and lifts shadows on resolve" {
+    let plane = screen_vertex(0)
+    let dim = Texture { width: 1, height: 1, data: [rgba(v3(0.0,0.0,0.0),1.0)] }
+    let lit = Texture { width: 1, height: 1, data: [rgba(v3(32.0,3.0,2.0),1.0)] }
+    let glare = bloom_pass(plane,lit)
+    assert r(rgb(bloom_pass(plane,dim))) == 0.0
+    assert abs(r(rgb(glare))-3.8) < 0.002 && g(rgb(glare)) == 3.0
+    let lifted = resolve(plane,test_camera(),dim,lit)
+    let black = resolve(plane,test_camera(),dim,dim)
+    assert b(rgb(lifted)) > b(rgb(black))+0.5
+}

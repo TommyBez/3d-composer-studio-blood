@@ -1,0 +1,63 @@
+namespace orbita
+
+priv fn snapped(beat: f64, grid: f64) -> f64 {
+    if grid > 0.0 { (beat / grid).round() * grid } else { beat }
+}
+
+// Live notes may bridge the loop boundary. The release time is measured
+// against the unsnapped onset, even when the onset rounds to the next loop.
+@repr(C) @derive(Copy)
+pub struct Interval { pub at: f64, pub length: f64 }
+
+pub fn held_note(start: f64, end: f64, span: f64, grid: f64) -> Interval {
+    let release = if end < start { end + span } else { end }
+    let onset = snapped(start, grid)
+    let at = if span > 0.0 { onset - (onset / span).floor() * span } else { 0.0 }
+    Interval { at, length: (release - start).min(span).max(0.035) }
+}
+
+pub fn paste_offset(duplicate: bool, start: f64, end: f64, cursor: f64, quantize: f64, grid: f64) -> f64 {
+    if duplicate && quantize > 0.0 { ((end - start) / quantize - 0.00001).ceil() * quantize }
+    else { snapped(cursor, grid) - start }
+}
+
+pub fn quantize(at: f64, span: f64, step: f64) -> f64 {
+    snapped(at, step).min(span - step).clamp(0.0, (span - 0.001).max(0.0))
+}
+
+pub fn nudge(k: Key, x: i32, y: i32, resize: bool, grid: f64, span: f64) -> Key {
+    let step = if grid > 0.0 { grid } else { 1.0 / 96.0 }
+    let shift = x.to_f64() * step
+    let at = if resize { k.at } else { (k.at + shift).clamp(0.0, (span - step).max(0.0)) }
+    let length = if resize { (k.length + shift).max(step).min(4096.0) } else { k.length }
+    Key { at, length, pitch: std.num.clamp(k.pitch + y, 0, 127), velocity: k.velocity }
+}
+
+// Translate the whole selection by the same clamped amount. Vertical movement
+// follows the displayed row order, including sparse percussion maps.
+pub fn drag(mut notes: [Key], pitches: [i32], delta: f64, rows: i32, resize: bool, grid: f64, span: f64) {
+    if notes.is_empty() { return }
+    let shift = snapped(delta, grid)
+    if !resize {
+        let low = notes[0].at
+        let high = low
+        for n in notes {
+            low = low.min(n.at)
+            high = high.max(n.at)
+        }
+        shift = shift.clamp(-low, (span - high - 0.001).max(-low))
+    }
+    for n in mut notes {
+        if resize { n.length = (n.length + shift).clamp(0.03125, 4096.0) }
+        else {
+            n.at += shift
+            for i in 0..pitches.len() {
+                if pitches[i] == n.pitch {
+                    let j = std.num.clamp(i.to_i64() - rows.to_i64(), 0, pitches.len().to_i64() - 1)
+                    n.pitch = pitches[j.to_u64()]
+                    break
+                }
+            }
+        }
+    }
+}

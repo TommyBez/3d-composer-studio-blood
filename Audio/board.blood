@@ -1,0 +1,145 @@
+namespace audio
+
+// Eight damped reflections, shared by every voice on this instrument.
+// At up to 96 kHz the longest path (10.31 ms) fits a 1024-sample ring.
+@derive(Copy)
+pub struct Board {
+    paths: [[f32; 1024]; 8] = [[0.0; 1024]; 8]
+    cursor: [u64; 8] = [0; 8], delay: [u64; 8]
+    low: [simd<f32, 4>; 2], reflect: [simd<f32, 4>; 2]
+    damping: f32, resonance: Sympathetic
+    grand: bool = false, mix: f32 = 0.0
+}
+
+pub fn Board.new(rate: f32) -> Board needs { Math } {
+    let ms = [2.48f32, 3.795, 4.27, 5.47, 6.11, 7.815, 9.295, 10.31]
+    let delay = [0u64; 8]
+    let gain = [0.0f32; 8]
+    for i in 0..8u64 {
+        delay[i] = (rate * ms[i] * 0.001).round().clamp(32.0, 1024.0).to_u64()
+        let damping = -6.91 * (delay[i].to_f32() / rate) / 0.254
+        // The studio mix uses the f32-rounded exponential. Evaluating it in
+        // double precision keeps constant-folded and dynamic rates identical.
+        gain[i] = Math.exp64(damping.to_f64()).to_f32()
+    }
+    Board {
+        delay, low: [splat(0.0); 2], reflect: [load4(gain, 0), load4(gain, 4)]
+        damping: 1.0 - Math.exp(-TAU * 6950.0 / rate), resonance: Sympathetic.new(rate)
+    }
+}
+pub fn Board.reset(mut b: Board) {
+    b.paths = [[0.0; 1024]; 8]
+    b.cursor = [0; 8]
+    b.low = [splat(0.0); 2]
+    b.mix = 0.0
+    b.grand = false
+    b.resonance.reset()
+}
+
+pub fn Board.select(mut b: Board, sound: Sound, length: f32) {
+    b.grand = sound is .Grand
+    if b.grand { b.resonance.target = (0.39 * length).clamp(0.035, 0.84) }
+    b.mix = board_gain(sound)
+}
+
+priv fn board_gain(sound: Sound) -> f32 {
+    match sound {
+        .Grand => 0.39
+        .House => 0.16
+        s if s.within(.Nylon, .Timpani) => board(s)
+        _ => 0.0
+    }
+}
+
+// Read before writing. Every path is at least one full chunk long.
+priv fn Board.span(mut b: Board, mut left: [f32], mut right: [f32], start: u64, count: u64) {
+    let lines = [[0.0f32; 32]; 8]
+    for k in 0..8u64 {
+        let head = b.cursor[k]
+        let ahead = std.num.min(b.delay[k] - head, count)
+        for i in 0..ahead { lines[k][i] = b.paths[k][head+i] }
+        for i in ahead..count { lines[k][i] = b.paths[k][i-ahead] }
+    }
+    let damping = splat(b.damping)
+    for k in 0..2u64 {
+        let offset = k * 4
+        let low = b.low[k]
+        let gain = b.reflect[k]
+        let at = 0u64
+        while at < count {
+            let frame = [splat(0.0); 4]
+            for i in 0..4u64 { frame[i] = load4(lines[offset+i], at) }
+            frame = transpose(frame)
+            for i in 0..std.num.min(4u64, count - at) {
+                low = low + damping * (frame[i] - low)
+                frame[i] = low * gain
+            }
+            frame = transpose(frame)
+            for i in 0..4u64 { store4(frame[i], mut lines[offset+i], at) }
+            at += 4
+        }
+        b.low[k] = low
+    }
+    let dry_l = [0.0f32; 32]
+    let dry_r = dry_l
+    for i in 0..count {
+        dry_l[i] = left[start+i]
+        dry_r[i] = right[start+i]
+    }
+    let wet = splat(b.mix)
+    let scale = splat(0.35355338)
+    let at = 0u64
+    while at < count {
+        let l = load4(dry_l, at)
+        let r = load4(dry_r, at)
+        let y = [splat(0.0); 8]
+        for k in 0..8u64 { y[k] = load4(lines[k], at) }
+        // Orthogonal stereo taps and a normalised Hadamard reflection.
+        let a = (y[0] + y[2] - y[4] - y[6]) * splat(0.5)
+        let c = (y[1] - y[3] + y[5] - y[7]) * splat(0.5)
+        for stride in [1u64, 2, 4] {
+            let block = 0u64
+            while block < 8 {
+                for j in 0..stride {
+                    let i = block + j
+                    let (x,z) = (y[i], y[i+stride])
+                    y[i] = x + z
+                    y[i+stride] = x - z
+                }
+                block += stride * 2
+            }
+        }
+        let send_l = splat(0.375) * l
+        let send_r = splat(0.375) * r
+        let next = [
+            scale * y[0] + send_l, scale * y[1] + send_r, scale * y[2] - send_l, scale * y[3] + send_r,
+            scale * y[4] + send_r, scale * y[5] - send_l, scale * y[6] + send_r, scale * y[7] + send_l,
+        ]
+        for k in 0..8u64 { store4(next[k], mut lines[k], at) }
+        store4(l + wet * (a - splat(0.18) * l), mut dry_l, at)
+        store4(r + wet * (c - splat(0.18) * r), mut dry_r, at)
+        at += 4
+    }
+    for k in 0..8u64 {
+        let head = b.cursor[k]
+        let ahead = std.num.min(b.delay[k] - head, count)
+        for i in 0..ahead { b.paths[k][head+i] = lines[k][i] }
+        for i in ahead..count { b.paths[k][i-ahead] = lines[k][i] }
+        b.cursor[k] = (head + count) % b.delay[k]
+    }
+    for i in 0..count {
+        left[start+i] = dry_l[i]
+        right[start+i] = dry_r[i]
+    }
+}
+
+pub fn Board.render(mut b: Board, mut left: [f32], mut right: [f32]) {
+    if b.mix == 0.0 { return }
+    if b.grand { b.resonance.render(mut left, mut right) }
+    let start = 0u64
+    while start < left.len() {
+        let count = std.num.min(CHUNK, left.len() - start)
+        b.span(mut left, mut right, start, count)
+        start += count
+    }
+}

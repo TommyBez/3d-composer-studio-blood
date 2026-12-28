@@ -1,0 +1,130 @@
+namespace orbita
+
+priv struct PianoGrid {
+    box: Box = Box {}
+    ruler: Box = Box {}
+    music: Box = Box {}
+    piano: bool = false
+    pitched: bool = true
+    rows: Vec<i32> = []
+    lookup: [i32; 128] = [-1; 128]
+    left: f64 = 0.0
+    top: f64 = 0.0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    height: f64 = 16.0
+    unit: f64 = 1.0
+    bar: f64 = 1.0
+    width: f64 = 0.0
+}
+
+priv fn white_key(p: i32) -> bool {
+    match p % 12 { 1 | 3 | 6 | 8 | 10 => false, _ => true }
+}
+
+priv fn key_rows(t: Track, patch: Instrument) -> Vec<i32> {
+    let rows: Vec<i32> = []
+    if patch.range.is_some() {
+        for i in 0..128i32 { rows.push(127-i) }
+    } else {
+        let keys = percussion(patch)
+        let more = [false; 128]
+        for n in t.notes { more[n.pitch.to_u64()] = true }
+        for k in keys { rows.push(k.to_i32()); more[k.to_u64()] = false }
+        for j in 0..128u64 { if more[127-j] { rows.push((127-j).to_i32()) } }
+    }
+    rows
+}
+
+priv fn editor_body(e: Box) -> Box { rect(e.x,e.y+45.0,e.w,e.h-45.0) }
+
+priv fn grid_geometry(st: Studio, area: Box, mut scroll: Scrolls) -> PianoGrid {
+    let tab = st.book.workspace.tab
+    if !area.valid() || tab == "mixer" || st.book.song.tracks.is_empty() { return PianoGrid {} }
+    let s = st.book.song
+    let piano = tab == "piano"
+    let header = if piano { 30.0f64 } else { 35.0f64 }
+    let left = if piano { 65.0f64 } else { 19.0f64 }
+    let margin = if piano { 0.0f64 } else { 7.0f64 }
+    let min_bar = if piano { 141.0f64 } else { 65.0f64 }
+    let b = editor_body(area)
+    if piano { b.h -= 33.0 }
+    let ruler = rect(b.x,b.y,b.w,header)
+    let music = rect(b.x+left,b.y+header,b.w-left,b.h-header)
+    let base = (music.w-margin).max(s.chords.len().to_f64()*min_bar)
+    let width = (base*st.book.workspace.zoom).round()
+    let unit = (width/beats(s)).max(1.0)
+    let dx = (width+margin-music.w).max(0.0)
+    scroll.horizontal = scroll.horizontal.clamp(0.0,dx)
+    let grid = PianoGrid {
+        box: b, ruler, music, piano, unit, width, dx
+        left: music.x-scroll.horizontal, bar: bar_span(s.meter)*unit
+    }
+    if piano {
+        let .Some(idx) = selected_index(st.book) else { return PianoGrid {} }
+        let t = s.tracks[idx]
+        let patch = st.library.catalog.items[patch_number(st.library.catalog.items,t.sound)]
+        grid.pitched = patch.range.is_some()
+        grid.rows = key_rows(t,patch)
+        let count = std.num.max(1u64,grid.rows.len())
+        grid.height = (music.h/count.to_f64()).max(16.0)
+        grid.dy = (grid.height*count.to_f64()-music.h).max(0.0)
+        for i in 0..grid.rows.len() { grid.lookup[grid.rows[i].to_u64()] = i.to_i32() }
+        if scroll.piano < 0.0 {
+            let mean = typical_key(patch)
+            if !t.notes.is_empty() {
+                let sum = 0i64
+                for n in t.notes { sum += n.pitch }
+                mean = sum/t.notes.len().to_i64()
+            }
+            let found = grid.lookup[mean.to_u64()]
+            let row = if found < 0 { count/2 } else { found.to_u64() }
+            scroll.piano = row.to_f64()*grid.height-music.h*0.5
+        }
+        scroll.piano = scroll.piano.round().clamp(0.0,grid.dy)
+        grid.top = music.y-scroll.piano
+    } else {
+        let count = s.tracks.len().to_f64()
+        grid.height = ((music.h-margin)/count).max(14.0)
+        grid.dy = (grid.height*count+margin-music.h).max(0.0)
+        scroll.arrangement = scroll.arrangement.clamp(0.0,grid.dy)
+        grid.top = music.y-scroll.arrangement
+    }
+    grid
+}
+
+priv fn grid_position(g: PianoGrid, p: XY) -> f64 { ((p.x-g.left)/g.unit).max(0.0) }
+
+priv fn head_position(g: PianoGrid, position: f64) -> Box {
+    let x = g.left+position*g.unit
+    if !g.box.valid() || x < g.music.x-0.1 || x > g.music.right() { return Box {} }
+    rect(x.round()-5.0,g.box.y,11.0,g.box.h)
+}
+
+priv fn play_head(c: Canvas) needs { Graphics } {
+    let b = c.bounds
+    let x = b.x
+    let y = b.y
+    let end = b.bottom()
+    poly(c,[x,y,x+11.0,y,x+11.0,y+4.0,x+6.25,y+8.0,x+6.25,end,x+4.75,end,x+4.75,y+8.0,x,y+4.0],LIME,1.0,0.0)
+}
+
+priv fn note_box(g: PianoGrid, n: Note) -> Box {
+    let index = g.lookup[n.pitch.to_u64()]
+    if index < 0 { return Box {} }
+    rect(g.left+n.at*g.unit,g.top+g.height*index.to_f64()+1.0,(n.length*g.unit-1.2).max(3.0),g.height-2.0)
+}
+
+priv fn note_at(g: PianoGrid, t: Track, p: XY) -> Option<u64> {
+    if !g.music.contains(p) { return .None }
+    let i = t.notes.len()
+    while i > 0 {
+        i -= 1
+        if note_box(g,t.notes[i]).inset(-1.0,0.0).contains(p) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn selection_box(d: Drag) -> Box {
+    rect(d.start.x.min(d.point.x),d.start.y.min(d.point.y),(d.start.x-d.point.x).abs(),(d.start.y-d.point.y).abs())
+}

@@ -1,0 +1,168 @@
+namespace orbita
+
+// Rebuild the vector master at each native size. These extra drawing
+// primitives are only reachable from the developer tool.
+pub extern service IconDrawing {
+    @indirect fn archive(fp: u64, obj: Obj, method: u64, root: Obj, secure: bool, error: u64) -> Obj
+    fn ink(rgb: Obj, @ptr components: [f64]) -> Obj = "CGColorCreate"
+    fn release_ink(color: Obj) = "CGColorRelease"
+    fn gradient(space: Obj, colors: Obj, positions: u64) -> Obj = "CGGradientCreateWithColors"
+    fn release_gradient(gradient: Obj) = "CGGradientRelease"
+    fn radial(ctx: Obj, brush: Obj, move start: XY, inner: f64, move end: XY, radius: f64, flags: u32) = "CGContextDrawRadialGradient"
+    fn linear(ctx: Obj, brush: Obj, move start: XY, move end: XY, flags: u32) = "CGContextDrawLinearGradient"
+    fn ellipse(move box: Box, transform: u64) -> Obj = "CGPathCreateWithEllipseInRect"
+    fn clip(ctx: Obj) = "CGContextClip"
+    fn stroked(ctx: Obj) = "CGContextReplacePathWithStrokedPath"
+    fn fill(ctx: Obj, ink: Obj) = "CGContextSetFillColorWithColor"
+    fn stroke(ctx: Obj, ink: Obj) = "CGContextSetStrokeColorWithColor"
+}
+
+priv bundle IconPaint = { IconDrawing, Paint }
+@derive(Copy)
+priv struct IconCanvas { ctx: Obj, space: Obj }
+
+priv fn icon_ink(c: IconCanvas, rgb: u32, a: f64) -> Obj needs { IconDrawing } {
+    IconDrawing.ink(c.space,[red(rgb),green(rgb),blue(rgb),a])
+}
+
+priv fn icon_gradient(c: IconCanvas, colors: [u32], alpha: f64, start: XY, end: XY, radius: f64)
+    needs { IconPaint } {
+    let list = array()
+    for i in 0..colors.len() {
+        let opacity = if radius > 0.0 && i == 1 { 0.0f64 } else { alpha }
+        let ink = icon_ink(c,colors[i],opacity)
+        list.add(ink)
+        IconDrawing.release_ink(ink)
+    }
+    let g = IconDrawing.gradient(c.space,list,0)
+    defer IconDrawing.release_gradient(g)
+    if radius > 0.0 { IconDrawing.radial(c.ctx,g,start,0.0,start,radius,0) }
+    else { IconDrawing.linear(c.ctx,g,start,end,3) }
+}
+
+priv fn icon_spot(c: IconCanvas, p: XY, radius: f64, rgb: u32, alpha: f64) needs { IconPaint } {
+    icon_gradient(c,[rgb,rgb],alpha,p,p,radius)
+}
+
+priv fn icon_shadow(c: IconCanvas, path: Obj, dx: f64, blur: f64, shade: u32, alpha: f64, rgb: u32)
+    needs { IconPaint } {
+    let dark = icon_ink(c,shade,alpha)
+    let fill = icon_ink(c,rgb,1.0)
+    defer IconDrawing.release_ink(dark)
+    defer IconDrawing.release_ink(fill)
+    Graphics.save(c.ctx)
+    Graphics.shadow(c.ctx,xy(dx,-13.0),blur,dark)
+    Graphics.path(c.ctx,path)
+    IconDrawing.fill(c.ctx,fill)
+    Graphics.paint(c.ctx)
+    Graphics.restore(c.ctx)
+}
+
+priv fn icon_rings(c: IconCanvas) needs { IconPaint } {
+    let radii = [376.0f64,309.0,246.0]
+    let opacity = [1.0f64,0.58,0.34]
+    for i in 0..radii.len() {
+        let d = radii[i]
+        let h = d*0.647
+        let circle = IconDrawing.ellipse(rect(-d,-h,2.0*d,2.0*h),0)
+        defer Graphics.free_path(circle)
+        Graphics.save(c.ctx)
+        Graphics.width(c.ctx,if i == 0 { 13.0 } else { 8.0 })
+        Graphics.path(c.ctx,circle)
+        IconDrawing.stroked(c.ctx)
+        IconDrawing.clip(c.ctx)
+        icon_gradient(c,[0x5dd7ff,0xb590ff,0xff8a96],opacity[i],xy(-d,12.0),xy(d,24.0),0.0)
+        Graphics.restore(c.ctx)
+    }
+}
+
+priv fn icon_wave(c: IconCanvas) needs { IconPaint, MacMath } {
+    let heights = [77.0f64,161.0,336.0,495.0,288.0,191.0,65.0]
+    Graphics.rotate(c.ctx,-0.57)
+    for i in 0..heights.len() {
+        let x = (i.to_f64()-3.0)*64.0
+        let h = heights[i]
+        let mid = MacMath.sin(i.to_f64()*1.03)*43.0
+        let r = rect(x-24.0,mid-h/2.0,48.0,h)
+        let path = Graphics.round_rect(r,24.0,24.0,0)
+        defer Graphics.free_path(path)
+        icon_shadow(c,path,6.0,21.0,0x090621,0.83,0xc0f85f)
+        Graphics.save(c.ctx)
+        Graphics.path(c.ctx,path)
+        IconDrawing.clip(c.ctx)
+        icon_gradient(c,[0xf9ffe2,0xdeff8f,0xb1f45e,0x7fcc3b],1.0,xy(x-15.0,r.bottom()),xy(x+25.0,r.y),0.0)
+        Graphics.restore(c.ctx)
+    }
+    Graphics.rotate(c.ctx,0.57)
+    for angle in [0.61f64,3.83] {
+        let x = 376.0*MacMath.cos(angle)
+        let y = 376.0*0.647*MacMath.sin(angle)
+        let glow = if x < 0.0 { 0x5ac8ffu32 } else { 0xff7e8du32 }
+        icon_spot(c,xy(x,y),105.0,glow,0.84)
+        let ink = icon_ink(c,glow,1.0)
+        let shine = icon_ink(c,WHITE,0.87)
+        defer IconDrawing.release_ink(ink)
+        defer IconDrawing.release_ink(shine)
+        IconDrawing.fill(c.ctx,ink)
+        Graphics.ellipse(c.ctx,square(x,y,66.0))
+        IconDrawing.fill(c.ctx,shine)
+        Graphics.ellipse(c.ctx,rect(x-18.0,y-9.0,18.0,20.0))
+    }
+}
+
+priv fn render_icon(n: u64) -> Obj needs { IconPaint, MacMath, std.Unsafe } fails { Problem } {
+    let rgb = Graphics.space(Graphics.srgb().read())
+    defer Graphics.release_space(rgb)
+    let ctx = Graphics.bitmap(0,n,n,8,4*n,rgb,1)
+    if ctx.nil() { fail .Notice("Missing icon context.") }
+    defer Graphics.close(ctx)
+    let scale = n.to_f64()/1024.0
+    Graphics.scale(ctx,scale,scale)
+    let c = IconCanvas { ctx, space: rgb }
+    let base = Graphics.round_rect(rect(100.0,100.0,824.0,824.0),185.0,185.0,0)
+    defer Graphics.free_path(base)
+    icon_shadow(c,base,0.0,23.0,0,0.42,0x191927)
+    Graphics.save(ctx)
+    Graphics.path(ctx,base)
+    IconDrawing.clip(ctx)
+    icon_gradient(c,[0x353544,0x191928,0x0c0914],1.0,xy(415.0,930.0),xy(516.0,94.0),0.0)
+    icon_spot(c,xy(138.0,385.0),551.0,0x443bd6,0.71)
+    icon_spot(c,xy(825.0,657.0),511.0,0x893164,0.81)
+    icon_spot(c,xy(511.0,483.0),353.0,0x0d0915,0.9)
+    Graphics.translate(ctx,512.0,512.0)
+    Graphics.rotate(ctx,0.37)
+    icon_rings(c)
+    icon_wave(c)
+    Graphics.restore(ctx)
+    let line = icon_ink(c,WHITE,0.20)
+    defer IconDrawing.release_ink(line)
+    Graphics.width(ctx,4.0)
+    Graphics.path(ctx,base)
+    IconDrawing.stroke(ctx,line)
+    Graphics.trace(ctx)
+    let image = Graphics.image(ctx)
+    if image.nil() { fail .Notice("Could not draw the Orbita icon.") }
+    defer Graphics.free(image)
+    image_png(image)
+}
+
+priv fn icon_set(save: bool) needs { IconPaint, MacMath, Disk, std.Unsafe } fails { Problem } {
+    let folder = file_url(".build/Orbita.iconset")
+    folder_at(folder,true)?
+    for size in [16u64,32,128,256,512] {
+        for factor in [1u64,2] {
+            let pool = Mac.pool()
+            defer Mac.pop(pool)
+            let suffix = if factor == 1 { "" } else { "@2x" }
+            let name = "icon_${size}x$size$suffix.png"
+            let png = render_icon(size*factor)?
+            if png.nil() { fail .Notice("PNG compression failed for $name.") }
+            write_file(folder.child(name),png.bytes(),false)?
+        }
+    }
+    let archive = icon_archive(folder)?
+    let icon = alloc(c"NSImage").one(c"initWithData:",data_ref(archive)).auto()
+    if icon.nil() || icon.get(c"representations").count() < 10 { fail .Notice("Incomplete icon archive.") }
+    write_file(file_url(if save { "Bundle/Orbita.icns" } else { ".build/Orbita.icns" }),archive,false)?
+    report("Orbita.icns · 10 sizes rendered from Blood")
+}

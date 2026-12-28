@@ -1,0 +1,76 @@
+namespace orbita
+
+// The 4 KiB aligned header matches desktop WAVs. The sample data starts at
+// the same offset for a 24-bit mix and the 32-bit floating-point stem lanes.
+priv fn wave_header(frames: u64, floating: bool) -> Vec<u8> {
+    let stride = if floating { 8u32 } else { 6u32 }
+    let size = frames.to_u32() * stride
+    let out = Vec.with_capacity<u8>(4096)
+    out.push_str("RIFF")
+    out.push_u32_le(size + 4088)
+    out.push_str("WAVEJUNK")
+    out.push_u32_le(28)
+    out.resize_u8(48, 0)
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(if floating { 3u16 } else { 1u16 })
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(48000 * stride)
+    out.push_u16_le(stride.to_u16())
+    out.push_u16_le(stride.to_u16() * 4)
+    out.push_str("FLLR")
+    out.push_u32_le(4008)
+    out.resize_u8(4088, 0)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out
+}
+
+priv fn signed_24(value: f32) -> u32 {
+    (value * 8388608.0).round().clamp(-8388608.0, 8388607.0).to_i32().to_u32() & 0x00ffffff
+}
+
+priv fn wave_samples(left: [f32], right: [f32], floating: bool, mut out: Vec<u8>) {
+    assert left.len() == right.len()
+    out.clear()
+    if floating {
+        out.reserve_u8(left.len() * 8)
+        for i in 0..left.len() {
+            out.push_u32_le(left[i].to_bits())
+            out.push_u32_le(right[i].to_bits())
+        }
+    } else {
+        out.reserve_u8(left.len() * 6)
+        for i in 0..left.len() {
+            out.push_u24_le(signed_24(left[i]))
+            out.push_u24_le(signed_24(right[i]))
+        }
+    }
+}
+
+priv const WAV_ERROR: str = "Could not write the audio file. Check the destination and available space."
+
+priv fn open_wav(url: Obj, frames: u64, floating: bool) -> Obj needs { Mac, Disk } fails { Problem } {
+    if frames > 86544000 || frames == 0 { fail .Notice(WAV_ERROR) }
+    write_file(url, wave_header(frames, floating), true)?
+    let writer = cls(c"NSFileHandle").two(c"fileHandleForWritingToURL:error:", url, Obj {})
+    if writer.nil() { fail .Notice(WAV_ERROR) }
+    let seek = sel(c"seekToOffset:error:")
+    if !Disk.seek(imp(writer, seek), writer, seek, 4096, 0) { close_writer(writer); fail .Notice(WAV_ERROR) }
+    writer
+}
+
+priv fn append_wav(writer: Obj, bytes: [u8]) needs { Mac, Disk } fails { Problem } {
+    if bytes.is_empty() { return }
+    let obj = alloc(c"NSData")
+    let s = sel(c"initWithBytesNoCopy:length:freeWhenDone:")
+    let data = Disk.no_copy(imp(obj, s), obj, s, bytes, false)
+    defer data.drop()
+    let write = sel(c"writeData:error:")
+    if data.nil() || !Disk.action(imp(writer, write), writer, write, data, 0) { fail .Notice(WAV_ERROR) }
+}
+
+priv fn close_writer(writer: Obj) needs { Mac } {
+    let _ = writer.query(c"closeAndReturnError:", Obj {})
+}

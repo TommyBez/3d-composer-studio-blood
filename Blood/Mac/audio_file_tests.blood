@@ -1,0 +1,66 @@
+namespace orbita
+
+priv fn stereo_wave(url: Obj, floating: bool) needs { Mac, Disk } fails { Problem } {
+    let n = 4097u64
+    let left = [((i%281).to_f32()-140.0)/251.0 for i in 0..n]
+    let right = [((i%171).to_f32()-85.0)/101.0 for i in 0..n]
+    left[0] = 0.5
+    right[0] = 0.0
+    left[1] = 0.0
+    right[1] = -0.75
+    let data = wave_header(n,floating)
+    let words: Vec<u8> = []
+    wave_samples(left,right,floating,mut words)
+    data.push_bytes(words)
+    write_file(url,data,true)?
+}
+
+test "Studio import preserves the desktop stereo balance" {
+    provide { std.Unsafe } {
+        provide { Mac, Disk, SoundFile, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            for floating in [true,false] {
+                let url = file_url(".build").child("stereo-${uuid()}.wav")
+                stereo_wave(url,floating)?
+                defer discard_stage(url)
+                let buffer = read_audio(url)?
+                let a = channel_samples(buffer,0,4097)?
+                let b = channel_samples(buffer,1,4097)?
+                assert input_samples(url)?.is_some()
+                let mix = mono_input(url)?
+                assert mix == convert_input(buffer)?
+                assert mix.len() == 4097 && a.len() == mix.len() && b.len() == mix.len()
+                let gain = 0.49999997f32
+                for i in 0..mix.len() { assert mix[i] == (a[i]+b[i])*gain }
+            }
+        }
+    }
+}
+
+test "Studio import matches AVAudioFile for FLAC and AIFF at three rates" {
+    provide { std.Unsafe } {
+        provide { Mac, SoundFile, objc.BlockSys, objc.DarwinBlockRuntime } {
+            let outer = Mac.pool()
+            defer Mac.pop(outer)
+            for path in ["Benchmarks/Fixtures/Backlit.flac",".build/ai-command.aiff","Resources/Studio/tamb.flac","Resources/Studio/pizzicato.flac"] {
+                let pool = Mac.pool()
+                defer Mac.pop(pool)
+                let url = file_url(path)
+                let .Some(raw) = input_samples(url)? else { assert false; return }
+                let buffer = read_audio(url)?
+                let n = uint32(buffer,c"frameLength")
+                assert raw.rate.to_f64() == buffer.get(c"format").double(c"sampleRate")
+                assert raw.data.len() == n*raw.channels
+                for c in 0..raw.channels {
+                    let channel = channel_samples(buffer,c,n)?
+                    for i in 0..n { assert raw.data[i*raw.channels+c] == channel[i] }
+                }
+                let original = convert_input(buffer)?
+                let actual = mono_input(url)?
+                assert actual.len() == original.len()
+                for i in 0..original.len() { assert actual[i] == original[i] }
+            }
+        }
+    }
+}

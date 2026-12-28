@@ -1,0 +1,184 @@
+namespace orbita
+
+priv const METERS: [str; 8] = ["2/4","3/4","4/4","5/4","6/8","7/8","9/8","12/8"]
+priv const LOUDNESS_LEVELS: [i64; 5] = [0,-14,-16,-18,-23]
+
+priv fn native_menu(title: str) -> Obj needs { Mac } {
+    alloc(c"NSMenu").one(c"initWithTitle:",ns(title)).auto()
+}
+
+priv fn child_menu(parent: Obj, title: str) -> Obj needs { Mac } {
+    let child = native_menu(title)
+    let item = make(c"NSMenuItem")
+    item.put(c"setTitle:",ns(title))
+    item.put(c"setSubmenu:",child)
+    parent.put(c"addItem:",item)
+    child
+}
+
+priv fn native_choice(menu: Obj, title: str, action: u64, key: str, modifiers: u64) -> Obj needs { Mac, AppKit } {
+    let a = alloc(c"NSMenuItem")
+    let s = sel(c"initWithTitle:action:keyEquivalent:")
+    let item = AppKit.menu(imp(a,s),a,s,ns(title),action,ns(key)).auto()
+    item.set_int(c"setKeyEquivalentModifierMask:",modifiers)
+    menu.put(c"addItem:",item)
+    item
+}
+
+priv fn separator(menu: Obj) needs { Mac } {
+    menu.put(c"addItem:",cls(c"NSMenuItem").get(c"separatorItem"))
+}
+
+priv fn command_item(menu: Obj, delegate: Obj, title: str, action: str, id: str, index: u64, key: str, mods: u64) -> Obj
+    needs { Mac, AppKit } {
+    let item = native_choice(menu,title,sel(c"activateCommand:"),key,mods)
+    item.put(c"setTarget:",delegate)
+    item.attach(c"command",ns(action))
+    item.attach(c"targetID",ns(id))
+    item.attach(c"index",number(index))
+    item
+}
+
+priv fn add_choice(menu: Obj, delegate: Obj, title: str, action: str, id: str, index: u64, check: bool) needs { Mac, AppKit } {
+    let item = command_item(menu,delegate,title,action,id,index,"",0)
+    if check { item.set_int(c"setState:",1) }
+}
+
+priv fn add_commands(menu: Obj, delegate: Obj, list: [Command], entries: [str]) needs { Mac, AppKit } {
+    for id in entries {
+        if id == "-" { separator(menu); continue }
+        for item in list {
+            if item.id != id { continue }
+            let native = (item.mods & CMD) != 0
+            let key = if id == "tracks" { "0" } else if native { item.key.clone() } else { "" }
+            let title = item.title.clone()
+            if key.is_empty() { title.push("   ${std.text.replace(shortcut(item),"Space","␣")}") }
+            let _ = command_item(menu,delegate,title,if id == "escape" { "collapse" } else { id },"",0,key,if native { item.mods } else { CMD })
+            break
+        }
+    }
+}
+
+priv fn audio_menu(menu: Obj, delegate: Obj, track: str, include_track: bool) needs { Mac, AppKit } {
+    if include_track {
+        add_choice(menu,delegate,"Audio track…","import","vocal",0,false)
+        separator(menu)
+    }
+    let modes = ["melody","bass","rhythm"]
+    let titles = ["Melody","Bass line","Chord rhythm"]
+    for i in 0..3u64 {
+        let title = if include_track { "Extract ${std.text.ascii_lower_str(titles[i])}…" }
+            else if track.is_empty() { "${titles[i]}…" } else { titles[i].clone() }
+        if track.is_empty() { add_choice(menu,delegate,title,"import",modes[i],0,false) }
+        else { add_choice(menu,delegate,title,"extractPart",track,i,false) }
+    }
+}
+
+priv fn install_menu(delegate: Obj, list: [Command]) needs { Mac, AppKit } {
+    let bar = native_menu("")
+    let main = child_menu(bar,"Orbita")
+    let _ = native_choice(main,"About Orbita",sel(c"orderFrontStandardAboutPanel:"),"",CMD)
+    add_commands(main,delegate,list,["settings","-"])
+    let _ = native_choice(main,"Hide Orbita",sel(c"hide:"),"h",CMD)
+    let _ = native_choice(main,"Quit Orbita",sel(c"terminate:"),"q",CMD)
+    let file = child_menu(bar,"File")
+    add_commands(file,delegate,list,["new","open","library","import"])
+    audio_menu(child_menu(file,"Extract MIDI from Audio"),delegate,"",false)
+    add_commands(file,delegate,list,["save","saveAs","-","export"])
+    let _ = native_choice(file,"Close Window",sel(c"performClose:"),"w",CMD)
+    let edit = child_menu(bar,"Edit")
+    add_commands(edit,delegate,list,["undo","redo","-","cut","copy","paste","selectAll","add","harmony","duplicateTrack","-","composer"])
+    let transport = child_menu(bar,"Transport")
+    add_commands(transport,delegate,list,["toggle","stop","click","loop","tap","voice","handsFree","record"])
+    let view = child_menu(bar,"View")
+    add_commands(view,delegate,list,["tracks","inspector","arrangement","piano","mixer","editor","expand","escape","immersive","projection"])
+    let _ = native_choice(view,"Enter Full Screen",sel(c"toggleFullScreen:"),"f",CMD | CTRL)
+    let win = child_menu(bar,"Window")
+    let _ = native_choice(win,"Minimize",sel(c"performMiniaturize:"),"m",CMD)
+    let _ = native_choice(win,"Zoom",sel(c"performZoom:"),"",CMD)
+    let help = child_menu(bar,"Help")
+    add_commands(help,delegate,list,["guide"])
+    let a = app()
+    a.put(c"setMainMenu:",bar)
+    a.put(c"setWindowsMenu:",win)
+    a.put(c"setHelpMenu:",help)
+}
+
+priv fn track_menu(menu: Obj, delegate: Obj, b: Book, id: str) needs { Mac, AppKit } {
+    let .Some(i) = track_index(b.song,id) else { return }
+    add_choice(menu,delegate,"Track Controls","inspectTrack",id,0,false)
+    if b.song.tracks[i].take.is_none() {
+        add_choice(menu,delegate,"Change Instrument…","instrument",id,0,false)
+        add_choice(menu,delegate,"Edit Notes","editNotes",id,0,false)
+    } else { audio_menu(child_menu(menu,"Extract MIDI"),delegate,id,false) }
+    add_choice(menu,delegate,"Duplicate","duplicateTrack",id,0,false)
+    let up = command_item(menu,delegate,"Move Up","trackUp",id,0,"",0)
+    let down = command_item(menu,delegate,"Move Down","trackDown",id,0,"",0)
+    up.set_flag(c"setEnabled:",i > 0)
+    down.set_flag(c"setEnabled:",i+1 < b.song.tracks.len())
+    separator(menu)
+    add_choice(menu,delegate,"Delete Track","deleteTrack",id,0,false)
+}
+
+priv fn options_menu(ui: Interface, st: Studio, item: Target) -> Obj needs { Mac, AppKit } {
+    let menu = native_menu("")
+    menu.set_flag(c"setAutoenablesItems:",false)
+    let delegate = ui.delegate
+    let p = ui.panel
+    match item.action {
+        "project" => {
+            add_choice(menu,delegate,"Rename…","rename","",0,false)
+            separator(menu)
+            for pair in [("New Project","new"),("Open…","open"),("Example Projects…","library")] {
+                add_choice(menu,delegate,pair.0,pair.1,"",0,false)
+            }
+            audio_menu(child_menu(menu,"Import Audio"),delegate,"",true)
+            separator(menu)
+            add_choice(menu,delegate,"Save","save","",0,false)
+            add_choice(menu,delegate,"Save As…","saveAs","",0,false)
+        }
+        "trackMenu" => track_menu(menu,delegate,st.book,item.id)
+        "meter" => for i in 0..8u64 {
+            add_choice(menu,delegate,METERS[i],"setMeter",METERS[i],i,meter_name(st.book.song.meter) == METERS[i])
+        }
+        "gridSize" => for i in 0..6u64 {
+            add_choice(menu,delegate,GRID_TITLES[i],"setGrid","",i,st.book.workspace.quantize == GRID_STEPS[i])
+        }
+        "noteLength" => for i in 0..6u64 {
+            add_choice(menu,delegate,LENGTH_TITLES[i],"setLength","",i,st.book.workspace.length == LENGTH_STEPS[i])
+        }
+        "importOptions" => audio_menu(menu,delegate,"",true)
+        "extract" => audio_menu(menu,delegate,item.id,false)
+        "vocalEffect" => {
+            if track_index(st.book.song,item.id) is .Some(i) && st.book.song.tracks[i].take is .Some(take) {
+                for j in 0..5u64 {
+                    let style = VOCAL_STYLES[j]
+                    add_choice(menu,delegate,style_name(style),"setEffect",item.id,j,style == take.style)
+                }
+            }
+        }
+        "loudness" => for i in 0..5u64 {
+            let v = LOUDNESS_LEVELS[i]
+            let name = if i == 0 { "Keep mix" } else { "$v LUFS" }
+            add_choice(menu,delegate,name,"setLoudness","",i,(p.options.target ?? 0.0) == v.to_f64())
+        }
+        "microphones" => for i in 0..p.names.len() {
+            add_choice(menu,delegate,p.names[i],"microphone",p.identifiers[i],i,st.input == p.identifiers[i])
+        }
+        "rootChoices" => for i in 0..12u64 { add_choice(menu,delegate,spelling(i.to_i64()),"setRoot","",i,false) }
+        "qualityChoices" => for i in 0..19u64 {
+            let value = COMMON_CHORDS[i]
+            add_choice(menu,delegate,if value.is_empty() { "Major" } else { value },"setQuality","",i,false)
+        }
+        _ => {}
+    }
+    menu
+}
+
+priv fn popup(ui: Interface, st: Studio, item: Target) needs { Mac, AppKit } {
+    let menu = options_menu(ui,st,item)
+    if menu.word(c"numberOfItems") == 0 { return }
+    let anchor = xy(item.box.x,ui.main.height-item.box.bottom()-3.0)
+    let s = sel(c"popUpMenuPositioningItem:atLocation:inView:")
+    let _ = AppKit.popup(imp(menu,s),menu,s,Obj {},anchor,ui.main.view)
+}

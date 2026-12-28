@@ -1,0 +1,94 @@
+namespace orbita
+
+priv struct Held {
+    track: str
+    beat: f64
+    velocity: i64
+    armed: bool
+    sound: u32
+}
+
+priv struct Keyboard {
+    notes: Map<i64, Held> = Map.new()
+    deferred: Set<i64> = Set.new()
+    sustain: bool = false
+    batch: str = ""
+    last: f64 = 0.0
+    preview: Map<i64, f64> = Map.new()
+}
+
+priv fn audition(mut k: Keyboard, player: Player, patch: Instrument, pitch: i64, velocity: i64, duration: f64, samples: bool)
+    needs { Mac, audio.Words, std.Unsafe } {
+    if player.device.is_null() || k.notes.contains(pitch) { return }
+    k.preview.insert(pitch, Mac.now() + duration)
+    play_key(player, pitch, velocity, patch, samples)
+}
+
+priv fn release_preview(mut k: Keyboard, player: Player, now: f64) needs { audio.Words, std.Unsafe } {
+    if player.device.is_null() || k.preview.is_empty() { return }
+    for pitch in k.preview.keys() {
+        if (k.preview.get(pitch) ?? 0.0) <= now {
+            let _ = k.preview.remove(pitch)
+            if !k.notes.contains(pitch) { audio.key(player.device, 0, pitch.to_u32(), 0, false) }
+        }
+    }
+}
+
+priv fn perform_key(mut k: Keyboard, mut b: Book, player: Player, pitch: i64, velocity: i64, catalog: [Instrument])
+    needs { Mac, audio.Words, std.Unsafe } fails { Problem } {
+    if player.device.is_null() || pitch < 0 || pitch > 127 { return }
+    if velocity == 0 && k.sustain {
+        let _ = k.deferred.insert(pitch)
+        return
+    }
+    let _ = k.deferred.remove(pitch)
+    let current = audio.position(player.device).to_f64() / frames_per_beat(b.song)
+    if k.notes.remove(pitch) is .Some(n) {
+        audio.key(player.device, n.sound, pitch.to_u32(), 0, false)
+        if n.armed && track_index(b.song, n.track) is .Some(i) && b.song.tracks[i].take.is_none() {
+            let played = held_note(n.beat, current, beats(b.song), note_grid(b))
+            let now = Mac.now()
+            if now - k.last > 2.0 { k.batch = uuid() }
+            k.last = now
+            let next = b.song.clone()
+            next.tracks[i].notes.push(placed(played.at, pitch, played.length, n.velocity))
+            sort_notes(mut next.tracks[i])
+            commit_change(mut b, move next, "MIDI recording", k.batch, catalog)?
+        }
+    }
+    let .Some(i) = selected_index(b) else { return }
+    let t = b.song.tracks[i]
+    if velocity <= 0 || t.take.is_some() { return }
+    let .Ok(patch) = try instrument(catalog, t.sound) else { return }
+    let _ = k.preview.remove(pitch)
+    k.notes.insert(pitch, Held {
+        track: t.id.clone(), beat: current, velocity, sound: patch.index.to_u32()
+        armed: b.record_midi && audio.playing(player.device)
+    })
+    play_key(player, pitch, velocity, patch, t.samples)
+}
+
+priv fn lift_keys(mut k: Keyboard, mut b: Book, player: Player, all: bool, catalog: [Instrument])
+    needs { Mac, audio.Words, std.Unsafe } fails { Problem } {
+    k.sustain = false
+    let keys = if all { k.notes.keys() } else { k.deferred.items() }
+    k.deferred.clear()
+    let message = ""
+    for pitch in keys {
+        if (try perform_key(mut k, mut b, player, pitch, 0, catalog)) is .Err(e) { message = explanation(e) }
+    }
+    if !message.is_empty() { fail .Notice(move message) }
+}
+
+priv fn receive_midi(mut k: Keyboard, mut b: Book, player: Player, word: u64, catalog: [Instrument])
+    needs { Mac, audio.Words, std.Unsafe } fails { Problem } {
+    let status = (word >> 20) & 15
+    let pitch = ((word >> 8) & 127).to_i64()
+    let level = (word & 127).to_i64()
+    if status == 11 && pitch == 64 {
+        k.sustain = level >= 64
+        if !k.sustain { lift_keys(mut k, mut b, player, false, catalog)? }
+    } else if status == 8 || status == 9 {
+        perform_key(mut k, mut b, player, pitch, if status == 9 { level } else { 0 }, catalog)?
+    }
+}
